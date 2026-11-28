@@ -49,6 +49,7 @@ trap verdict EXIT
 LIB=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" && pwd)
 # The tools beside this one, for the space check that runs before the sync.
 BIN_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+CALLER_TIMEOUT="${TASK_TIMEOUT:-}"
 # shellcheck source=../lib/common.sh
 . "$LIB/common.sh"
 
@@ -72,6 +73,9 @@ set -- "${ARGS[@]+"${ARGS[@]}"}"
 SRC=$(repo_root "${1:-$PWD}")
 NAME=$(tree_name "$SRC")
 
+# The eval below overwrites the caller's value, and tools.env (sourced by
+# common.sh) has already set TASK_TIMEOUT, so both are saved first.
+CONFIG_TIMEOUT="${TASK_TIMEOUT:-}"
 # Captured to a variable rather than eval'd inline so the reader's non-zero
 # exit code reaches `set -e`. An `eval $(...)` of an empty string returns 0,
 # so the manifest's refusal would otherwise reach the next access to a TASK_*
@@ -80,7 +84,12 @@ NAME=$(tree_name "$SRC")
 output=$(python3 "$LIB/manifest.py" "$SRC" --task "$TASK")
 eval "$output"
 [ "$FULL" = 1 ] && [ -n "$TASK_FULL_COMMAND" ] && TASK_COMMAND=$TASK_FULL_COMMAND
-TASK_TIMEOUT=${TASK_TIMEOUT:-3600}
+TASK_TIMEOUT="${CALLER_TIMEOUT:-${TASK_TIMEOUT:-${CONFIG_TIMEOUT:-3600}}}"
+DURATION_RE='^[0-9]+(\.[0-9]+)?[smhd]?$'
+if ! [[ $TASK_TIMEOUT =~ $DURATION_RE ]]; then
+    echo "remote-task: TASK_TIMEOUT '$TASK_TIMEOUT' is not a duration timeout(1) reads" >&2
+    exit 2
+fi
 
 # Two locks, one per contended resource.
 #
