@@ -851,12 +851,13 @@ def prune_calls(env: Env) -> dict[str, str]:
     return calls
 
 
-def spawn_merged(env: Env, issue: int, number: int = 12) -> str:
+def spawn_merged(env: Env, issue: int, number: int = 12,
+                 session: str = "coord-a") -> str:
     """A lane whose pull request merged, and the head it merged at.
 
     An empty string says the lane could not be set up.
     """
-    spawn = env.spawn(issue)
+    spawn = env.spawn(issue, session=session)
     if spawn.returncode != 0:
         return ""
     worktree = lane_worktree(env, issue)
@@ -2132,7 +2133,7 @@ def test_finish_merged_prunes_each_clone(env: Env) -> list[str]:
     head = git_out(other_worktree, "rev-parse", "HEAD")
     set_pr(env, lease_branch(9, 2), 19, "MERGED", head)
     env.set_pane("other-9", HERMES_IDLE)
-    result = env.run("finish", "--merged")
+    result = env.run("finish", "--merged", extra={"LANE_SESSION": "coord-a"})
     if result.returncode != 0:
         return [f"finish merged clones: the finish failed: "
                 f"{result.stderr.strip()!r}"]
@@ -2154,7 +2155,7 @@ def test_finish_merged_lanes(env: Env) -> list[str]:
             return [f"finish merged lanes: the spawn for {issue} failed"]
     set_pr(env, lease_branch(7, 3), 17, "OPEN",
            git_out(lane_worktree(env, 7), "rev-parse", "HEAD"))
-    result = env.run("finish", "--merged")
+    result = env.run("finish", "--merged", extra={"LANE_SESSION": "coord-a"})
     if result.returncode != 0:
         failures.append(f"finish merged lanes: the finish failed: "
                         f"{result.stderr.strip()!r}")
@@ -2176,6 +2177,77 @@ def test_finish_merged_lanes(env: Env) -> list[str]:
                             f"released: {leases}")
     if leases.get(3, {}).get("state") == "released":
         failures.append("finish merged lanes: the open lane was released")
+    return failures
+
+
+def test_finish_merged_only_the_callers_session(env: Env) -> list[str]:
+    """`--merged` takes down only the caller's session's merged lanes."""
+    failures = []
+    if not spawn_merged(env, 5):
+        return ["finish merged session: the caller's spawn failed"]
+    if not spawn_merged(env, 6, number=13, session="coord-b"):
+        return ["finish merged session: the other session's spawn failed"]
+    result = env.run("finish", "--merged", extra={"LANE_SESSION": "coord-a"})
+    if result.returncode != 0:
+        failures.append(f"finish merged session: the finish failed: "
+                        f"{result.stderr.strip()!r}")
+    if lane_worktree(env, 5).exists():
+        failures.append("finish merged session: the caller's worktree is "
+                        "still there")
+    if not lane_worktree(env, 6).exists():
+        failures.append("finish merged session: the other session's "
+                        "worktree is gone")
+    if not branch_exists(env, lease_branch(6, 2)):
+        failures.append("finish merged session: the other session's branch "
+                        "is gone")
+    leases = {lease["id"]: lease for lease in env.leases()}
+    if leases.get(1, {}).get("state") != "released":
+        failures.append(f"finish merged session: the caller's lease was not "
+                        f"released: {leases}")
+    if leases.get(2, {}).get("state") == "released":
+        failures.append("finish merged session: the other session's lease "
+                        "was released")
+    # Every session's lanes only when the caller says so.
+    result = env.run("finish", "--merged", "--all-sessions")
+    if result.returncode != 0:
+        failures.append(f"finish merged session: the all-session sweep "
+                        f"failed: {result.stderr.strip()!r}")
+    if lane_worktree(env, 6).exists():
+        failures.append("finish merged session: the all-session sweep left "
+                        "the other session's worktree")
+    return failures
+
+
+def test_finish_merged_refusals(env: Env) -> list[str]:
+    """A lease and `--merged` together, and a sweep with no session."""
+    failures = []
+    if not spawn_merged(env, 5):
+        return ["finish refusals: the spawn failed"]
+    both = env.run("finish", "1", "--merged")
+    if both.returncode != 2:
+        failures.append(f"finish refusals: a lease and --merged was not "
+                        f"refused with exit 2: {both.returncode} "
+                        f"{both.stderr.strip()!r}")
+    if "--merged" not in both.stderr:
+        failures.append(f"finish refusals: the refusal did not say what "
+                        f"clashed: {both.stderr.strip()!r}")
+    leases = env.leases()
+    if leases and leases[0]["state"] == "released":
+        failures.append("finish refusals: the refused lease was taken down")
+    if not lane_worktree(env, 5).exists():
+        failures.append("finish refusals: the refused lane's worktree is gone")
+    # The sweep covers every session, so it refuses to guess whose.
+    unclaimed = env.run("finish", "--merged")
+    if unclaimed.returncode == 0:
+        failures.append(f"finish refusals: the sweep ran with no session: "
+                        f"{unclaimed.stderr.strip()!r}")
+    if "LANE_SESSION" not in unclaimed.stderr:
+        failures.append(f"finish refusals: the refusal did not name "
+                        f"LANE_SESSION: {unclaimed.stderr.strip()!r}")
+    leases = env.leases()
+    if leases and leases[0]["state"] == "released":
+        failures.append("finish refusals: the refused sweep took the lane "
+                        "down")
     return failures
 
 
@@ -4117,6 +4189,8 @@ CASES = [
     ("finish-prune-in-the-clone", test_finish_prune_in_the_clone),
     ("finish-merged-prunes-each-clone", test_finish_merged_prunes_each_clone),
     ("finish-merged-lanes", test_finish_merged_lanes),
+    ("finish-merged-session", test_finish_merged_only_the_callers_session),
+    ("finish-merged-refusals", test_finish_merged_refusals),
     ("history-facts", test_history_facts),
     ("list-pr", test_list_pr),
     ("pr-created-before-the-lease", test_pr_created_before_the_lease),
