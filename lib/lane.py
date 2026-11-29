@@ -2753,6 +2753,9 @@ def cmd_release(args: argparse.Namespace) -> int:
 
 def cmd_finish(args: argparse.Namespace) -> int:
     """Take a finished lane down."""
+    if args.lease is not None and args.merged:
+        raise Refusal("usage", f"lease {args.lease} and --merged cannot be "
+                               "combined: give one or the other")
     if args.abandon and args.merged:
         raise Refusal("usage", "--abandon and --merged cannot be combined")
     cfg = load_config()
@@ -2761,11 +2764,10 @@ def cmd_finish(args: argparse.Namespace) -> int:
     reconcile(client, agent)
     read_states(client, agent, all_leases(client))
     if args.merged:
-        return finish_merged(client, agent, cfg)
+        return finish_merged(client, agent, cfg, all_sessions=args.all_sessions)
     if args.lease is None:
         raise Refusal("usage", "which lease? give a lease number, or "
-                               "--merged for every lane whose pull "
-                               "request merged")
+                               "--merged for the caller's merged lanes")
     lease = client.lease(args.lease)
     if lease is None:
         raise Refusal("lease", f"no lease {args.lease}")
@@ -2779,15 +2781,26 @@ def cmd_finish(args: argparse.Namespace) -> int:
     return 0
 
 
-def finish_merged(client: KeeperClient, agent: Agent, cfg: Config) -> int:
-    """Take down every live lane whose pull request merged.
+def finish_merged(client: KeeperClient, agent: Agent, cfg: Config,
+                  all_sessions: bool = False) -> int:
+    """Take down the merged lanes this session -- or every session's.
 
     Each lane stands on its own: one that refuses is reported, and the
     rest still go.
     """
+    if not all_sessions:
+        # A sweep is shared infrastructure: it must not take down another
+        # coordinator's lanes without that coordinator being asked.
+        session = os.environ.get("LANE_SESSION")
+        if not session:
+            raise Refusal("session", "the --merged sweep is every session's "
+                                     "lanes: set LANE_SESSION to claim only "
+                                     "yours, or pass --all-sessions")
     failures = 0
     promoted: list[dict] = []
     for lease in client.now()["leases"]:
+        if not all_sessions and lease["session"] != session:
+            continue
         try:
             pr = find_pr(lease["repo"], lease["branch"], lease["created_at"])
             if pr is None or pr.state != MERGED:
@@ -2896,7 +2909,10 @@ def main(argv: list[str] | None = None) -> int:
     finish = commands.add_parser("finish", help="take a finished lane down")
     finish.add_argument("lease", type=int, nargs="?", help="the lease number")
     finish.add_argument("--merged", action="store_true",
-                        help="take down every lane whose pull request merged")
+                        help="take down this session's lanes whose pull "
+                             "requests merged")
+    finish.add_argument("--all-sessions", action="store_true",
+                        help="with --merged, sweep every session's lanes")
     finish.add_argument("--abandon", action="store_true",
                         help="take down a lane whose pull request was closed")
 
@@ -2926,7 +2942,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_release(args)
     except Refusal as exc:
         print(f"ERR {exc.key}: {exc.detail}", file=sys.stderr)
-        return 1
+        return 2 if exc.key == "usage" else 1
     except StepFailure as exc:
         print(f"ERR {exc.step}: {exc.detail}", file=sys.stderr)
         return 1
