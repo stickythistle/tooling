@@ -475,6 +475,8 @@ def config_text(cfg: dict, keeper_url: str, token_file: str) -> str:
     lines.append("")
     lines.append("[agent]")
     lines.append('ssh = "agent-host"')
+    if cfg.get("agent_tools"):
+        lines.append(f'tools = "{cfg["agent_tools"]}"')
     lines.append("")
     return "\n".join(lines)
 
@@ -2978,6 +2980,140 @@ def test_report_stopped(env: Env) -> list[str]:
     return failures
 
 
+def stubs_without(env: Env, name: str) -> str:
+    """A PATH with the stubs, but without the named helper.
+
+    The reporter runs where the only checkout is its own: neither the
+    tool nor its helper may need a PATH link to be reachable.
+    """
+    directory = env.tmp / "stubs-without-helper"
+    directory.mkdir()
+    for stub in env.bin.iterdir():
+        if stub.name != name:
+            (directory / stub.name).symlink_to(stub)
+    return f"{directory}:{os.path.dirname(sys.executable)}:/usr/bin:/bin"
+
+
+def test_report_without_the_helper_on_path(env: Env) -> list[str]:
+    """The reporter reads a pane with no helper on its PATH.
+
+    The reporter runs the helper from the checkout beside its own lib,
+    so a PATH that holds neither `lane` nor `lane-agent` still reads the
+    pane and reports the lane.
+    """
+    failures = []
+    if env.spawn(5).returncode != 0:
+        return ["report path: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    head = git_out(lane_worktree(env, 5), "rev-parse", "HEAD")
+    set_pr(env, lease_branch(5, 1), 12, "MERGED", head)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    path = stubs_without(env, "lane-agent")
+    for tool in ("lane", "lane-agent"):
+        if shutil.which(tool, path=path) is not None:
+            failures.append(f"report path: {tool} is on the PATH under test")
+    if failures:
+        return failures
+    result = env.run("report", extra={"PATH": path})
+    if result.returncode != 0:
+        failures.append("report path: the report failed: "
+                        f"{result.stderr.strip()!r}")
+        return failures
+    live = keeper_now(env)
+    if not live or live[0].get("state") != "idle":
+        failures.append(f"report path: the pane was not read: {live!r}")
+    return failures
+
+
+def test_remote_helper_from_the_named_checkout(env: Env) -> list[str]:
+    """The executor names the checkout the settings give for the helper.
+
+    A bare name finds only what the far side's PATH happens to hold, and
+    a non-login shell there holds nothing. A `~` names the far side's
+    home, so it reaches the command as an unquoted `$HOME` the far
+    shell expands — a quoted tilde is a directory name and nothing
+    expands it. Without the key, the helper stays the bare name, so
+    the settings that name no checkout keep their behaviour.
+    """
+    failures = []
+    argv = ["lane-agent", "tmux", "list-windows", "-t", "0:"]
+    named = lane.Agent("agent-host", "~/agent-tools")._command(argv)
+    for wanted in ("$HOME/agent-tools/bin/lane-agent tmux",
+                   "PATH=$HOME/agent-tools/bin:"):
+        if wanted not in named:
+            failures.append(f"remote helper: the command does not name "
+                            f"the checkout as {wanted!r}: {named!r}")
+    if "~" in named:
+        failures.append(f"remote helper: the tilde reached the command "
+                        f"unexpanded and quoted: {named!r}")
+    bare = lane.Agent("agent-host")._command(argv)
+    if "agent-tools" in bare:
+        failures.append(f"remote helper: without the key the command "
+                        f"names a checkout anyway: {bare!r}")
+    if "lane-agent tmux" not in bare:
+        failures.append(f"remote helper: without the key the helper is "
+                        f"not a bare name: {bare!r}")
+    return failures
+
+
+def test_remote_helper_runs_from_the_named_checkout(env: Env) -> list[str]:
+    """A `~` checkout runs the helper from the path it expands to.
+
+    The far side's PATH helper is made to fail, so a spawn that works
+    proves the command ran the checkout's helper: the expanded `$HOME`
+    is a path there, not a quoted name that never resolves.
+    """
+    failures = []
+    env.bin.joinpath("lane-agent").write_text(
+        "#!/usr/bin/env bash\n"
+        "echo 'PATH helper was run' >> \"$STUB_DATA/calls.log\"\n"
+        "exit 1\n")
+    checkout = env.home / "agent-tools" / "bin"
+    checkout.mkdir(parents=True)
+    checkout.joinpath("lane-agent").symlink_to(
+        REPO_ROOT / "bin" / "lane-agent")
+    cfg = env.default_config()
+    cfg["agent_tools"] = "~/agent-tools"
+    env.write_config(cfg)
+    if env.spawn(5).returncode != 0:
+        failures.append("remote checkout: the spawn failed, so the helper "
+                        "did not run from the named checkout")
+    if env.log("calls.log").find("PATH helper was run") >= 0:
+        failures.append("remote checkout: the far side's PATH helper was "
+                        "run")
+    return failures
+
+
+def test_tools_a_shell_would_read_is_refused(env: Env) -> list[str]:
+    """A checkout name with a space or a metacharacter is refused at load.
+
+    The name reaches the far side's command and PATH unquoted, so a
+    shell would read a space as a break and a `;` as its own. `~`- and
+    `/`-named checkouts still load.
+    """
+    failures = []
+    for tools in ("/abs x", "/abs;touch pwned"):
+        cfg = env.default_config()
+        cfg["agent_tools"] = tools
+        env.write_config(cfg)
+        result = env.run("list")
+        if result.returncode == 0:
+            failures.append(f"tools: {tools!r} was accepted")
+            continue
+        if "[agent] tools" not in result.stderr or tools not in result.stderr:
+            failures.append(f"tools: the refusal for {tools!r} names neither "
+                            f"the key nor the value: "
+                            f"{result.stderr.strip()!r}")
+    for tools in ("~/agent-tools", "/opt/agent-tools"):
+        cfg = env.default_config()
+        cfg["agent_tools"] = tools
+        env.write_config(cfg)
+        if env.run("list").returncode != 0:
+            failures.append(f"tools: {tools!r} was refused")
+    return failures
+
+
 def test_ssh_argv(env: Env) -> list[str]:
     """A path with a space reaches the agent host as one argument.
 
@@ -4390,6 +4526,10 @@ CASES = [
     ("check-reader-token", test_check_reader_token),
     ("report", test_report),
     ("report-stopped", test_report_stopped),
+    ("report-no-helper-on-path", test_report_without_the_helper_on_path),
+    ("remote-helper-checkout", test_remote_helper_from_the_named_checkout),
+    ("remote-helper-runs", test_remote_helper_runs_from_the_named_checkout),
+    ("tools-shell-chars", test_tools_a_shell_would_read_is_refused),
     ("ssh-argv", test_ssh_argv),
     ("remote-command", test_remote_command_carries_the_socket_dir),
     ("remote-tmux", test_remote_tmux_finds_the_server),
