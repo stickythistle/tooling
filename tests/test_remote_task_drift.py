@@ -161,10 +161,11 @@ if [[ "$cmdline" == *"BUILDER_SPACE_TREE="*" bash" ]]; then
       ;;
   esac
 fi
-# Verb: the first whitespace-separated word.
+# Verb: the first whitespace-separated word. The build's command arrives
+# as `CALLER=<pid> bash -euo pipefail -s`, so map that prefix onto the
+# build (the old flock verb).
 verb="${cmdline%% *}"
-# The build's command starts `CALLER=... flock`, so map it onto the flock verb.
-if [ "$verb" = "flock" ] || [ "${cmdline#CALLER=*}" != "$cmdline" ] && [ "${cmdline%flock*}" != "$cmdline" ]; then
+if [ "${cmdline#CALLER=}" != "$cmdline" ]; then
   verb=flock
 fi
 case "$verb" in
@@ -296,6 +297,9 @@ def _wrap_space_answer(ssh_script: Path) -> None:
     wrapper = (
         "#!/bin/bash\n"
         "cmdline=\"$2\"\n"
+        "case \"$cmdline\" in\n"
+        "  *\"exec 9>\"*) printf 'held\\n'; exec cat >/dev/null ;;\n"
+        "esac\n"
         "if [[ \"$cmdline\" == *\"BUILDER_SPACE_TREE=\"*\" bash\" ]]; then\n"
         "  script=$(cat)\n"
         "  case \"$script\" in\n"
@@ -782,6 +786,9 @@ def test_failed_build_retries_invalidation():
         assert_pass("failed build status", failed.returncode == 42, repr(failed))
         assert_pass("failed build leaves prior fingerprint", sentinel.read_text() == old)
         (fake / "ssh").write_text(STATEFUL_FAKE_SSH)
+        # Restored without the wrapper, the fake would neither answer the
+        # space check nor the tree-lock coprocess, and the run hangs.
+        _wrap_space_answer(fake / "ssh")
         retried = run_remote_task(project, fake, False, remote)
         assert_pass("retry invalidates again", retried.returncode == 0
                     and "migrations changed" in retried.stdout, repr(retried))
@@ -835,7 +842,7 @@ def test_failures_have_one_final_verdict():
     cases = [
         ("mkdir", {"ssh": "#!/bin/sh\nexit 17\n"}, 17),
         ("sync", {"rsync": "#!/bin/sh\nexit 23\n"}, 23),
-        ("command", {"ssh": "#!/bin/sh\ncase \"$2\" in *flock*) cat >/dev/null; exit 42;; esac\n"}, 42),
+        ("command", {"ssh": "#!/bin/sh\ncase \"$2\" in CALLER=*) cat >/dev/null; exit 42;; esac\n"}, 42),
         ("fetch", {"rsync": "#!/bin/sh\ncase \"$*\" in *fakehost:bench/proj/result*) exit 24;; esac\nexit 0\n"}, 24),
         ("manifest", {}, 1),
     ]
@@ -861,8 +868,8 @@ def test_failures_have_one_final_verdict():
 # the heredoc first, or remote-task's write gets EPIPE, and drops its stdout
 # and stderr before sleeping, or communicate() waits for the sleep.
 KILL_FAKE_SSH = r"""#!/bin/sh
-case "$*" in
-*flock*)
+case "$2" in
+CALLER=*)
   cat > /dev/null
   touch "${KILL_TEST_MARKER:?}"
   exec 1>/dev/null 2>/dev/null
@@ -920,9 +927,9 @@ def test_killed_run_does_not_pass():
 # ---------------------------------------------------------------------------
 # Runs the remote command as a child (not exec'd). The build dispatch
 # records its pid in FAKE_SSH_PIDFILE; preparatory calls (mkdir, fingerprint
-# read, touch, db reset, fetch) intentionally do not, because they are
-# short-lived and would race the test for the pidfile. The build cmdline
-# is the one carrying `CALLER=...flock...`, and that is what the script
+# read, touch, db reset, fetch) stay off it, being short-lived and prone to
+# race the test for the pidfile. The build cmdline
+# is the one carrying `CALLER=<pid> bash ...`, and that is what the script
 # uses to recognise it. With the pid narrowed to the build, the recorded
 # pid is the one the test's $PPID expands to on the builder.
 RUN_LOCAL_FAKE_SSH = r"""#!/bin/bash
@@ -950,12 +957,12 @@ if [[ "$cmdline" == *"BUILDER_SPACE_TREE="*" bash" ]]; then
       ;;
   esac
 fi
-# Only the build dispatch carries the flock under CALLER; preparatory
+# Only the build dispatch arrives as `CALLER=<pid> bash ...`; preparatory
 # ssh calls (mkdir, fingerprint read, touch, ...) are short-lived and
 # must not race the test for the pidfile. A stale PID from a finished
 # prep call would have the test "kill" a long-gone process while the
 # real build ssh kept running.
-if [[ "$cmdline" == *CALLER=* && "$cmdline" == *flock* ]]; then
+if [[ "$cmdline" == CALLER=* ]]; then
   echo $$ > "$FAKE_SSH_PIDFILE"
 fi
 # Real sshd starts the user shell with HOME as CWD, so a command like
@@ -1001,10 +1008,10 @@ if [[ "$cmdline" == *"BUILDER_SPACE_TREE="*" bash" ]]; then
       ;;
   esac
 fi
-# Same narrowing as RUN_LOCAL_FAKE_SSH: only the build dispatch carries
-# the flock under CALLER. Without it, a test reading the pidfile while
+# Same narrowing as RUN_LOCAL_FAKE_SSH: only the build dispatch arrives
+# as `CALLER=<pid> bash ...`. Without it, a test reading the pidfile while
 # the build is still running captures the prep ssh's pid instead.
-if [[ "$cmdline" == *CALLER=* && "$cmdline" == *flock* ]]; then
+if [[ "$cmdline" == CALLER=* ]]; then
   echo $$ > "$FAKE_SSH_PIDFILE"
 fi
 # Run as a child, not exec'd, so the inner bash's $PPID is us -- this
@@ -1048,7 +1055,7 @@ fi
 # Same narrowing as RUN_LOCAL_FAKE_SSH: only the build dispatch writes
 # to the pidfile. The sleep on the prep branch is what makes the bug
 # the old behaviour hid reproducible here.
-if [[ "$cmdline" == *CALLER=* && "$cmdline" == *flock* ]]; then
+if [[ "$cmdline" == CALLER=* ]]; then
   echo $$ > "$FAKE_SSH_PIDFILE"
 else
   sleep 1
@@ -1086,31 +1093,6 @@ def _wait_for_pidfile(path: Path, deadline_s: float = 10.0) -> int:
         f"fake ssh pidfile {path} did not appear within {deadline_s}s")
 
 
-def _count_lock_waiters(lock_path: str,
-                        exclude_pids: set[int] | None = None) -> int:
-    """Count processes whose command line names `lock_path`, skipping
-    `exclude_pids`. Scans /proc because `pgrep -cf` counts itself when its
-    own argv matches the pattern."""
-    exclude = exclude_pids or set()
-    needle = lock_path.encode()
-    n = 0
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        if pid in exclude:
-            continue
-        try:
-            cmdline = entry.joinpath("cmdline").read_bytes()
-        except OSError:
-            # Pids appear and disappear between iterdir and read; the
-            # transient ENOENT is not the test's problem.
-            continue
-        if needle in cmdline:
-            n += 1
-    return n
-
-
 def _read_proc(proc: subprocess.Popen,
                timeout: float = 5.0) -> tuple[str, str]:
     """Drain remote-task's output for a failure message, killing it if it
@@ -1120,46 +1102,6 @@ def _read_proc(proc: subprocess.Popen,
     except subprocess.TimeoutExpired:
         proc.kill()
         return proc.communicate()
-
-
-def _wait_for_queued_waiter(remote_lock: Path, fake_ssh_pid: int,
-                            proc: subprocess.Popen, marker: Path,
-                            timeout_s: float = 10.0,
-                            poll_interval_s: float = 0.05) -> None:
-    """Block until the build's waiter is queued on `remote_lock`, failing with
-    remote-task's output if the queue never forms, or fake ssh or remote-task
-    exits first."""
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        n = _count_lock_waiters(str(remote_lock),
-                                exclude_pids={os.getpid()})
-        if n >= 2:
-            return
-        # Remote-task exited on its own (without us ever asking it to).
-        # Whatever it printed is the only signal left about why.
-        rt_rc = proc.poll()
-        if rt_rc is not None:
-            out, err = _read_proc(proc)
-            raise AssertionError(
-                f"remote-task exited (rc={rt_rc}) before the waiter "
-                f"queued on {remote_lock}; stdout={out!r} "
-                f"stderr={err!r} marker_present={marker.exists()}")
-        # Fake ssh died, so the queue can no longer form: fail now.
-        try:
-            os.kill(fake_ssh_pid, 0)
-        except ProcessLookupError:
-            out, err = _read_proc(proc)
-            raise AssertionError(
-                f"fake ssh (pid={fake_ssh_pid}) died before the waiter "
-                f"queued on {remote_lock}; rc={proc.returncode} "
-                f"stdout={out!r} stderr={err!r} "
-                f"marker_present={marker.exists()}")
-        time.sleep(poll_interval_s)
-    out, err = _read_proc(proc)
-    raise AssertionError(
-        f"no waiter queued on {remote_lock} within {timeout_s}s; "
-        f"rc={proc.returncode} stdout={out!r} stderr={err!r} "
-        f"marker_present={marker.exists()}")
 
 
 def test_caller_is_captured_on_the_remote_shell():
@@ -1326,10 +1268,10 @@ def test_queued_waiter_with_dead_caller_never_runs():
         env = remote_task_env(proj_root, fakebin, repo_bin=False)
         env["HOME"] = str(proj_root)
         env["FAKE_SSH_HOME"] = str(proj_root)
-        # The remote lock path the build expands is $HOME/bench/.lock.
+        # The bench slot path the build sweeps is $HOME/bench/.slot.0.
         # Match the parent's FAKE_SSH_HOME so the test holds the same
-        # path the build is queued on.
-        remote_lock = proj_root / "bench" / ".lock"
+        # slot the build is waiting on.
+        remote_lock = proj_root / "bench" / ".slot.0"
         (proj_root / "bench").mkdir(exist_ok=True)
         # Acquire the remote lock in a background holder so the test
         # process can release it from a different fork.
@@ -1354,8 +1296,11 @@ def test_queued_waiter_with_dead_caller_never_runs():
                                 stderr=subprocess.PIPE,
                                 text=True, env=env)
         fake_ssh_pid = _wait_for_pidfile(pidfile)
-        # A fixed sleep raced a slow runner: poll until the waiter is queued.
-        _wait_for_queued_waiter(remote_lock, fake_ssh_pid, proc, marker)
+        # The holder took the slot before remote-task started, so the
+        # build is necessarily waiting on it once its ssh is up. Give the
+        # sweep one beat so the kill lands mid-wait, not before the first
+        # sweep has even run.
+        time.sleep(1)
         try:
             os.kill(fake_ssh_pid, 9)
         except ProcessLookupError:
@@ -1432,7 +1377,7 @@ def test_queued_waiter_survives_slow_prep_call():
         env = remote_task_env(proj_root, fakebin, repo_bin=False)
         env["HOME"] = str(proj_root)
         env["FAKE_SSH_HOME"] = str(proj_root)
-        remote_lock = proj_root / "bench" / ".lock"
+        remote_lock = proj_root / "bench" / ".slot.0"
         (proj_root / "bench").mkdir(exist_ok=True)
         holder = subprocess.Popen(
             ["flock", str(remote_lock), "sleep", "30"],
@@ -1447,7 +1392,7 @@ def test_queued_waiter_survives_slow_prep_call():
             time.sleep(0.05)
         else:
             holder.kill()
-            raise AssertionError("holder never acquired the remote lock")
+            raise AssertionError("holder never acquired the remote slot")
         pidfile = tmp / "fake_ssh.pid"
         env["FAKE_SSH_PIDFILE"] = str(pidfile)
         proc = subprocess.Popen([str(REMOTE_TASK), str(proj_root)],
@@ -1468,7 +1413,7 @@ def test_queued_waiter_survives_slow_prep_call():
                 f"the test could kill it -- the build ssh exited but the "
                 f"test read a different pid: rc={proc.returncode} "
                 f"stdout={out!r} stderr={err!r}")
-        _wait_for_queued_waiter(remote_lock, fake_ssh_pid, proc, marker)
+        time.sleep(1)
         try:
             os.kill(fake_ssh_pid, 9)
         except ProcessLookupError:
@@ -1676,10 +1621,10 @@ def test_killing_wrapper_kills_running_task(sig_name: str = "TERM") -> None:
                     not complete_marker.exists(),
                     f"completion marker was written; "
                     f"stdout={out!r} stderr={err!r}")
-        # Lock release: a non-blocking flock on the remote bench lock must
-        # succeed once the build has been killed. The lock path is what the
-        # build expanded -- $FAKE_SSH_HOME/bench/.lock.
-        remote_lock = proj_root / "bench" / ".lock"
+        # Lock release: a non-blocking flock on the bench slot must succeed
+        # once the build has been killed. The slot path is what the build
+        # expanded -- $FAKE_SSH_HOME/bench/.slot.0.
+        remote_lock = proj_root / "bench" / ".slot.0"
         deadline = time.time() + 15
         acquired = False
         while time.time() < deadline:
@@ -1817,15 +1762,21 @@ def test_remote_lock_wait_is_bounded():
         (fakebin / "rsync").chmod(0o755)
         (fakebin / "ssh").write_text(RUN_LOCAL_FAKE_SSH)
         (fakebin / "ssh").chmod(0o755)
+        # The tree lock is answered at once (the wrapper answers the
+        # coprocess and holds): the 1 s deadline is shared by every wait,
+        # so a slow coprocess under load would time the run out on the
+        # tree lock and the verdict would name the wrong lock. Wrapped,
+        # the run reaches the bench-slot wait deterministically.
+        _wrap_space_answer(fakebin / "ssh")
         env = remote_task_env(proj_root, fakebin, repo_bin=False)
         env["HOME"] = str(proj_root)
         env["FAKE_SSH_HOME"] = str(proj_root)
         env["FAKE_SSH_PIDFILE"] = str(tmp / "fake_ssh.pid")
         env["REMOTE_TASK_LOCK_WAIT"] = "1"
-        # The build expands `$HOME/bench/.lock` against FAKE_SSH_HOME.
+        # The build sweeps `$HOME/bench/.slot.0` against FAKE_SSH_HOME.
         # Pre-create the path the test will hold so the holder and the
         # build reach for the same file.
-        remote_lock = proj_root / "bench" / ".lock"
+        remote_lock = proj_root / "bench" / ".slot.0"
         (proj_root / "bench").mkdir(exist_ok=True)
         holder = subprocess.Popen(
             ["flock", str(remote_lock), "sleep", "30"],
@@ -1867,6 +1818,765 @@ def test_remote_lock_wait_is_bounded():
             repr(r))
 
 
+
+# ---------------------------------------------------------------------------
+# N bench slots per builder (issue #286). Every test below runs the real
+# remote script through RUN_LOCAL_FAKE_SSH, so the slot sweep, the slot
+# records, the reap and the task all execute for real against a shared
+# fake remote root -- only the transport is faked.
+
+
+def _slot_project(tmp: Path, name: str, command: str) -> Path:
+    """A git-init'd project whose bench task runs `command`."""
+    proj = tmp / name
+    proj.mkdir()
+    (proj / "gates.toml").write_text(
+        "[[task]]\n"
+        'name = "bench"\n'
+        'role = "builder"\n'
+        f'command = "{command}"\n')
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "t@t"],
+        ["config", "user.name", "t"],
+        ["add", "-A"],
+        ["commit", "-q", "-m", "init"],
+    ):
+        subprocess.run(["git", "-C", str(proj), *args], check=True,
+                       capture_output=True)
+    return proj
+
+
+def _slot_fakebin(tmp: Path, extra: dict | None = None) -> Path:
+    """The transport stand-ins that execute the remote script for real."""
+    fake = tmp / "slotfakebin"
+    fake.mkdir(exist_ok=True)
+    (fake / "rsync").write_text("#!/bin/sh\nexit 0\n")
+    (fake / "rsync").chmod(0o755)
+    (fake / "ssh").write_text(RUN_LOCAL_FAKE_SSH)
+    (fake / "ssh").chmod(0o755)
+    for name, body in (extra or {}).items():
+        (fake / name).write_text(body)
+        (fake / name).chmod(0o755)
+    return fake
+
+
+def _slot_env(proj: Path, fakebin: Path, remote_root: Path, tmp: Path,
+              slots: int | None, keep: int | None,
+              lock_base: Path) -> dict:
+    env = {
+        "PATH": f"{fakebin}:/usr/bin:/bin",
+        "HOST_BUILDER": "fakehost",
+        "TOOLS_ENV": str(tmp / "tools.env"),
+        "HOME": str(proj),
+        "FAKE_SSH_HOME": str(remote_root),
+        "FAKE_SSH_PIDFILE": str(tmp / f"pid.{proj.name}"),
+        "REMOTE_TASK_LOCK": str(lock_base),
+    }
+    (tmp / "tools.env").write_text("")
+    if slots is not None:
+        env["BUILDER_SLOTS"] = str(slots)
+    if keep is not None:
+        env["REMOTE_TASK_KEEP_CACHES"] = str(keep)
+    return env
+
+
+def _timing_task(paths: dict) -> str:
+    """A task that records when it started and ended."""
+    return (
+        f"date +%s.%N > {paths['start']}; sleep 3; "
+        f"date +%s.%N > {paths['end']}")
+
+
+def _read_time(path: Path) -> float:
+    return float(path.read_text().strip())
+
+
+def _wait_for_files(paths: list, timeout_s: float = 20.0) -> None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if all(p.exists() for p in paths):
+            return
+        time.sleep(0.05)
+    missing = [str(p) for p in paths if not p.exists()]
+    raise AssertionError(f"timed out waiting for {missing}")
+
+
+def _start_run(proj: Path, env: dict) -> subprocess.Popen:
+    return subprocess.Popen([str(REMOTE_TASK), str(proj)],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, env=env)
+
+
+def _finish_run(label: str, proc: subprocess.Popen,
+                timeout_s: float = 90.0) -> str:
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        raise AssertionError(f"{label}: remote-task did not finish: "
+                             f"stdout={out!r} stderr={err!r}")
+    assert_pass(f"{label} exit 0", proc.returncode == 0,
+                f"stdout={out!r} stderr={err!r}")
+    assert_pass(f"{label} PASS verdict",
+                "==> PASS (bench" in out, f"stdout={out!r} stderr={err!r}")
+    return out
+
+
+def test_two_runs_with_two_slots_run_together():
+    """N=2: two runs on one builder hold different slots and overlap."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        (remote_root / "bench").mkdir(parents=True)
+        lock_base = tmp / "pool.lock"
+        timing = {}
+        procs = []
+        for name in ("proj_a", "proj_b"):
+            paths = {"start": tmp / f"{name}.start",
+                     "end": tmp / f"{name}.end"}
+            timing[name] = paths
+            proj = _slot_project(tmp, name, _timing_task(paths))
+            fakebin = _slot_fakebin(tmp)
+            env = _slot_env(proj, fakebin, remote_root, tmp, slots=2,
+                            keep=None, lock_base=lock_base)
+            procs.append(_start_run(proj, env))
+        outs = {}
+        for name, proc in zip(("proj_a", "proj_b"), procs):
+            outs[name] = _finish_run(name, proc)
+        _wait_for_files([timing["proj_a"]["end"], timing["proj_b"]["end"]])
+        a0, a1 = (_read_time(timing["proj_a"]["start"]),
+                  _read_time(timing["proj_a"]["end"]))
+        b0, b1 = (_read_time(timing["proj_b"]["start"]),
+                  _read_time(timing["proj_b"]["end"]))
+        # Both slots held at once: the intervals must overlap. A single
+        # lock serialises them, and the second task would start only
+        # after the first ended.
+        assert_pass("two N=2 runs overlapped",
+                    a0 < b1 and b0 < a1,
+                    f"a=[{a0},{a1}] b=[{b0},{b1}] -- "
+                    "with one lock the second run waits for the first")
+
+
+def test_same_tree_runs_serialise_across_slots():
+    """N=2: two runs of one tree queue, whatever the slot count.
+
+    They share bench/<tree> and one database, so the second must wait for
+    the first to finish before its rsync and its task start.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        (remote_root / "bench").mkdir(parents=True)
+        lock_base = tmp / "pool.lock"
+        # Both invocations run the same project, so the timing markers are
+        # appended: two lines each, first run's then second run's.
+        start = tmp / "proj_a.start"
+        end = tmp / "proj_a.end"
+        proj = _slot_project(
+            tmp, "proj_a",
+            f"date +%s.%N >> {start}; sleep 3; date +%s.%N >> {end}")
+        fakebin = _slot_fakebin(tmp)
+        procs = []
+        for _ in range(2):
+            env = _slot_env(proj, fakebin, remote_root, tmp, slots=2,
+                            keep=None, lock_base=lock_base)
+            procs.append(_start_run(proj, env))
+        for i, proc in enumerate(procs):
+            _finish_run(f"proj_a run {i + 1}", proc)
+        _wait_for_files([end])
+        starts = [float(v) for v in start.read_text().splitlines()]
+        ends = [float(v) for v in end.read_text().splitlines()]
+        assert_pass("both same-tree runs ran",
+                    len(starts) == 2 and len(ends) == 2,
+                    f"starts={starts!r} ends={ends!r}")
+        first = min(range(2), key=lambda i: starts[i])
+        second = 1 - first
+        assert_pass("same-tree runs serialise",
+                    starts[second] >= ends[first] - 0.5,
+                    f"second started at {starts[second]}, first ended at "
+                    f"{ends[first]} -- with only the slots, both would run "
+                    "together and the second's rsync would land on the "
+                    "first's build")
+        assert_pass("the per-tree lock sits beside the pool",
+                    (tmp / "tree-proj_a.lock").exists(),
+                    f"expected {tmp}/tree-proj_a.lock")
+
+
+def test_a_third_run_waits_for_a_free_slot():
+    """N=2: a third run waits, then takes the slot the first run freed."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        (remote_root / "bench").mkdir(parents=True)
+        lock_base = tmp / "pool.lock"
+        timing = {}
+        procs = {}
+        for name in ("proj_a", "proj_b"):
+            paths = {"start": tmp / f"{name}.start",
+                     "end": tmp / f"{name}.end"}
+            timing[name] = paths
+            proj = _slot_project(tmp, name, _timing_task(paths))
+            fakebin = _slot_fakebin(tmp)
+            env = _slot_env(proj, fakebin, remote_root, tmp, slots=2,
+                            keep=None, lock_base=lock_base)
+            procs[name] = (proj, _start_run(proj, env))
+        _wait_for_files([timing["proj_a"]["start"],
+                         timing["proj_b"]["start"]])
+        # The third run, started while both slots are held.
+        paths = {"start": tmp / "proj_c.start", "end": tmp / "proj_c.end"}
+        timing["proj_c"] = paths
+        proj = _slot_project(tmp, "proj_c", _timing_task(paths))
+        fakebin = _slot_fakebin(tmp)
+        env = _slot_env(proj, fakebin, remote_root, tmp, slots=2,
+                        keep=None, lock_base=lock_base)
+        procs["proj_c"] = (proj, _start_run(proj, env))
+        for name, (proj, proc) in procs.items():
+            _finish_run(name, proc)
+        _wait_for_files([timing["proj_c"]["end"]])
+        c0 = _read_time(timing["proj_c"]["start"])
+        freed = min(_read_time(timing["proj_a"]["end"]),
+                    _read_time(timing["proj_b"]["end"]))
+        # The third task started only once a slot freed, and it ran: the
+        # run finished with PASS above.
+        assert_pass("the third run waited for a free slot",
+                    c0 >= freed - 0.5,
+                    f"c started at {c0}, first slot freed at {freed}")
+
+
+def test_two_machines_one_tree_serialise():
+    """Two harness machines (separate local lock dirs), one tree, N=2.
+
+    Only the builder's per-tree lock spans machines: each machine's local
+    lock is its own, so without the remote lock both runs would take a
+    slot each and overlap on the same bench directory.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        (remote_root / "bench").mkdir(parents=True)
+        start = tmp / "proj_a.start"
+        end = tmp / "proj_a.end"
+        proj = _slot_project(
+            tmp, "proj_a",
+            f"date +%s.%N >> {start}; sleep 3; date +%s.%N >> {end}")
+        fakebin = _slot_fakebin(tmp)
+        procs = []
+        for machine in ("mA", "mB"):
+            env = _slot_env(proj, fakebin, remote_root, tmp, slots=2,
+                            keep=None, lock_base=tmp / machine / "pool.lock")
+            procs.append(_start_run(proj, env))
+        for i, proc in enumerate(procs):
+            _finish_run(f"machine {i + 1}", proc)
+        _wait_for_files([end])
+        starts = [float(v) for v in start.read_text().splitlines()]
+        ends = [float(v) for v in end.read_text().splitlines()]
+        assert_pass("both machines' runs ran",
+                    len(starts) == 2 and len(ends) == 2,
+                    f"starts={starts!r} ends={ends!r}")
+        first = min(range(2), key=lambda i: starts[i])
+        second = 1 - first
+        assert_pass("the two machines' runs serialise",
+                    starts[second] >= ends[first] - 0.5,
+                    f"second started at {starts[second]}, first ended at "
+                    f"{ends[first]} -- with only local per-tree locks the "
+                    "machines cannot see each other and both would build "
+                    "the same tree at once")
+
+
+def test_a_failing_tasks_stderr_reaches_the_caller():
+    """The task's stderr survives the slot open: compiler errors, failing
+    test output and timeout diagnostics are the run's evidence.
+
+    A bare `exec ... 2>/dev/null` on the slot open keeps the redirection
+    for the whole remote shell and swallows all of it.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        (remote_root / "bench").mkdir(parents=True)
+        proj = _slot_project(
+            tmp, "proj_a", "echo stderr-marker >&2; exit 3")
+        fakebin = _slot_fakebin(tmp)
+        env = _slot_env(proj, fakebin, remote_root, tmp, slots=None,
+                        keep=None, lock_base=tmp / "pool.lock")
+        r = subprocess.run([str(REMOTE_TASK), str(proj)],
+                           capture_output=True, text=True, env=env,
+                           timeout=90)
+        assert_pass("the failing task's exit status is reported",
+                    r.returncode == 3,
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the failing task's stderr reaches the caller",
+                    "stderr-marker" in r.stderr,
+                    f"stderr={r.stderr!r} -- the remote shell's stderr "
+                    "was redirected away, and with it the task's")
+
+
+# RUN_LOCAL_FAKE_SSH with a tree-lock holder that records its pid and holds
+# like the real coprocess, plus a reset recorder whose docker branch can
+# kill the recorded holder. Whichever stage is the killer, the lock is lost
+# at a chosen point of the run: an event, not a sleep racing the poll.
+KILLING_RSYNC_STUB = """#!/bin/sh
+echo run >> "$RSYNC_LOG"
+if [ -n "${RSYNC_KILLS_HOLDER:-}" ]; then
+  kill-holder
+fi
+exit 0
+"""
+
+# Kills the recorded holder and waits, bounded at 10 s, until it is gone or
+# a zombie: an asynchronous kill alone can leave the holder answering
+# liveness checks until it is scheduled, so a run passes a guard it should
+# fail. Every killer in the fixture goes through this.
+KILL_HOLDER = """#!/bin/sh
+pid=$(cat "$HOLDER_PIDFILE")
+kill "$pid" 2>/dev/null || true
+i=0
+while [ "$i" -lt 100 ]; do
+  if [ ! -e "/proc/$pid" ] \
+      || [ "$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)" = "Z" ]; then
+    exit 0
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
+"""
+
+
+def _recording_fake_ssh() -> str:
+    """RUN_LOCAL_FAKE_SSH with a recording, holding tree-lock coprocess,
+    and killers the case selects by environment."""
+    branch = (
+        'if [[ "$cmdline" == *"exec 9>"* ]]; then\n'
+        "  echo $$ > \"$HOLDER_PIDFILE\"\n"
+        "  printf 'held\\n'\n"
+        "  exec cat >/dev/null\n"
+        "fi\n"
+        'if [[ "$cmdline" == "mkdir -p bench/"* ]]; then\n'
+        "  cd \"$HOME\" && bash -c \"$cmdline\"\n"
+        "  if [ -n \"${MKDIR_KILLS_HOLDER:-}\" ]; then\n"
+        "    kill-holder\n"
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$cmdline" == docker* ]]; then\n'
+        '  printf \"%s\\n\" "$cmdline" >> "$RESET_LOG"\n'
+        "  if [ -n \"${RESET_KILLS_HOLDER:-}\" ]; then\n"
+        "    kill-holder\n"
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$cmdline" == CALLER=* ]]; then')
+    return RUN_LOCAL_FAKE_SSH.replace(
+        'if [[ "$cmdline" == CALLER=* ]]; then', branch, 1)
+
+
+def _lost_lock_run(tmp: Path, killer: str) -> tuple:
+    """One remote-task run whose tree-lock holder is killed by `killer`.
+
+    'mkdir' loses it inside the directory preparation, before the
+    transfer; 'rsync' loses it during the transfer; 'reset' loses it
+    inside the database reset; 'task' has the task itself kill the
+    holder, so only the guard after the fetch can fail the run.
+    """
+    remote_root = tmp / "remote"
+    (remote_root / "bench").mkdir(parents=True)
+    marker = tmp / "task-ran"
+    holder_pid = tmp / "holder.pid"
+    reset_log = tmp / "resets.log"
+    rsync_log = tmp / "rsync.log"
+    command = f"touch {marker}"
+    if killer == "task":
+        command = f"kill-holder; touch {marker}"
+    proj = tmp / "proj_a"
+    proj.mkdir()
+    (proj / "gates.toml").write_text(
+        "[[task]]\n"
+        'name = "bench"\n'
+        'role = "builder"\n'
+        f'command = "{command}"\n'
+        "[task.database]\n"
+        'container = "ci-postgres"\n'
+        'user = "ci"\n'
+        'port = "55432"\n'
+        'name-prefix = "ci"\n')
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "t@t"],
+        ["config", "user.name", "t"],
+        ["add", "-A"],
+        ["commit", "-q", "-m", "init"],
+    ):
+        subprocess.run(["git", "-C", str(proj), *args], check=True,
+                       capture_output=True)
+    fake = tmp / "killerbin"
+    fake.mkdir()
+    (fake / "ssh").write_text(_recording_fake_ssh())
+    (fake / "ssh").chmod(0o755)
+    (fake / "rsync").write_text(KILLING_RSYNC_STUB)
+    (fake / "rsync").chmod(0o755)
+    (fake / "kill-holder").write_text(KILL_HOLDER)
+    (fake / "kill-holder").chmod(0o755)
+    env = {
+        "PATH": f"{fake}:/usr/bin:/bin",
+        "HOST_BUILDER": "fakehost",
+        "TOOLS_ENV": str(tmp / "tools.env"),
+        "HOME": str(proj),
+        "FAKE_SSH_HOME": str(remote_root),
+        "FAKE_SSH_PIDFILE": str(tmp / "pid"),
+        "REMOTE_TASK_LOCK": str(tmp / "pool.lock"),
+        "HOLDER_PIDFILE": str(holder_pid),
+        "RESET_LOG": str(reset_log),
+        "RSYNC_LOG": str(rsync_log),
+    }
+    if killer == "rsync":
+        env["RSYNC_KILLS_HOLDER"] = "1"
+    elif killer == "reset":
+        env["RESET_KILLS_HOLDER"] = "1"
+    elif killer == "mkdir":
+        env["MKDIR_KILLS_HOLDER"] = "1"
+    (tmp / "tools.env").write_text("")
+    r = subprocess.run([str(REMOTE_TASK), str(proj)],
+                       capture_output=True, text=True, env=env,
+                       timeout=90)
+    resets = reset_log.read_text() if reset_log.exists() else ""
+    rsyncs = rsync_log.read_text() if rsync_log.exists() else ""
+    return r, marker, resets, rsyncs
+
+
+def test_a_dead_tree_lock_holder_fails_the_run():
+    """A tree lock lost during the rsync fails the run naming the lost lock,
+    with the task unstarted and the shared database never reset."""
+    with tempfile.TemporaryDirectory() as t:
+        r, marker, resets, _rsyncs = _lost_lock_run(Path(t), "rsync")
+        assert_pass("a lost tree lock fails the run",
+                    r.returncode not in (0, 75),
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the lost lock is named",
+                    "tree lock" in r.stderr and "lost" in r.stderr,
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the task never ran",
+                    not marker.exists(),
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the database reset never ran",
+                    resets == "",
+                    f"reset ran: {resets!r}")
+
+
+def test_a_tree_lock_lost_at_the_reset_fails_before_the_task():
+    """A tree lock lost inside the database reset -- after the post-rsync
+    guard has passed -- still stops the run before the task starts."""
+    with tempfile.TemporaryDirectory() as t:
+        r, marker, resets, _rsyncs = _lost_lock_run(Path(t), "reset")
+        assert_pass("the reset ran, so the loss is past the post-rsync guard",
+                    resets != "", f"resets={resets!r}")
+        assert_pass("a lost tree lock fails the run",
+                    r.returncode not in (0, 75),
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the lost lock is named",
+                    "tree lock" in r.stderr and "lost" in r.stderr,
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the task never ran",
+                    not marker.exists(),
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+
+
+def test_a_tree_lock_lost_at_the_mkdir_fails_before_the_rsync():
+    """A tree lock lost inside the directory preparation -- the fake's
+    `mkdir -p $DEST` ssh call kills the holder -- fails the run before the
+    transfer lands on the tree."""
+    with tempfile.TemporaryDirectory() as t:
+        r, marker, resets, rsyncs = _lost_lock_run(Path(t), "mkdir")
+        assert_pass("a lost tree lock fails the run",
+                    r.returncode not in (0, 75),
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the lost lock is named",
+                    "tree lock" in r.stderr and "lost" in r.stderr,
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the transfer never ran",
+                    rsyncs == "",
+                    f"rsync ran: {rsyncs!r} -- the guard before the rsync "
+                    "must stop the run first")
+        assert_pass("the task never ran",
+                    not marker.exists(),
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+
+
+def test_a_tree_lock_lost_at_the_task_fails_the_run():
+    """A tree lock lost by the task itself, with every earlier guard
+    passed, is still reported: the run after the fetch fails naming the
+    lost lock. A pass would claim a lock the run dropped."""
+    with tempfile.TemporaryDirectory() as t:
+        r, marker, resets, _rsyncs = _lost_lock_run(Path(t), "task")
+        assert_pass("the task ran, so the loss is past the earlier guards",
+                    marker.exists(), f"stdout={r.stdout!r}")
+        assert_pass("a lost tree lock fails the run",
+                    r.returncode not in (0, 75),
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the lost lock is named",
+                    "tree lock" in r.stderr and "lost" in r.stderr,
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+
+
+# More than 64 KiB of slot records after the held tree's: with a pipe
+# through printf, grep's early match leaves printf writing into a closed
+# pipe, and the SIGPIPE status under pipefail reads as "not held".
+def _plant_slot_records(bench: Path, held: str,
+                         unreadable: bool = False) -> None:
+    """Plant the held tree's record early in glob order, then padding."""
+    record = bench / ".slot.1.tree"
+    record.write_text(held + "\n")
+    if unreadable:
+        record.chmod(0o000)
+    # A couple of megabytes: more than a pipe buffer ahead of the match,
+    # so printf cannot finish writing before grep's early exit closes the
+    # pipe.
+    padding = "p" * 7000
+    for i in range(300):
+        (bench / f".slot.{100 + i}.tree").write_text(padding + "\n")
+
+
+def test_the_reap_with_many_records_keeps_the_held_tree():
+    """A held tree's record followed by 64 KiB of records still protects
+    it: grep reads the record files itself, so no pipe's SIGPIPE can turn
+    the match into a reap."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        for tree in ("proj_a", "proj_b", "other"):
+            (bench / tree / "target").mkdir(parents=True)
+        _plant_slot_records(bench, "proj_b")
+        proj = _slot_project(tmp, "proj_a", "true")
+        fakebin = _slot_fakebin(tmp)
+        env = _slot_env(proj, fakebin, remote_root, tmp, slots=1,
+                        keep=1, lock_base=tmp / "pool.lock")
+        r = subprocess.run([str(REMOTE_TASK), str(proj)],
+                           capture_output=True, text=True, env=env,
+                           timeout=90)
+        assert_pass("the run passes", r.returncode == 0,
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the held tree's cache survived",
+                    (bench / "proj_b" / "target").exists(),
+                    "proj_b/target was reaped while a slot held the tree")
+        assert_pass("the unheld tree was reaped",
+                    "reaping" in r.stdout and "other/target" in r.stdout,
+                    f"stdout={r.stdout!r}")
+        assert_pass("the held tree was left in place",
+                    "leaving" in r.stdout and "proj_b/target" in r.stdout,
+                    f"stdout={r.stdout!r}")
+        assert_pass("the unheld tree's cache is gone",
+                    not (bench / "other" / "target").exists(),
+                    "other/target was not reaped")
+
+
+def test_an_unreadable_record_fails_closed():
+    """A record the reap cannot read leaves the tree in place. As root the
+    file is readable anyway, and the tree still stays -- the assertion
+    holds either way."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        for tree in ("proj_a", "proj_b", "other"):
+            (bench / tree / "target").mkdir(parents=True)
+        _plant_slot_records(bench, "proj_b", unreadable=True)
+        proj = _slot_project(tmp, "proj_a", "true")
+        fakebin = _slot_fakebin(tmp)
+        env = _slot_env(proj, fakebin, remote_root, tmp, slots=1,
+                        keep=1, lock_base=tmp / "pool.lock")
+        r = subprocess.run([str(REMOTE_TASK), str(proj)],
+                           capture_output=True, text=True, env=env,
+                           timeout=90)
+        combined = r.stdout + r.stderr
+        assert_pass("the held tree was left in place",
+                    "leaving" in combined and "proj_b/target" in combined,
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the held tree's cache survived",
+                    (bench / "proj_b" / "target").exists(),
+                    "proj_b/target was reaped although its record was "
+                    "unreadable")
+
+
+def test_one_slot_serialises_as_before():
+    """N unset (default 1): two runs queue on the one slot, as today."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        (remote_root / "bench").mkdir(parents=True)
+        lock_base = tmp / "pool.lock"
+        timing = {}
+        procs = []
+        for name in ("proj_a", "proj_b"):
+            paths = {"start": tmp / f"{name}.start",
+                     "end": tmp / f"{name}.end"}
+            timing[name] = paths
+            proj = _slot_project(tmp, name, _timing_task(paths))
+            fakebin = _slot_fakebin(tmp)
+            env = _slot_env(proj, fakebin, remote_root, tmp, slots=None,
+                            keep=None, lock_base=lock_base)
+            procs.append(_start_run(proj, env))
+        for name, proc in zip(("proj_a", "proj_b"), procs):
+            _finish_run(name, proc)
+        _wait_for_files([timing["proj_a"]["end"], timing["proj_b"]["end"]])
+        a0, a1 = (_read_time(timing["proj_a"]["start"]),
+                  _read_time(timing["proj_a"]["end"]))
+        b0, b1 = (_read_time(timing["proj_b"]["start"]),
+                  _read_time(timing["proj_b"]["end"]))
+        assert_pass("N=1 serialises the two runs",
+                    a1 <= b0 + 0.5 or b1 <= a0 + 0.5,
+                    f"a=[{a0},{a1}] b=[{b0},{b1}] -- with the default "
+                    "one slot the runs must not overlap")
+
+
+def test_the_reap_skips_a_tree_a_slot_holds():
+    """A reap with a low cache count never removes the target of a tree
+    another slot is building, and still reaps the unheld one."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        for tree in ("proj_a", "proj_b", "other"):
+            (bench / tree / "target").mkdir(parents=True)
+            (bench / tree / "target" / "marker").write_text("cache\n")
+        lock_base = tmp / "pool.lock"
+        # Run 1 builds proj_b and holds its slot until the reaping run is
+        # done: the task polls for a release file, so a loaded runner's
+        # slow setup cannot end the build -- and drop the record -- before
+        # the other run's reap.
+        building_marker = tmp / "building.start"
+        release = tmp / "release-b"
+        proj_b = _slot_project(
+            tmp, "proj_b",
+            f"date +%s.%N > {building_marker};"
+            f" while [ ! -e {release} ]; do sleep 0.2; done")
+        fakebin = _slot_fakebin(tmp)
+        env_b = _slot_env(proj_b, fakebin, remote_root, tmp, slots=2,
+                          keep=None, lock_base=lock_base)
+        run_b = _start_run(proj_b, env_b)
+        _wait_for_files([building_marker])
+        # Run 2 on proj_a reaps with room for one cache, so every other
+        # tree's target is a candidate -- including proj_b's.
+        proj_a = _slot_project(tmp, "proj_a", "true")
+        env_a = _slot_env(proj_a, fakebin, remote_root, tmp, slots=2,
+                          keep=1, lock_base=lock_base)
+        out_a = _finish_run("proj_a", _start_run(proj_a, env_a))
+        release.touch()
+        _finish_run("proj_b", run_b)
+        assert_pass("the unheld tree was reaped",
+                    "reaping" in out_a and "other/target" in out_a,
+                    f"stdout={out_a!r}")
+        reaped = [ln for ln in out_a.splitlines()
+                  if ln.startswith("==> reaping") and "proj_b/target" in ln]
+        assert_pass("the held tree was not reaped",
+                    not reaped,
+                    f"stdout={out_a!r}")
+        assert_pass("the held tree's cache survived",
+                    (bench / "proj_b" / "target" / "marker").exists(),
+                    "proj_b/target was removed while a slot held the tree")
+        assert_pass("the unheld tree's cache is gone",
+                    not (bench / "other" / "target").exists(),
+                    "other/target was not reaped")
+        assert_pass("the held tree's cache still survives",
+                    (bench / "proj_b" / "target" / "marker").exists())
+
+
+def test_concurrent_reaps_serialise_on_the_reap_lock():
+    """Two runs reaping the same stale tree take the reap lock in turn.
+
+    A logging `rm` stretches each rm over two seconds, so two reaps that
+    skipped the lock would overlap in the log.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        for tree in ("proj_a", "proj_b", "other"):
+            (bench / tree / "target").mkdir(parents=True)
+        rm_log = tmp / "rm.log"
+        # The shim logs and stretches each rm without deleting: both runs
+        # must see the stale dir, or the second would find nothing to reap
+        # and the serialisation would be untestable.
+        fakebin = _slot_fakebin(tmp, extra={"rm": (
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  -rf)\n"
+            f'    echo "start $(date +%s.%N)" >> "{rm_log}"\n'
+            "    sleep 2\n"
+            f'    echo "end $(date +%s.%N)" >> "{rm_log}"\n'
+            "    exit 0\n"
+            "    ;;\n"
+            "esac\n"
+            "exec /bin/rm \"$@\"\n")})
+        lock_base = tmp / "pool.lock"
+        procs = []
+        for name in ("proj_a", "proj_b"):
+            # A task still running, so each run holds its slot while the
+            # other reaps; a finished run's record is gone and its cache
+            # legitimately reapable, a case this test leaves alone.
+            proj = _slot_project(tmp, name, "sleep 8")
+            env = _slot_env(proj, fakebin, remote_root, tmp, slots=2,
+                            keep=1, lock_base=lock_base)
+            procs.append(_start_run(proj, env))
+        for name, proc in zip(("proj_a", "proj_b"), procs):
+            _finish_run(name, proc)
+        lines = rm_log.read_text().splitlines()
+        assert_pass("two reaps were logged", len(lines) == 4,
+                    f"log={lines!r}")
+        stamps = [float(ln.split()[1]) for ln in lines]
+        first, second = stamps[1], stamps[2]
+        # Each pair is (start, end). The second rm must begin only after
+        # the first finished: the reap lock, not a bench slot, is what
+        # serialises them.
+        assert_pass("the two reaps did not overlap",
+                    second >= first,
+                    f"first ended at {first}, second started at {second}")
+
+
+def test_a_descendant_the_task_leaves_behind_frees_the_slot():
+    """A task that leaves a TERM-ignoring descendant behind cannot keep
+    the slot after the task exits: the slot fd never reaches it."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        descendant_pid = tmp / "descendant.pid"
+        # The descendant ignores TERM, as the issue's case does: the
+        # watchdog's pgrp teardown must leave it alive, so the only thing
+        # that can free the slot is the fd never reaching it.
+        proj = _slot_project(
+            tmp, "proj_a",
+            f"trap '' TERM; sleep 60 >/dev/null 2>&1 & echo $! > {descendant_pid}; sleep 1")
+        fakebin = _slot_fakebin(tmp)
+        env = _slot_env(proj, fakebin, remote_root, tmp, slots=None,
+                        keep=None, lock_base=tmp / "pool.lock")
+        _finish_run("proj_a", _start_run(proj, env))
+        pid = int(descendant_pid.read_text().strip())
+        try:
+            # The descendant is still alive: what the task left behind.
+            os.kill(pid, 0)
+            # The slot the run held is free the moment the run exits --
+            # on both the slot file and the old single-lock path, so a
+            # run that leaked the fd to its task is caught either way.
+            for lock in (bench / ".slot.0", bench / ".lock"):
+                r = subprocess.run(["flock", "-n", str(lock), "true"],
+                                   capture_output=True)
+                assert_pass(f"the slot is free after the run ({lock.name})",
+                            r.returncode == 0,
+                            f"{lock} still held; flock rc={r.returncode}")
+        finally:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+
 def main() -> int:
     tests = [
         test_failures_have_one_final_verdict,
@@ -1897,6 +2607,21 @@ def main() -> int:
         test_killing_wrapper_with_hup,
         test_local_lock_wait_is_bounded,
         test_remote_lock_wait_is_bounded,
+        test_two_runs_with_two_slots_run_together,
+        test_same_tree_runs_serialise_across_slots,
+        test_two_machines_one_tree_serialise,
+        test_a_failing_tasks_stderr_reaches_the_caller,
+        test_the_reap_with_many_records_keeps_the_held_tree,
+        test_an_unreadable_record_fails_closed,
+        test_a_dead_tree_lock_holder_fails_the_run,
+        test_a_tree_lock_lost_at_the_reset_fails_before_the_task,
+        test_a_tree_lock_lost_at_the_mkdir_fails_before_the_rsync,
+        test_a_tree_lock_lost_at_the_task_fails_the_run,
+        test_a_third_run_waits_for_a_free_slot,
+        test_one_slot_serialises_as_before,
+        test_the_reap_skips_a_tree_a_slot_holds,
+        test_concurrent_reaps_serialise_on_the_reap_lock,
+        test_a_descendant_the_task_leaves_behind_frees_the_slot,
     ]
     failures = []
     for t in tests:

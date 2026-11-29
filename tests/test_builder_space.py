@@ -558,6 +558,19 @@ def test_the_landing_path_removes_the_tree_and_its_prove_copy():
         removed = tmp / "removed.txt"
         fake = tmp / "fakebin"
         fake.mkdir()
+        # A fake remote root whose bench holds the tree and its _prove
+        # copy, so the prune's heredoc runs for real against it; a
+        # logging rm records what the heredoc removed.
+        remote_root = tmp / "remote-root"
+        (remote_root / "bench").mkdir(parents=True)
+        for name in ("wt_landed", "wt_landed_prove"):
+            (remote_root / "bench" / name).mkdir()
+        (fake / "rm").write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            echo "rm $*" >> "{removed}"
+            exec /bin/rm "$@"
+        """))
+        (fake / "rm").chmod(0o755)
         (fake / "ssh").write_text(textwrap.dedent(f"""\
             #!/bin/bash
             host="$1"; shift
@@ -567,9 +580,9 @@ def test_the_landing_path_removes_the_tree_and_its_prove_copy():
                 # The tree exists.
                 exit 0
                 ;;
-              *"rm -rf "*)
-                echo "$cmdline" >> "{removed}"
-                exit 0
+              flock*".reap.lock"*)
+                # The prune heredoc: run it against the fake remote root.
+                HOME="{remote_root}" bash -euo pipefail -s
                 ;;
             esac
             exit 0
