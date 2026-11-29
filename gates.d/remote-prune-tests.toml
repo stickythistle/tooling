@@ -1,4 +1,4 @@
 [[gates]]
 name = "remote-prune tests"
-when = '^(bin/remote-prune|tests/test_remote_prune\.py)$'
+when = '^(bin/remote-prune|lib/common\.sh|tests/test_remote_prune\.py)$'
 run = "python3 tests/test_remote_prune.py"

@@ -1995,6 +1995,95 @@ def test_finish_no_pr(env: Env) -> list[str]:
     return failures
 
 
+def test_finish_renamed_branch(env: Env) -> list[str]:
+    """A pull request pushed from a renamed branch finishes the lane (#292).
+
+    The recorded branch carries none; the worktree's own branch carries
+    the merged one. The rename is a real `git branch -m`, so the
+    recorded name is gone by the time finish cleans up.
+    """
+    failures = []
+    spawn = env.spawn(5)
+    if spawn.returncode != 0:
+        return ["finish renamed branch: the spawn failed"]
+    worktree = lane_worktree(env, 5)
+    head = git_out(worktree, "rev-parse", "HEAD")
+    renamed = "lane/158a-backup-restore"
+    subprocess.run(["git", "-C", str(worktree), "branch", "-q", "-m",
+                    renamed], check=True, capture_output=True)
+    set_pr(env, renamed, 14, "MERGED", head)
+    env.set_pane("tooling-5", HERMES_IDLE)
+    leases = env.leases()
+    if not leases or leases[0].get("pr") != 14:
+        failures.append(f"finish renamed branch: the list's PR column did "
+                        f"not show the renamed branch's pull request: "
+                        f"{leases}")
+    result = env.run("finish", "1")
+    if result.returncode != 0:
+        failures.append(f"finish renamed branch: the finish failed: "
+                        f"{result.stderr.strip()!r}")
+        return failures
+    if worktree.exists():
+        failures.append("finish renamed branch: the worktree is still there")
+    if branch_exists(env, lease_branch(5, 1)):
+        failures.append("finish renamed branch: the branch is still there")
+    if branch_exists(env, renamed):
+        failures.append("finish renamed branch: the renamed branch is still "
+                        "there")
+    if "remote-prune --prune --tree tooling_5" not in env.log("calls.log"):
+        failures.append(f"finish renamed branch: the builder caches were not "
+                        f"pruned: {env.log('calls.log')!r}")
+    leases = env.leases()
+    if not leases or leases[0]["state"] != "released":
+        failures.append(f"finish renamed branch: the lease was not released: "
+                        f"{leases}")
+    elif leases[0].get("outcome") != "merged":
+        failures.append(f"finish renamed branch: the lease was not recorded "
+                        f"finished as merged: {leases[0]}")
+    return failures
+
+
+def test_finish_abandon_renamed_branch(env: Env) -> list[str]:
+    """`--abandon` takes a renamed branch down too.
+
+    The remote-branch lookup and the cleanup follow the branch the
+    closed pull request hangs off, not the name the spawn recorded.
+    """
+    failures = []
+    spawn = env.spawn(5)
+    if spawn.returncode != 0:
+        return ["finish abandon renamed branch: the spawn failed"]
+    worktree = lane_worktree(env, 5)
+    head = git_out(worktree, "rev-parse", "HEAD")
+    renamed = "lane/158a-backup-restore"
+    subprocess.run(["git", "-C", str(worktree), "branch", "-q", "-m",
+                    renamed], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(env.clone), "push", "-q", "origin",
+                    renamed], check=True, capture_output=True)
+    set_pr(env, renamed, 15, "CLOSED", head)
+    env.set_pane("tooling-5", HERMES_IDLE)
+    result = env.run("finish", "--abandon", "1")
+    if result.returncode != 0:
+        failures.append(f"finish abandon renamed branch: the finish failed: "
+                        f"{result.stderr.strip()!r}")
+        return failures
+    if worktree.exists():
+        failures.append("finish abandon renamed branch: the worktree is "
+                        "still there")
+    if branch_exists(env, renamed):
+        failures.append("finish abandon renamed branch: the renamed branch "
+                        "is still there")
+    if not git_out(env.clone, "ls-remote", "origin",
+                   f"refs/heads/{renamed}"):
+        failures.append("finish abandon renamed branch: the remote branch "
+                        "was deleted")
+    leases = env.leases()
+    if not leases or leases[0]["state"] != "released":
+        failures.append(f"finish abandon renamed branch: the lease was not "
+                        f"released: {leases}")
+    return failures
+
+
 def test_finish_abandon(env: Env) -> list[str]:
     """A closed pull request takes the lane down and keeps the branch."""
     failures = []
@@ -4110,6 +4199,8 @@ CASES = [
     ("finish-dirty", test_finish_dirty),
     ("finish-head-mismatch", test_finish_head_mismatch),
     ("finish-no-pr", test_finish_no_pr),
+    ("finish-renamed-branch", test_finish_renamed_branch),
+    ("finish-abandon-renamed-branch", test_finish_abandon_renamed_branch),
     ("finish-abandon", test_finish_abandon),
     ("finish-abandon-ahead", test_finish_abandon_ahead),
     ("finish-abandon-merged", test_finish_abandon_merged),
