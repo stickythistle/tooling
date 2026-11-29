@@ -1148,6 +1148,781 @@ def case_list_does_not_take_the_lock(tmp: Path) -> list[str]:
     return failures
 
 
+def make_passing_repo(dirpath: Path) -> Path:
+    """A repo whose diff earns exactly one passing gate, for the record
+    and submit paths: the verdict line a finished run leaves behind is
+    `==> all gates passed: sentinel`."""
+    repo = make_repo(dirpath, with_gates=False)
+    (repo / "gates.toml").write_text(
+        "[[gates]]\nname = 'sentinel'\nwhen = '\\.py$'\n"
+        "run = 'sh -c \"echo GATE-RAN\"'\n")
+    git(repo, "add", "gates.toml")
+    git(repo, "commit", "-q", "-m", "manifest")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (repo / "lib").mkdir()
+    (repo / "lib" / "thing.py").write_text("# touch\n")
+    git(repo, "add", "lib/thing.py")
+    git(repo, "commit", "-q", "-m", "py diff")
+    return repo
+
+
+def write_submit_stubs(bin_dir: Path) -> None:
+    """Stub systemd-run and systemctl: systemd-run logs its arguments and
+    returns at once without starting anything, so submit is exercised
+    without a user session; systemctl logs what it was asked to stop."""
+    systemd_run = bin_dir / "systemd-run"
+    systemd_run.write_text(
+        "#!/usr/bin/env bash\n"
+        # While systemd-run is called, submit must hold the tree's lock:
+        # the probe is what the overlap test pins.
+        "log=\"$(dirname \"$0\")/systemd_run.log\"\n"
+        "lock=$(find \"${HOME:-/nonexistent}/.local/state/agent-tools/gates\" -name .submit.lock 2>/dev/null | head -1)\n"
+        "if [ -n \"$lock\" ]; then\n"
+        "  if flock -n \"$lock\" true 2>/dev/null; then\n"
+        "    echo submit-lock-free >> \"$log\"\n"
+        "  else\n"
+        "    echo submit-lock-held >> \"$log\"\n"
+        "  fi\n"
+        "else\n"
+        "  echo no-submit-lock-file >> \"$log\"\n"
+        "fi\n"
+        "printf '%s\n' \"$*\" >> \"$log\"\n"
+        "echo \"Started unit\"\n")
+    systemd_run.chmod(0o755)
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\n' \"$*\" >> \"$(dirname \"$0\")/systemctl.log\"\n"
+        "# is-active answers from a marker beside the stub, so a scenario\n"
+        "# can kill the unit a record still names.\n"
+        "if [ \"$1\" = \"--user\" ] && [ \"$2\" = \"is-active\" ]; then\n"
+        "  [ -e \"$(dirname \"$0\")/is_active_fail\" ] && exit 1\n"
+        "  exit 0\n"
+        "fi\n")
+    systemctl.chmod(0o755)
+
+
+def run_gate_verify_env(repo: Path, env: dict, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(GATE_VERIFY), str(repo), *args],
+        capture_output=True, text=True, env=env)
+
+
+def submit_env(home: Path, stub_bin: Path, extra: dict | None = None) -> dict:
+    env = {"HOME": str(home), "PATH": f"{stub_bin}:/usr/bin:/bin",
+           "VERIFY_BASE": "origin/main"}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def case_submit_records_and_returns_at_once(tmp: Path) -> list[str]:
+    """--submit starts the run through systemd-run and returns without
+    waiting for any gate: the record for the head is written as running
+    before the unit would have had time to finish anything."""
+    repo = make_passing_repo(tmp / "submit")
+    home = tmp / "submit_home"
+    home.mkdir()
+    stub_bin = tmp / "submit_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    env = submit_env(home, stub_bin)
+    start = time.time()
+    r = run_gate_verify_env(repo, env, "--submit")
+    failures = []
+    if r.returncode != 0:
+        failures.append(f"submit refused: rc={r.returncode} stderr={r.stderr.strip()}")
+        return failures
+    if time.time() - start > 5:
+        failures.append("submit waited for the run instead of returning")
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    tree = subprocess.run(["readlink", "-f", str(repo)],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    key = subprocess.run(["bash", "-c", f"printf '%s' '{tree}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    rec = home / ".local" / "state" / "agent-tools" / "gates" / key / f"{sha}.json"
+    if not rec.is_file():
+        failures.append(f"submit wrote no record at {rec}")
+        return failures
+    import json as _json
+    record = _json.loads(rec.read_text())
+    if record.get("state") != "running":
+        failures.append(f"record state is {record.get('state')!r}, not running")
+    for field in ("sha", "unit", "log", "start"):
+        if field not in record:
+            failures.append(f"record missing {field}: {record!r}")
+    runlog = stub_bin / "systemd_run.log"
+    if not runlog.is_file() or "--user" not in runlog.read_text():
+        failures.append(f"systemd-run was not asked to start a unit: "
+                        f"{runlog.read_text() if runlog.is_file() else '<absent>'!r}")
+    return failures
+
+
+def case_second_submit_reports_run_in_flight(tmp: Path) -> list[str]:
+    """A second submit of the same head starts no second unit."""
+    repo = make_passing_repo(tmp / "inflight")
+    home = tmp / "inflight_home"
+    home.mkdir()
+    stub_bin = tmp / "inflight_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    env = submit_env(home, stub_bin)
+    failures = []
+    r1 = run_gate_verify_env(repo, env, "--submit")
+    if r1.returncode != 0:
+        failures.append(f"first submit refused: {r1.stderr.strip()}")
+    r2 = run_gate_verify_env(repo, env, "--submit")
+    if r2.returncode != 0:
+        failures.append(f"second submit refused: rc={r2.returncode} "
+                        f"stderr={r2.stderr.strip()}")
+    if "already running" not in r2.stderr:
+        failures.append(f"second submit did not report the run in flight: "
+                        f"stderr={r2.stderr.strip()!r}")
+    runlog = ((stub_bin / "systemd_run.log").read_text()
+              if (stub_bin / "systemd_run.log").is_file() else "")
+    if runlog.count("--unit=") != 1:
+        failures.append(f"second submit started another unit: {runlog!r}")
+    return failures
+
+
+def case_newer_head_cancels_older_run(tmp: Path) -> list[str]:
+    """A newer head cancels the older run on the same tree."""
+    repo = make_passing_repo(tmp / "cancel")
+    home = tmp / "cancel_home"
+    home.mkdir()
+    stub_bin = tmp / "cancel_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    env = submit_env(home, stub_bin)
+    failures = []
+    r1 = run_gate_verify_env(repo, env, "--submit")
+    if r1.returncode != 0:
+        failures.append(f"first submit refused: {r1.stderr.strip()}")
+        return failures
+    (repo / "lib" / "thing.py").write_text("# more\n")
+    git(repo, "add", "lib/thing.py")
+    git(repo, "commit", "-q", "-m", "newer head")
+    r2 = run_gate_verify_env(repo, env, "--submit")
+    if r2.returncode != 0:
+        failures.append(f"second submit refused: {r2.stderr.strip()}")
+        return failures
+    if "cancelled" not in r2.stderr:
+        failures.append(f"newer head did not report cancelling the old run: "
+                        f"stderr={r2.stderr.strip()!r}")
+    stoplog = (stub_bin / "systemctl.log")
+    if not stoplog.is_file() or "stop" not in stoplog.read_text():
+        failures.append("newer head did not stop the older unit")
+    import json as _json
+    tree = subprocess.run(["readlink", "-f", str(repo)],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    key = subprocess.run(["bash", "-c", f"printf '%s' '{tree}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    gate_dir = home / ".local" / "state" / "agent-tools" / "gates" / key
+    states = {}
+    for rec in gate_dir.glob("*.json"):
+        record = _json.loads(rec.read_text())
+        states[record["sha"][:7]] = record["state"]
+    old_sha = git(repo, "rev-parse", "HEAD~1").stdout.strip()[:7]
+    new_sha = git(repo, "rev-parse", "HEAD").stdout.strip()[:7]
+    if states.get(old_sha) != "cancelled":
+        failures.append(f"older run not recorded cancelled: {states!r}")
+    if states.get(new_sha) != "running":
+        failures.append(f"newer run not recorded running: {states!r}")
+    return failures
+
+
+def case_record_exit_writes_verdict(tmp: Path) -> list[str]:
+    """The run the unit starts -- gate-verify with --record-into -- writes
+    its verdict into the record when it ends: state done, the last ==>
+    line, and the exit code."""
+    repo = make_passing_repo(tmp / "record")
+    home = tmp / "record_home"
+    home.mkdir()
+    rec = home / "record.json"
+    log = home / "record.log"
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    tree = subprocess.run(["readlink", "-f", str(repo)],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    rec.write_text('{"sha":"' + sha + '","state":"running","unit":"u",'
+                   f'"log":"{log}","tree":"{tree}","base":"{base_sha(repo)}",'
+                   '"start":0}\n')
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin",
+           "VERIFY_BASE": "origin/main",
+           "XDG_RUNTIME_DIR": str(tmp / "record_runtime")}
+    # The spawned unit redirects output to the log the record names, where
+    # record_exit reads the verdict; reproduce that redirection.
+    with log.open("w") as lf:
+        r = subprocess.run([str(GATE_VERIFY), str(repo),
+                            "--record-into", str(rec)],
+                           stdout=lf, stderr=subprocess.STDOUT, text=True, env=env)
+    failures = []
+    if r.returncode != 0:
+        failures.append(f"recorded run failed: rc={r.returncode} "
+                        f"stderr={r.stderr}")
+        return failures
+    import json as _json
+    record = _json.loads(rec.read_text())
+    if record.get("state") != "done":
+        failures.append(f"record state is {record.get('state')!r}, not done")
+    if record.get("exit") != 0:
+        failures.append(f"record exit is {record.get('exit')!r}, not 0")
+    if "gates passed: sentinel" not in record.get("verdict", ""):
+        failures.append(f"record verdict is {record.get('verdict')!r}")
+    if "end" not in record:
+        failures.append(f"record missing end: {record!r}")
+    return failures
+
+
+
+def base_sha(repo: Path) -> str:
+    """The sha a caller's default base resolves to, so a hand-written
+    record carries the base --status compares."""
+    return git(repo, "rev-parse", "origin/main^{commit}").stdout.strip()
+
+def case_status_prints_recorded_verdict(tmp: Path) -> list[str]:
+    """--status reports what the run recorded: a passing run exits 0 with
+    the verdict line, a head with no record exits non-zero without
+    refusing to say why."""
+    repo = make_passing_repo(tmp / "status")
+    home = tmp / "status_home"
+    home.mkdir()
+    stub_bin = tmp / "status_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    env = submit_env(home, stub_bin)
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    tree = subprocess.run(["readlink", "-f", str(repo)],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    key = subprocess.run(["bash", "-c", f"printf '%s' '{tree}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    gate_dir = home / ".local" / "state" / "agent-tools" / "gates" / key
+    gate_dir.mkdir(parents=True)
+    log = gate_dir / f"{sha}.log"
+    rec = gate_dir / f"{sha}.json"
+    log.write_text("==> all gates passed: sentinel\n")
+    rec.write_text('{"sha":"' + sha + '","state":"done",'
+                   '"verdict":"==> all gates passed: sentinel",'
+                   f'"unit":"u","log":"{log}","base":"{base_sha(repo)}",'
+                   '"start":0,"end":1,"exit":0}\n')
+    failures = []
+    r = run_gate_verify_env(repo, env, "--status")
+    if r.returncode != 0:
+        failures.append(f"status refused a recorded pass: rc={r.returncode} "
+                        f"stderr={r.stderr.strip()}")
+    if "gates passed: sentinel" not in (r.stdout + r.stderr):
+        failures.append(f"status did not print the verdict: {r.stdout!r}")
+    # A moved head finds the record absent; status must say so and never
+    # print a stale verdict.
+    (repo / "lib" / "thing.py").write_text("# more\n")
+    git(repo, "add", "lib/thing.py")
+    git(repo, "commit", "-q", "-m", "moved head")
+    r2 = run_gate_verify_env(repo, env, "--status")
+    if r2.returncode == 0:
+        failures.append(f"status passed a head with no record: {r2.stdout!r}")
+    if "no recorded gate run" not in r2.stderr:
+        failures.append(f"status did not say there is no record: {r2.stderr!r}")
+    return failures
+
+
+def case_dead_running_record_is_resubmitted(tmp: Path) -> list[str]:
+    """A run whose unit died without its EXIT trap leaves its record
+    saying running: the next submit of that head marks it lost and
+    starts a new run."""
+    repo = make_passing_repo(tmp / "dead")
+    home = tmp / "dead_home"
+    home.mkdir()
+    stub_bin = tmp / "dead_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    env = submit_env(home, stub_bin)
+    failures = []
+    r1 = run_gate_verify_env(repo, env, "--submit")
+    if r1.returncode != 0:
+        failures.append(f"first submit refused: {r1.stderr.strip()}")
+        return failures
+    # The unit dies without running its EXIT trap: the record still
+    # says running, is-active now says otherwise.
+    (stub_bin / "is_active_fail").write_text("")
+    r2 = run_gate_verify_env(repo, env, "--submit")
+    if r2.returncode != 0:
+        failures.append(f"resubmit refused: rc={r2.returncode} "
+                        f"stderr={r2.stderr.strip()}")
+        return failures
+    if "already running" in r2.stderr:
+        failures.append(f"resubmit answered 'already running' for a dead "
+                        f"unit: stderr={r2.stderr.strip()!r}")
+    if "lost" not in r2.stderr:
+        failures.append(f"resubmit did not report the lost run: "
+                        f"stderr={r2.stderr.strip()!r}")
+    runlog = (stub_bin / "systemd_run.log")
+    units = (runlog.read_text().count("--unit=")
+             if runlog.is_file() else 0)
+    if units != 2:
+        failures.append(f"resubmit did not start a new unit "
+                        f"(started {units}): {runlog.read_text() if runlog.is_file() else ''!r}")
+    return failures
+
+
+def case_status_reports_lost(tmp: Path) -> list[str]:
+    """--status tells a live run from a dead one: a running record whose
+    unit is gone is lost (its own exit code), a live one is running."""
+    repo = make_passing_repo(tmp / "lost")
+    home = tmp / "lost_home"
+    home.mkdir()
+    stub_bin = tmp / "lost_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    env = submit_env(home, stub_bin)
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    tree = subprocess.run(["readlink", "-f", str(repo)],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    key = subprocess.run(["bash", "-c", f"printf '%s' '{tree}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    gate_dir = home / ".local" / "state" / "agent-tools" / "gates" / key
+    gate_dir.mkdir(parents=True)
+    log = gate_dir / f"{sha}.log"
+    rec = gate_dir / f"{sha}.json"
+    log.write_text("")
+    rec.write_text('{"sha":"' + sha + '","state":"running",'
+                   '"unit":"dead-unit","log":"' + str(log) + '",'
+                   f'"base":"{base_sha(repo)}","start":0}}\n')
+    failures = []
+    (stub_bin / "is_active_fail").write_text("")
+    r = run_gate_verify_env(repo, env, "--status")
+    if r.returncode != 4:
+        failures.append(f"status of a dead unit exited {r.returncode}, "
+                        f"expected 4 (lost): stderr={r.stderr.strip()!r}")
+    if "lost" not in (r.stdout + r.stderr):
+        failures.append(f"status did not report the run as lost: "
+                        f"stdout={r.stdout!r}")
+    # The unit comes back: the same record is running again.
+    (stub_bin / "is_active_fail").unlink()
+    r2 = run_gate_verify_env(repo, env, "--status")
+    if r2.returncode != 3:
+        failures.append(f"status of a live unit exited {r2.returncode}, "
+                        f"expected 3 (running): stderr={r2.stderr.strip()!r}")
+    if "running" not in r2.stdout:
+        failures.append(f"status did not report the live run as running: "
+                        f"stdout={r2.stdout!r}")
+    return failures
+
+
+def case_moved_before_run_is_stale(tmp: Path) -> list[str]:
+    """A record for sha A proves only a run that tested A. The checkout
+    moves to B before the worker starts: the run refuses to test and the
+    record for A is stale, never a pass."""
+    repo = make_passing_repo(tmp / "moved_before")
+    home = tmp / "moved_before_home"
+    home.mkdir()
+    stub_bin = tmp / "moved_before_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    env = submit_env(home, stub_bin)
+    failures = []
+    r = run_gate_verify_env(repo, env, "--submit")
+    if r.returncode != 0:
+        failures.append(f"submit refused: {r.stderr.strip()}")
+        return failures
+    sha_a = git(repo, "rev-parse", "HEAD").stdout.strip()
+    key = subprocess.run(["bash", "-c",
+                          f"printf '%s' '{repo.resolve()}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    rec = home / ".local" / "state" / "agent-tools" / "gates" / key / f"{sha_a}.json"
+    if not rec.is_file():
+        failures.append(f"no record for {sha_a[:7]}")
+        return failures
+    log = home / ".local" / "state" / "agent-tools" / "gates" / key / f"{sha_a}.log"
+    # The checkout moves to B before the unit's first step.
+    (repo / "lib" / "thing.py").write_text("# moved\n")
+    git(repo, "add", "lib/thing.py")
+    git(repo, "commit", "-q", "-m", "moved to B")
+    with log.open("a") as lf:
+        r = run_gate_verify_env(repo, env, "--record-into", str(rec))
+    if r.returncode == 0:
+        failures.append("worker ran on a tree at another sha")
+    import json as _json
+    record = _json.loads(rec.read_text())
+    if record.get("state") != "stale":
+        failures.append(f"record state is {record.get('state')!r}, not stale")
+    # A stale record is never a pass: with A checked out again, status
+    # reports it under its own exit code, and pr-ready only trusts 0.
+    git(repo, "reset", "-q", "--hard", sha_a)
+    r = run_gate_verify_env(repo, env, "--status")
+    if r.returncode != 5:
+        failures.append(f"status of a stale record exited {r.returncode}, "
+                        f"expected 5: stderr={r.stderr.strip()!r}")
+    if "stale" not in (r.stdout + r.stderr):
+        failures.append(f"status did not report stale: {r.stdout!r}")
+    return failures
+
+
+def case_moved_during_run_is_stale(tmp: Path) -> list[str]:
+    """The checkout can move while the gates run: a gate that commits on
+    the tree it is testing leaves the record stale at the end, even
+    though every gate passed."""
+    repo = make_repo(tmp / "moved_during", with_gates=False)
+    (repo / "gates.toml").write_text(
+        "[[gates]]\nname = 'mover'\nwhen = '\\.py$'\n"
+        "run = 'sh -c \"git commit --allow-empty -qm moved-during-run\"'\n")
+    git(repo, "add", "gates.toml")
+    git(repo, "commit", "-q", "-m", "manifest")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (repo / "lib").mkdir()
+    (repo / "lib" / "thing.py").write_text("# touch\n")
+    git(repo, "add", "lib/thing.py")
+    git(repo, "commit", "-q", "-m", "py diff")
+    home = tmp / "moved_during_home"
+    home.mkdir()
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    tree = subprocess.run(["readlink", "-f", str(repo)],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    key = subprocess.run(["bash", "-c",
+                          f"printf '%s' '{tree}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    gate_dir = home / ".local" / "state" / "agent-tools" / "gates" / key
+    gate_dir.mkdir(parents=True)
+    rec = gate_dir / f"{sha}.json"
+    log = gate_dir / f"{sha}.log"
+    rec.write_text('{"sha":"' + sha + '","state":"running","unit":"u",'
+                   f'"log":"{log}","tree":"{tree}","base":"{base_sha(repo)}",'
+                   '"start":0}\n')
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin",
+           "VERIFY_BASE": "origin/main",
+           "XDG_RUNTIME_DIR": str(tmp / "moved_during_runtime")}
+    with log.open("w") as lf:
+        r = subprocess.run([str(GATE_VERIFY), str(repo),
+                            "--record-into", str(rec)],
+                           stdout=lf, stderr=subprocess.STDOUT, text=True, env=env)
+    failures = []
+    if r.returncode != 0:
+        failures.append(f"run with a moving gate failed: rc={r.returncode}")
+        return failures
+    import json as _json
+    record = _json.loads(rec.read_text())
+    if record.get("state") != "stale":
+        failures.append(f"a pass recorded for a sha the tree left mid-run: "
+                        f"state={record.get('state')!r}")
+    if record.get("verdict"):
+        failures.append(f"stale record kept a verdict: {record.get('verdict')!r}")
+    # The tree returns to the recorded sha: the stale record must answer
+    # for it, and never as a pass.
+    git(repo, "reset", "-q", "--hard", sha)
+    r = run_gate_verify_env(repo, env, "--status")
+    if r.returncode != 5:
+        failures.append(f"status of a stale record exited {r.returncode}, "
+                        f"expected 5: stderr={r.stderr.strip()!r}")
+    if "stale" not in (r.stdout + r.stderr):
+        failures.append(f"status did not report stale: {r.stdout!r}")
+    return failures
+
+
+def case_dirty_tree_submit_is_stale(tmp: Path) -> list[str]:
+    """A submit whose tree carries uncommitted edits records stale, and
+    the worker refuses to run."""
+    repo = make_passing_repo(tmp / "dirty_submit")
+    home = tmp / "dirty_submit_home"
+    home.mkdir()
+    stub_bin = tmp / "dirty_submit_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    env = submit_env(home, stub_bin)
+    failures = []
+    r = run_gate_verify_env(repo, env, "--submit")
+    if r.returncode != 0:
+        failures.append(f"submit refused: {r.stderr.strip()}")
+        return failures
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    key = subprocess.run(["bash", "-c",
+                          f"printf '%s' '{repo.resolve()}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    gate_dir = home / ".local" / "state" / "agent-tools" / "gates" / key
+    rec = gate_dir / f"{sha}.json"
+    log = gate_dir / f"{sha}.log"
+    # An uncommitted edit: HEAD matches the record, the inputs differ.
+    (repo / "lib" / "thing.py").write_text("# local fix\n")
+    with log.open("a") as lf:
+        r = run_gate_verify_env(repo, env, "--record-into", str(rec))
+    if r.returncode == 0:
+        failures.append("worker ran on a dirty tree")
+    import json as _json
+    record = _json.loads(rec.read_text())
+    if record.get("state") != "stale":
+        failures.append(f"dirty submit left state {record.get('state')!r}, "
+                        f"expected stale")
+    r = run_gate_verify_env(repo, env, "--status")
+    if r.returncode != 5:
+        failures.append(f"status of a stale record exited {r.returncode}, "
+                        f"expected 5: stderr={r.stderr.strip()!r}")
+    return failures
+
+
+def case_dirty_during_run_is_stale(tmp: Path) -> list[str]:
+    """A gate that leaves an untracked file behind dirties the inputs
+    mid-run: the end check writes stale even though every gate passed."""
+    repo = make_repo(tmp / "dirty_during", with_gates=False)
+    (repo / "gates.toml").write_text(
+        "[[gates]]\nname = 'dirtier'\nwhen = '\\.py$'\n"
+        "run = 'sh -c \"echo dirt > dirt.tmp\"'\n")
+    git(repo, "add", "gates.toml")
+    git(repo, "commit", "-q", "-m", "manifest")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (repo / "lib").mkdir()
+    (repo / "lib" / "thing.py").write_text("# touch\n")
+    git(repo, "add", "lib/thing.py")
+    git(repo, "commit", "-q", "-m", "py diff")
+    home = tmp / "dirty_during_home"
+    home.mkdir()
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    tree = subprocess.run(["readlink", "-f", str(repo)],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    key = subprocess.run(["bash", "-c",
+                          f"printf '%s' '{tree}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    gate_dir = home / ".local" / "state" / "agent-tools" / "gates" / key
+    gate_dir.mkdir(parents=True)
+    rec = gate_dir / f"{sha}.json"
+    log = gate_dir / f"{sha}.log"
+    rec.write_text('{"sha":"' + sha + '","state":"running","unit":"u",'
+                   f'"log":"{log}","tree":"{tree}","base":"{base_sha(repo)}",'
+                   '"start":0}\n')
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin",
+           "VERIFY_BASE": "origin/main",
+           "XDG_RUNTIME_DIR": str(tmp / "dirty_during_runtime")}
+    with log.open("w") as lf:
+        r = subprocess.run([str(GATE_VERIFY), str(repo),
+                            "--record-into", str(rec)],
+                           stdout=lf, stderr=subprocess.STDOUT, text=True, env=env)
+    failures = []
+    if r.returncode != 0:
+        failures.append(f"run with a dirtying gate failed: rc={r.returncode}")
+        return failures
+    import json as _json
+    record = _json.loads(rec.read_text())
+    if record.get("state") != "stale":
+        failures.append(f"a pass recorded for dirtied inputs: "
+                        f"state={record.get('state')!r}")
+    if record.get("verdict"):
+        failures.append(f"stale record kept a verdict: {record.get('verdict')!r}")
+    return failures
+
+
+def case_overlapping_submits_serialize(tmp: Path) -> list[str]:
+    """Two submits of one head started together: one unit starts, the
+    other reports the run in flight, and the submit lock is held from
+    the record read through systemd-run returning."""
+    repo = make_passing_repo(tmp / "overlap")
+    home = tmp / "overlap_home"
+    home.mkdir()
+    stub_bin = tmp / "overlap_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    env = submit_env(home, stub_bin)
+    failures = []
+    procs = [
+        subprocess.Popen([str(GATE_VERIFY), str(repo), "--submit"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, env=env)
+        for _ in range(2)
+    ]
+    outs = [p.communicate() for p in procs]
+    for i, (p, (out, err)) in enumerate(zip(procs, outs)):
+        if p.returncode != 0:
+            failures.append(f"submit {i} exited {p.returncode}: {err.strip()}")
+    combined = "\n".join(err for _, err in outs)
+    if "already running" not in combined:
+        failures.append(f"no submit reported the run in flight: {combined!r}")
+    runlog = stub_bin / "systemd_run.log"
+    text = runlog.read_text() if runlog.is_file() else ""
+    if text.count("--unit=") != 1:
+        failures.append(f"overlapping submits started {text.count('--unit=')} "
+                        f"units: {text!r}")
+    if "submit-lock-held" not in text:
+        failures.append(f"submit did not hold the lock while systemd-run "
+                        f"ran: {text!r}")
+    for bad in ("submit-lock-free", "no-submit-lock-file"):
+        if bad in text:
+            failures.append(f"lock probe reported {bad}: {text!r}")
+    import json as _json
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    key = subprocess.run(["bash", "-c",
+                          f"printf '%s' '{repo.resolve()}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    rec = home / ".local" / "state" / "agent-tools" / "gates" / key / f"{sha}.json"
+    record = _json.loads(rec.read_text())
+    if record.get("state") != "running":
+        failures.append(f"record left in state {record.get('state')!r}, "
+                        f"expected running")
+    return failures
+
+
+def make_base_repo(dirpath: Path) -> tuple[Path, str, str]:
+    """A repo whose origin/main sits at HEAD, so the default base sees an
+    empty diff and a submit against the older base (the manifest commit)
+    sees the .py change. Returns (repo, base_sha, head_sha)."""
+    repo = make_repo(dirpath, with_gates=False)
+    (repo / "gates.toml").write_text(
+        "[[gates]]\nname = 'sentinel'\nwhen = '\\.py$'\n"
+        "run = 'sh -c \"echo GATE-RAN\"'\n")
+    git(repo, "add", "gates.toml")
+    git(repo, "commit", "-q", "-m", "manifest")
+    base = git(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / "lib").mkdir()
+    (repo / "lib" / "thing.py").write_text("# touch\n")
+    git(repo, "add", "lib/thing.py")
+    git(repo, "commit", "-q", "-m", "py diff")
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    # origin/main at HEAD: the default base's diff is empty, and only a
+    # submit that names the older base earns the gate.
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return repo, base, head
+
+
+def case_submit_records_and_worker_uses_base(tmp: Path) -> list[str]:
+    """The run records the base it was selected against and the worker
+    selects against that base: with origin/main at HEAD, only the
+    recorded base's diff earns the gate."""
+    repo, base, head = make_base_repo(tmp / "base_carry")
+    home = tmp / "base_carry_home"
+    home.mkdir()
+    stub_bin = tmp / "base_carry_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    env = submit_env(home, stub_bin, {"VERIFY_BASE": base})
+    failures = []
+    r = run_gate_verify_env(repo, env, "--submit")
+    if r.returncode != 0:
+        failures.append(f"submit refused: {r.stderr.strip()}")
+        return failures
+    import json as _json
+    key = subprocess.run(["bash", "-c",
+                          f"printf '%s' '{repo.resolve()}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    gate_dir = home / ".local" / "state" / "agent-tools" / "gates" / key
+    rec = gate_dir / f"{head}.json"
+    record = _json.loads(rec.read_text())
+    if record.get("base") != base:
+        failures.append(f"record base is {record.get('base')!r}, expected {base!r}")
+    runlog = (stub_bin / "systemd_run.log").read_text()
+    if f"--record-base {base}" not in runlog:
+        failures.append(f"worker was not passed the base: {runlog!r}")
+    # The worker: the record's base overrides the environment's default,
+    # whose diff is empty and would run nothing.
+    log = gate_dir / f"{head}.log"
+    worker_env = submit_env(home, stub_bin)
+    with log.open("w") as lf:
+        r = subprocess.run([str(GATE_VERIFY), str(repo),
+                            "--record-into", str(rec),
+                            "--record-base", base],
+                           stdout=lf, stderr=subprocess.STDOUT, text=True,
+                           env=worker_env)
+    if r.returncode != 0:
+        failures.append(f"worker failed on the recorded base: rc={r.returncode}")
+        return failures
+    if "GATE-RAN" not in log.read_text():
+        failures.append("worker selected no gate against the recorded base "
+                        f"(default base diff is empty): {log.read_text()!r}")
+    record = _json.loads(rec.read_text())
+    if record.get("state") != "done" or record.get("exit") != 0:
+        failures.append(f"worker did not record a pass: {record!r}")
+    return failures
+
+
+def case_pass_not_reused_for_another_base(tmp: Path) -> list[str]:
+    """A pass selected against one base's diff cannot speak for another's:
+    --status answers with a pass only when the caller's base matches the
+    record's, and counts any other record as no record."""
+    repo, base, head = make_base_repo(tmp / "base_reuse")
+    home = tmp / "base_reuse_home"
+    home.mkdir()
+    stub_bin = tmp / "base_reuse_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    key = subprocess.run(["bash", "-c",
+                          f"printf '%s' '{repo.resolve()}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    gate_dir = home / ".local" / "state" / "agent-tools" / "gates" / key
+    gate_dir.mkdir(parents=True)
+    log = gate_dir / f"{head}.log"
+    rec = gate_dir / f"{head}.json"
+    log.write_text("")
+    rec.write_text('{"sha":"' + head + '","state":"done",'
+                   '"verdict":"==> all gates passed: sentinel",'
+                   f'"unit":"u","log":"{log}","tree":"{repo.resolve()}",'
+                   f'"base":"{base}","start":0,"end":1,"exit":0}}\n')
+    env = submit_env(home, stub_bin)
+    failures = []
+    # The caller's base (origin/main, at HEAD) is another base: no record.
+    r = run_gate_verify_env(repo, env, "--status")
+    if r.returncode != 2:
+        failures.append(f"a pass for another base was reused: rc={r.returncode} "
+                        f"stdout={r.stdout!r}")
+    if "no recorded gate run" not in r.stderr:
+        failures.append(f"base mismatch was not reported as no record: "
+                        f"stderr={r.stderr.strip()!r}")
+    # The caller's base matching the record's: the pass answers.
+    r2 = run_gate_verify_env(repo, submit_env(home, stub_bin, {"VERIFY_BASE": base}),
+                             "--status")
+    if r2.returncode != 0:
+        failures.append(f"a pass for the caller's base was refused: "
+                        f"rc={r2.returncode} stderr={r2.stderr.strip()!r}")
+    if "gates passed: sentinel" not in (r2.stdout + r2.stderr):
+        failures.append(f"matching-base status did not print the verdict: "
+                        f"{r2.stdout!r}")
+    return failures
+
+
+def case_submit_other_base_is_retryable(tmp: Path) -> list[str]:
+    """A live run for one head covers only its own base: a second submit
+    against another base exits 3, names the base it must wait for, and
+    starts no second unit -- the unit name is per head."""
+    repo, base, head = make_base_repo(tmp / "ab")
+    home = tmp / "ab_home"
+    home.mkdir()
+    stub_bin = tmp / "ab_bin"
+    stub_bin.mkdir()
+    write_submit_stubs(stub_bin)
+    failures = []
+    r_a = run_gate_verify_env(repo, submit_env(home, stub_bin, {"VERIFY_BASE": base}),
+                              "--submit")
+    if r_a.returncode != 0:
+        failures.append(f"submit for base A refused: {r_a.stderr.strip()}")
+        return failures
+    # A different base, same head, while A's run is still live.
+    r_b = run_gate_verify_env(repo, submit_env(home, stub_bin, {"VERIFY_BASE": head}),
+                              "--submit")
+    if r_b.returncode != 3:
+        failures.append(f"submit for base B exited {r_b.returncode}, expected 3: "
+                        f"stderr={r_b.stderr.strip()!r}")
+    if "against base" not in r_b.stderr or "resubmit when it ends" not in r_b.stderr:
+        failures.append(f"submit for base B did not name the running base and "
+                        f"the retry: stderr={r_b.stderr.strip()!r}")
+    if r_b.returncode == 0 and "already running" in r_b.stderr:
+        failures.append("submit for base B reported A's run as covering B")
+    import json as _json
+    key = subprocess.run(["bash", "-c",
+                          f"printf '%s' '{repo.resolve()}' | sha1sum | cut -d' ' -f1"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    rec = home / ".local" / "state" / "agent-tools" / "gates" / key / f"{head}.json"
+    record = _json.loads(rec.read_text())
+    if record.get("base") != base:
+        failures.append(f"record left base {record.get('base')!r}, expected A's")
+    if record.get("state") != "running":
+        failures.append(f"record left state {record.get('state')!r}")
+    runlog = (stub_bin / "systemd_run.log")
+    units = (runlog.read_text().count("--unit=")
+             if runlog.is_file() else 0)
+    if units != 1:
+        failures.append(f"a second submit for another base started a unit "
+                        f"(started {units})")
+    # Same head, same base: still the in-flight answer, exit 0.
+    r_same = run_gate_verify_env(repo, submit_env(home, stub_bin, {"VERIFY_BASE": base}),
+                                 "--submit")
+    if r_same.returncode != 0 or "already running" not in r_same.stderr:
+        failures.append(f"same-base resubmit did not report the run in flight: "
+                        f"rc={r_same.returncode} stderr={r_same.stderr.strip()!r}")
+    return failures
+
+
 def main() -> int:
     failures = []
     with tempfile.TemporaryDirectory() as t:
@@ -1189,6 +1964,36 @@ def main() -> int:
              case_gate_failure_still_runs_the_next_gate),
             ("--list does not take the tree's lock",
              case_list_does_not_take_the_lock),
+            ("--submit records the run and returns at once",
+             case_submit_records_and_returns_at_once),
+            ("a second submit of the same head reports the run in flight",
+             case_second_submit_reports_run_in_flight),
+            ("a newer head cancels the older run",
+             case_newer_head_cancels_older_run),
+            ("a recorded run writes its verdict when it ends",
+             case_record_exit_writes_verdict),
+            ("--status prints the recorded verdict",
+             case_status_prints_recorded_verdict),
+            ("a dead running record is resubmitted, not waited on",
+             case_dead_running_record_is_resubmitted),
+            ("--status reports a dead unit's run as lost",
+             case_status_reports_lost),
+            ("a checkout moved before the run leaves the record stale",
+             case_moved_before_run_is_stale),
+            ("a checkout moved during the run leaves the record stale",
+             case_moved_during_run_is_stale),
+            ("a dirty tree at submit leaves the record stale",
+             case_dirty_tree_submit_is_stale),
+            ("a tree dirtied during the run leaves the record stale",
+             case_dirty_during_run_is_stale),
+            ("overlapping submits serialize on one unit",
+             case_overlapping_submits_serialize),
+            ("a submit records its base and the worker uses it",
+             case_submit_records_and_worker_uses_base),
+            ("a pass for another base counts as no record",
+             case_pass_not_reused_for_another_base),
+            ("a submit against another base is retryable",
+             case_submit_other_base_is_retryable),
         ]:
             try:
                 failures.extend(fn(tmp))

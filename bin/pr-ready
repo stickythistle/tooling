@@ -236,9 +236,15 @@ report() {
 # on a host other branches are queued against, so it runs only once the cheap
 # answers are all yes.
 if [ "$VERIFY" -eq 1 ]; then
-	echo "==> gate-verify $SRC" >&2
-	gate-verify "$SRC" >&2 || refuse "gate-verify failed"
-	[ ${#FAILED[@]} -eq 0 ] || report
+	# A recorded pass is evidence that already exists; --status exits 0
+	# only for a finished passing run on this exact head.
+	if gate-verify --status "$SRC" >&2; then
+		echo "==> gate-verify: recorded pass for ${LOCAL_OID:0:7}" >&2
+	else
+		echo "==> gate-verify $SRC" >&2
+		gate-verify "$SRC" >&2 || refuse "gate-verify failed"
+		[ ${#FAILED[@]} -eq 0 ] || report
+	fi
 fi
 
 # Last, because it is the only step asking about the writing rather than the
