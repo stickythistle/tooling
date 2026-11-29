@@ -196,7 +196,8 @@ if ARGS[:1] == ["api"]:
                 "nodes": [], "pageInfo": {"hasNextPage": False}}}}}})))
         sys.exit(0)
     if endpoint.endswith("/actions/workflows"):
-        print(read("workflow_count", "0").strip())
+        # One registered workflow path per line, or none.
+        sys.stdout.write(read("workflow_paths", ""))
         sys.exit(0)
     posted = re.search(r"/pulls/(\d+)/reviews$", endpoint)
     if posted:
@@ -318,7 +319,8 @@ def install(data_dir: Path, oid: str, branch: str, *prs: int) -> None:
     """The fixtures a run reads: the pull request, its checks, the login."""
     data_dir.mkdir(parents=True, exist_ok=True)
     view = {"state": "OPEN", "isDraft": True, "headRefName": branch,
-            "headRefOid": oid, "mergeable": "MERGEABLE"}
+           "headRefOid": oid, "mergeable": "MERGEABLE",
+           "baseRefName": "main", "baseRefOid": oid}
     for pr in prs or (42,):
         (data_dir / f"pr_view_{pr}.json").write_text(json.dumps(view))
     shutil.copy(FIXTURES / "gh_pr_checks_pass.json",
