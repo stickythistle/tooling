@@ -167,7 +167,15 @@ run_suite "$@"
 pre_rc=$?
 set -e
 
-if [ "$pre_rc" -eq 126 ] || [ "$pre_rc" -eq 127 ]; then
+# Exit codes that mean the suite never started, so nothing was measured:
+# 127 the command does not exist, 126 it is not executable (absent
+# toolchain, a renamed recipe); 4 is remote-task's builder-space refusal
+# (the builder had no disk for the suite to run on).
+suite_never_ran() {
+	[ "$1" -eq 126 ] || [ "$1" -eq 127 ] || [ "$1" -eq 4 ]
+}
+
+if suite_never_ran "$pre_rc"; then
 	echo
 	echo "UNPROVABLE: the test command did not run (exit $pre_rc)." >&2
 	echo "            Nothing was measured, so this is neither a pass nor a failure." >&2
@@ -206,15 +214,14 @@ if [ $rc -eq 0 ]; then
 fi
 
 # A suite that could not start also exits non-zero, and counting that as proof
-# is the one way this gate can report a result it did not measure. 127 and 126
-# are the shell saying the command is missing or not executable -- an absent
-# toolchain, a recipe that was renamed.
+# is the one way this gate can report a result it did not measure. 127, 126
+# and 4 all mean the suite never started, and never produced an assertion.
 #
 # It does not catch every such case: a suite that fails to compile is
 # indistinguishable here from one whose assertion fired, and both exit 1. What
 # makes the result trustworthy is the pre-run: the same command passed on the
 # unmodified tree moments earlier, so something the revert did is what changed.
-if [ $rc -eq 127 ] || [ $rc -eq 126 ]; then
+if suite_never_ran "$rc"; then
 	echo
 	echo "UNPROVABLE: the test command did not run (exit $rc)." >&2
 	echo "            Nothing was measured, so this is neither a pass nor a failure." >&2
