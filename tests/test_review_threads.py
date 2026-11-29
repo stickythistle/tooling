@@ -16,6 +16,9 @@ What is pinned here:
   refusals;
 - a thread is answered when it is resolved or when somebody replied to
   it, and the rule reads the same in both callers;
+- a review body or a conversation comment waits for the implementer's
+  answer, an empty body and the implementer's own never wait, and the
+  rule reads the same in both callers;
 - the query lives in one file, so a fix to it lands in one place.
 
 No network: a stub gh answers every call.
@@ -278,11 +281,132 @@ def case_the_query_lives_in_one_file(failures: list[str]) -> None:
         fail(failures, "the query: the shared module holds no copy")
     if "totalCount" not in shared:
         fail(failures, "the rule: the shared module holds no copy")
+    if "unanswered_posts" not in shared:
+        fail(failures, "the posts rule: the shared module holds no copy")
     for name in ("bin/merge-check", "lib/teammate.py", "lib/merge_check.py"):
         text = (REPO_ROOT / name).read_text()
         for marker in ("reviewThreads", "totalCount"):
             if marker in text:
                 fail(failures, f"the query: {name} holds a copy of {marker}")
+        if name != "lib/merge_check.py" and "unanswered_posts" not in text:
+            fail(failures, f"the posts rule: {name} does not ask the shared "
+                 "module for it")
+
+
+def review_node(login: str = "the-reviewer", body: str = "a finding",
+                submitted_at: str = "2026-01-02T00:00:00Z",
+                state: str = "COMMENTED") -> dict:
+    """One review, as the API prints it."""
+    return {"user": {"login": login}, "body": body, "state": state,
+            "submitted_at": submitted_at}
+
+
+def comment_node(login: str = "the-reviewer", body: str = "a comment",
+                 created_at: str = "2026-01-02T00:00:00Z") -> dict:
+    """One conversation comment, as the API prints it."""
+    return {"user": {"login": login}, "body": body,
+            "created_at": created_at}
+
+
+def case_a_review_body_waits_for_an_answer(failures: list[str]) -> None:
+    posts = review_threads.unanswered_posts(
+        [review_node()], [], ["the-implementer"])
+    if posts != [{"login": "the-reviewer",
+                  "created_at": "2026-01-02T00:00:00Z", "kind": "review"}]:
+        fail(failures, "posts: a review body with no answer", str(posts))
+
+
+def case_a_conversation_comment_waits_for_an_answer(
+        failures: list[str]) -> None:
+    posts = review_threads.unanswered_posts(
+        [], [comment_node()], ["the-implementer"])
+    if posts != [{"login": "the-reviewer",
+                  "created_at": "2026-01-02T00:00:00Z", "kind": "comment"}]:
+        fail(failures, "posts: a comment with no answer", str(posts))
+
+
+def case_an_empty_body_never_waits(failures: list[str]) -> None:
+    posts = review_threads.unanswered_posts(
+        [review_node(body=""), review_node(body="   ")],
+        [comment_node(body="")], ["the-implementer"])
+    if posts:
+        fail(failures, "posts: an empty body was counted", str(posts))
+
+
+def case_the_implementers_own_body_never_waits(failures: list[str]) -> None:
+    posts = review_threads.unanswered_posts(
+        [review_node(login="the-implementer")],
+        [comment_node(login="The-Implementer")], ["the-implementer"])
+    if posts:
+        fail(failures, "posts: the implementer's own post was counted",
+             str(posts))
+
+
+def case_a_later_implementer_post_answers(failures: list[str]) -> None:
+    # A later comment or review from the implementer answers a post;
+    # an earlier one answers nothing.
+    for answer in (comment_node(login="the-implementer",
+                                created_at="2026-01-03T00:00:00Z"),
+                   review_node(login="the-implementer",
+                               submitted_at="2026-01-03T00:00:00Z")):
+        posts = review_threads.unanswered_posts(
+            [review_node()], [answer], ["the-implementer"])
+        if posts:
+            fail(failures, "posts: a later implementer post did not answer",
+                 str(posts))
+    posts = review_threads.unanswered_posts(
+        [review_node()],
+        [comment_node(login="the-implementer",
+                      created_at="2026-01-01T00:00:00Z")],
+        ["the-implementer"])
+    if not posts:
+        fail(failures, "posts: an earlier implementer post answered")
+
+
+def case_a_post_without_a_time_waits(failures: list[str]) -> None:
+    posts = review_threads.unanswered_posts(
+        [review_node(submitted_at="")],
+        [comment_node(login="the-implementer",
+                      created_at="2026-01-03T00:00:00Z")],
+        ["the-implementer"])
+    if not posts:
+        fail(failures, "posts: a post without a time was dropped")
+
+
+def case_an_approval_never_waits(failures: list[str]) -> None:
+    # The approval comes after the implementer's last post and carries
+    # a body; it is the loop's answer, not a post waiting for one.
+    reply = comment_node(login="the-implementer",
+                         created_at="2026-01-03T00:00:00Z")
+    for state in ("APPROVED", "DISMISSED"):
+        posts = review_threads.unanswered_posts(
+            [review_node(state=state, submitted_at="2026-01-04T00:00:00Z",
+                         body="looks good")], [reply],
+            ["the-implementer"])
+        if posts:
+            fail(failures, f"posts: a {state} review with a body waited",
+                 str(posts))
+
+
+def case_a_changes_requested_body_after_the_reply_waits(
+        failures: list[str]) -> None:
+    reply = comment_node(login="the-implementer",
+                         created_at="2026-01-03T00:00:00Z")
+    posts = review_threads.unanswered_posts(
+        [review_node(state="CHANGES_REQUESTED",
+                     submitted_at="2026-01-04T00:00:00Z")], [reply],
+        ["the-implementer"])
+    if not posts:
+        fail(failures, "posts: a CHANGES_REQUESTED body after the last "
+             "reply did not wait")
+
+
+def case_a_bot_post_never_waits(failures: list[str]) -> None:
+    bot = comment_node(login="ci-bot")
+    bot["user"]["type"] = "Bot"
+    posts = review_threads.unanswered_posts([bot], [], ["the-implementer"])
+    if posts:
+        fail(failures, "posts: a bot's post was counted", str(posts))
 
 
 CASES = (
@@ -297,6 +421,15 @@ CASES = (
     case_the_location_names_the_line,
     case_the_author_names_who_started_the_thread,
     case_the_query_lives_in_one_file,
+    case_a_review_body_waits_for_an_answer,
+    case_a_conversation_comment_waits_for_an_answer,
+    case_an_empty_body_never_waits,
+    case_the_implementers_own_body_never_waits,
+    case_a_later_implementer_post_answers,
+    case_an_approval_never_waits,
+    case_a_changes_requested_body_after_the_reply_waits,
+    case_a_post_without_a_time_waits,
+    case_a_bot_post_never_waits,
 )
 
 

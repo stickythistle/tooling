@@ -20,6 +20,8 @@ What is pinned here:
 - a head that already carries a teammate review skips the second review;
 - a teammate finding nobody has answered refuses by path:line, and the
   same pull request passes once somebody answers it;
+- a review body or a conversation comment from another login refuses
+  until the implementer has answered it, and passes once they have;
 - a run with no findings still posts a review, so the head counts as
   checked;
 - every run leaves a row in the findings ledger, with the stage and the
@@ -211,6 +213,22 @@ if ARGS[:1] == ["api"]:
             print(json.dumps({"id": 4242, "html_url": "",
                               "user": {"login": read("login", "lane").strip()}}))
             sys.exit(0)
+        if "--slurp" in ARGS:
+            # `--paginate --slurp` hands the caller every page as one
+            # array; without --paginate the first page is all there is,
+            # the way gh answers, so a caller that stopped asking gets
+            # caught here.
+            number = posted.group(1)
+            flat = json.loads(
+                read("reviews_%s.json" % number, read("reviews.json", "[]")))
+            pages = jread("reviews_pages_%s.json" % number,
+                          jread("reviews_pages.json", None))
+            if pages is None:
+                pages = [flat]
+            if "--paginate" not in ARGS:
+                pages = [pages[0]]
+            print(json.dumps(pages))
+            sys.exit(0)
         print(read("reviews_%s.json" % posted.group(1),
                    read("reviews.json", "[]")))
         sys.exit(0)
@@ -221,6 +239,18 @@ if ARGS[:1] == ["api"]:
         sys.exit(0)
     issue = re.search(r"/issues/(\d+)/comments$", endpoint)
     if issue:
+        if "--slurp" in ARGS:
+            flat = json.loads(
+                read("issue_comments_%s.json" % issue.group(1),
+                     read("issue_comments.json", "[]")))
+            pages = jread("issue_comments_pages_%s.json" % issue.group(1),
+                          jread("issue_comments_pages.json", None))
+            if pages is None:
+                pages = [flat]
+            if "--paginate" not in ARGS:
+                pages = [pages[0]]
+            print(json.dumps(pages))
+            sys.exit(0)
         print(read("issue_comments_%s.json" % issue.group(1),
                    read("issue_comments.json", "[]")))
         sys.exit(0)
@@ -696,6 +726,113 @@ def main() -> int:
                  f"rc={r.returncode} stderr={r.stderr.strip()!r}")
         elif not (data / "ready_called").exists():
             fail(failures, "answered: the PR was not promoted")
+
+        # Scenario 8b: a review body or a conversation comment from a
+        # login other than the implementer's waits for the implementer's
+        # answer, the same rule merge-check reads. A body with a later
+        # implementer comment passes.
+        data = tmp / "data_unanswered_posts"
+        install(data, oid, branch)
+        (data / "reviews.json").write_text(json.dumps([
+            {"id": 98, "user": {"login": "the-owner"},
+             "submitted_at": "2026-01-02T00:00:00Z",
+             "body": "the merge conflict has to be resolved"}]))
+        (data / "issue_comments.json").write_text(json.dumps([
+            {"id": 97, "user": {"login": "the-owner"},
+             "created_at": "2026-01-03T00:00:00Z",
+             "body": "one more thing"}]))
+        binding = write_binding(
+            tmp / "roles_unanswered_posts.toml", backend,
+            candidates=[{"backend": "stub:one", "model": "model-b"}],
+            owner_model="model-b")
+        r = run_pr_ready(worktree, bin_dir, data, binding,
+                         "--teammate", "--implementer-model", "model-a")
+        if r.returncode == 0:
+            fail(failures, "unanswered posts: the run passed",
+                 f"stderr={r.stderr.strip()!r}")
+        elif "the-owner" not in r.stderr:
+            fail(failures, "unanswered posts: the refusal does not name the "
+                 "author", r.stderr.strip())
+        if (data / "ready_called").exists():
+            fail(failures, "unanswered posts: the PR was promoted")
+        if backend_ran(data):
+            fail(failures, "unanswered posts: the backend ran",
+                 str(backend_ran(data)))
+
+        # The same pull request once the implementer has answered.
+        (data / "issue_comments.json").write_text(json.dumps([
+            {"id": 97, "user": {"login": "the-owner"},
+             "created_at": "2026-01-03T00:00:00Z",
+             "body": "one more thing"},
+            {"id": 96, "user": {"login": LOGIN},
+             "created_at": "2026-01-04T00:00:00Z",
+             "body": "done"}]))
+        (data / "ready_called").unlink(missing_ok=True)
+        r = run_pr_ready(worktree, bin_dir, data, binding,
+                         "--teammate", "--implementer-model", "model-a")
+        if r.returncode != 0:
+            fail(failures, "answered posts: the run refused",
+                 f"rc={r.returncode} stderr={r.stderr.strip()!r}")
+        elif not (data / "ready_called").exists():
+            fail(failures, "answered posts: the PR was not promoted")
+
+        # Scenario 8c: the pages after the first reach the check. A
+        # finding on page two refuses, a reply on page two answers a
+        # finding on page one, and a review body on page two refuses.
+        data = tmp / "data_pages"
+        install(data, oid, branch)
+        (data / "issue_comments_pages.json").write_text(json.dumps([
+            [],
+            [{"id": 97, "user": {"login": "the-owner"},
+             "created_at": "2026-01-02T00:00:00Z",
+             "body": "one more thing"}]]))
+        binding = write_binding(
+            tmp / "roles_pages.toml", backend,
+            candidates=[{"backend": "stub:one", "model": "model-b"}],
+            owner_model="model-b")
+        r = run_pr_ready(worktree, bin_dir, data, binding,
+                         "--teammate", "--implementer-model", "model-a")
+        if r.returncode == 0:
+            fail(failures, "pages: a finding on the second page passed",
+                 f"stderr={r.stderr.strip()!r}")
+        elif "the-owner" not in r.stderr:
+            fail(failures, "pages: the refusal does not name the author",
+                 r.stderr.strip())
+        if (data / "ready_called").exists():
+            fail(failures, "pages: the PR was promoted")
+
+        # A reply on the second page answers the finding on the first.
+        (data / "issue_comments_pages.json").write_text(json.dumps([
+            [{"id": 97, "user": {"login": "the-owner"},
+             "created_at": "2026-01-02T00:00:00Z",
+             "body": "one more thing"}],
+            [{"id": 96, "user": {"login": LOGIN},
+             "created_at": "2026-01-03T00:00:00Z",
+             "body": "done"}]]))
+        (data / "ready_called").unlink(missing_ok=True)
+        r = run_pr_ready(worktree, bin_dir, data, binding,
+                         "--teammate", "--implementer-model", "model-a")
+        if r.returncode != 0:
+            fail(failures, "pages: a reply on the second page did not "
+                 "answer", f"rc={r.returncode} stderr={r.stderr.strip()!r}")
+        elif not (data / "ready_called").exists():
+            fail(failures, "pages: the PR was not promoted")
+
+        # A review body on the second page refuses the same way.
+        (data / "issue_comments_pages.json").unlink()
+        (data / "reviews_pages.json").write_text(json.dumps([
+            [],
+            [{"id": 98, "user": {"login": "the-owner"},
+             "submitted_at": "2026-01-04T00:00:00Z",
+             "body": "still wrong"}]]))
+        (data / "ready_called").unlink(missing_ok=True)
+        r = run_pr_ready(worktree, bin_dir, data, binding,
+                         "--teammate", "--implementer-model", "model-a")
+        if r.returncode == 0:
+            fail(failures, "pages: a review body on the second page "
+                 "passed", f"stderr={r.stderr.strip()!r}")
+        if (data / "ready_called").exists():
+            fail(failures, "pages: the PR was promoted")
 
         # Scenario 9: --check runs the check and posts nothing: a verdict
         # that changes nothing on the pull request.

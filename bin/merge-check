@@ -55,6 +55,24 @@ def gh_json(endpoint: str, *args: str):
         raise FetchError(f"{endpoint}: response was not JSON: {exc}") from exc
 
 
+def gh_json_all(endpoint: str) -> list:
+    """Every page of a list endpoint, as one flat list.
+
+    `--paginate --slurp` hands the pages back as one array, so a 31st
+    comment reaches the decision.
+    """
+    pages = gh_json(endpoint, "--paginate", "--slurp")
+    if not isinstance(pages, list):
+        pages = [pages]
+    flat: list = []
+    for page in pages:
+        if isinstance(page, list):
+            flat += [entry for entry in page if isinstance(entry, dict)]
+        elif isinstance(page, dict):
+            flat.append(page)
+    return flat
+
+
 def fetch_check_rollup(repo: str, number: str) -> list:
     """The pull request's check rollup: check runs and commit statuses
     in one list.
@@ -482,9 +500,7 @@ def main(argv: list[str] | None = None) -> int:
         # login the role binding maps the repository's owner to, unless
         # told otherwise.
         reviewer = review_login(binding, repo, args.reviewer)
-        reviews = gh_json(f"repos/{repo}/pulls/{number}/reviews")
-        if not isinstance(reviews, list):
-            reviews = []
+        reviews = gh_json_all(f"repos/{repo}/pulls/{number}/reviews")
         reviewed_sha = args.reviewed
         if reviewed_sha is None:
             reviewed_sha = latest_review_sha(reviews, reviewer)
@@ -530,7 +546,8 @@ def main(argv: list[str] | None = None) -> int:
         # A person who commented is input to the loop. The three
         # channels are read: the issue comments, the inline comments on
         # the diff, and the reviews.
-        issue_comments = gh_json(f"repos/{repo}/issues/{number}/comments")
+        issue_comments = gh_json_all(
+            f"repos/{repo}/issues/{number}/comments")
         inline_comments = gh_json(f"repos/{repo}/pulls/{number}/comments")
         implementers = list(args.implementer or [])
         implementers += binding.implementer_logins(repo)
@@ -539,6 +556,14 @@ def main(argv: list[str] | None = None) -> int:
             (list(issue_comments) if isinstance(issue_comments, list) else [])
             + (list(inline_comments) if isinstance(inline_comments, list) else []),
             reviewer, implementers)
+
+        # Review bodies and conversation comments: the two channels that
+        # carry a finding without creating a thread. The rule is the
+        # shared module's, so `pr-ready --teammate` reads it the same way.
+        unanswered = review_threads.unanswered_posts(
+            reviews,
+            list(issue_comments) if isinstance(issue_comments, list) else [],
+            implementers)
 
         # The threads over the diff, and whether anyone answered them.
         try:
@@ -575,6 +600,7 @@ def main(argv: list[str] | None = None) -> int:
             third_party=third_party,
             threads=threads,
             labels=labels,
+            unanswered=unanswered,
         )
     except FetchError as exc:
         print(f"ERR {exc}", file=sys.stderr)

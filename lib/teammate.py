@@ -87,6 +87,23 @@ def gh_json(args: list[str]) -> object:
         raise Refusal(f"gh {' '.join(args[:2])} did not return JSON: {exc}")
 
 
+def gh_json_all(endpoint: str) -> list:
+    """Every page of a list endpoint, as one flat list.
+
+    The why lives with `merge-check`'s `gh_json_all`.
+    """
+    pages = gh_json(["api", endpoint, "--paginate", "--slurp"])
+    if not isinstance(pages, list):
+        pages = [pages]
+    flat: list = []
+    for page in pages:
+        if isinstance(page, list):
+            flat += [entry for entry in page if isinstance(entry, dict)]
+        elif isinstance(page, dict):
+            flat.append(page)
+    return flat
+
+
 def gh_as_implementer(args: list[str]) -> str:
     """Run `gh` as the implementer, and return its stdout.
 
@@ -739,12 +756,25 @@ def check(args) -> int:
                                 dry_run=args.dry_run)
     print(f"teammate: {teammate.backend} runs {teammate.model}")
 
-    reviews = gh_json(["api", f"repos/{args.repo}/pulls/{args.pr}/reviews"])
+    reviews = gh_json_all(f"repos/{args.repo}/pulls/{args.pr}/reviews")
     outstanding = unanswered_teammate_threads(args.repo, args.pr)
     if outstanding:
         raise Refusal(
             "the teammate's findings are unanswered: "
             + ", ".join(outstanding))
+
+    # Review bodies and conversation comments wait for the implementer's
+    # answer the same way a thread does: the rule is `review_threads'`,
+    # so this check and `merge-check` read them the same way.
+    conversation = gh_json_all(
+        f"repos/{args.repo}/issues/{args.pr}/comments")
+    unanswered = review_threads.unanswered_posts(
+        reviews, conversation, binding.implementer_logins(args.repo))
+    if unanswered:
+        raise Refusal(
+            "a review body or a comment is unanswered: " + ", ".join(
+                f"{post['login']} ({post['created_at'] or 'unknown time'})"
+                for post in unanswered))
 
     if teammate_review_at_head(reviews, args.head):
         print(f"teammate: the head {args.head[:7]} already carries a "
@@ -752,8 +782,6 @@ def check(args) -> int:
         return 0
 
     inline = gh_json(["api", f"repos/{args.repo}/pulls/{args.pr}/comments"])
-    conversation = gh_json(
-        ["api", f"repos/{args.repo}/issues/{args.pr}/comments"])
     previous = collect_context(reviews, inline, conversation)
 
     worktree = Path(args.worktree)

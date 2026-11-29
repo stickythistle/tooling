@@ -169,3 +169,70 @@ def author(thread: dict) -> str:
     if isinstance(login, str) and login:
         return login
     return "?"
+
+
+def _post_time(entry: dict) -> str:
+    """When a review or a comment was posted, as the API prints it."""
+    for key in ("submitted_at", "created_at"):
+        value = entry.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _post_login(entry: dict) -> str:
+    """Who posted a review or a comment, or an empty login."""
+    user = entry.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
+    return login if isinstance(login, str) and login else ""
+
+
+def unanswered_posts(reviews: list, comments: list,
+                      implementers: list[str]) -> list[dict]:
+    """Review bodies and conversation comments nobody has answered.
+
+    Neither creates a thread, so the thread rule never sees them. A
+    later comment or review from the implementer answers one; an empty
+    body, or the implementer's own, never waits.
+    """
+    ours = {name.casefold() for name in implementers
+            if isinstance(name, str)}
+    entries = [e for e in list(reviews) + list(comments)
+               if isinstance(e, dict)]
+    # The implementer's latest post answers everything before it.
+    answered_at = ""
+    for entry in entries:
+        login = _post_login(entry)
+        if not login or login.casefold() not in ours:
+            continue
+        when = _post_time(entry)
+        if when > answered_at:
+            answered_at = when
+    posts = []
+    for group, kind in ((reviews, "review"), (comments, "comment")):
+        for entry in group:
+            if not isinstance(entry, dict):
+                continue
+            user = entry.get("user")
+            if isinstance(user, dict) and user.get("type") == "Bot":
+                # A bot is no person: its posts never wait for an
+                # answer, the rule the third-party check already reads.
+                continue
+            if kind == "review" and entry.get("state") in (
+                    "APPROVED", "DISMISSED"):
+                # An approval is the loop's answer, not a post waiting
+                # for one: it comes after the implementer's last post,
+                # and a dismissed review is nobody's finding anymore.
+                continue
+            login = _post_login(entry)
+            if not login or login.casefold() in ours:
+                continue
+            body = entry.get("body")
+            if not isinstance(body, str) or not body.strip():
+                continue
+            when = _post_time(entry)
+            # No time cannot be shown to precede the answer, so it waits.
+            if answered_at and when and when < answered_at:
+                continue
+            posts.append({"login": login, "created_at": when, "kind": kind})
+    return posts
