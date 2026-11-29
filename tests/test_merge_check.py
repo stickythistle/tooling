@@ -445,6 +445,24 @@ def case_a_third_party_comment_is_refused(failures: list[str]) -> None:
                        "was made", detail)
 
 
+def case_an_unanswered_review_body_is_refused(failures: list[str]) -> None:
+    # A review can carry its findings in its body with no thread, and a
+    # person can post on the conversation tab; the merge waits for the
+    # implementer's answer to both.
+    verdict = mc.decide(**good_facts(unanswered=[
+        {"login": REVIEWER, "created_at": "2026-01-04T00:00:00Z",
+         "kind": "review"}]))
+    if verdict.ok:
+        fail(failures, "posts: an unanswered review body was not refused")
+        return
+    detail = " ".join(f.detail for f in verdict.failures)
+    if "the-reviewer" not in detail:
+        fail(failures, "posts: the refusal does not name the author", detail)
+    if "2026-01-04" not in detail:
+        fail(failures, "posts: the refusal does not say when it was made",
+             detail)
+
+
 def case_an_unanswered_thread_by_the_implementers_login_is_refused(failures: list[str]) -> None:
     # A thread's author never decides whether it needs an answer: the
     # reviewer posting as the implementer's login merged its findings
@@ -618,9 +636,27 @@ FAKE_GH = textwrap.dedent("""\
         print(json.dumps(canned.get("pr", {})))
         sys.exit(0)
     path = args[1]
+
+    def slurp(key):
+        # `--paginate --slurp` hands the caller every page as one array.
+        # Without --paginate the first page is all there is, the way gh
+        # answers, so a caller that stopped asking gets caught here.
+        pages = canned.get(key + "_pages")
+        if pages is None:
+            pages = [canned.get(key) or []]
+        if "--paginate" not in args:
+            pages = [pages[0]]
+        print(json.dumps(pages))
+
     if path.endswith("/reviews"):
+        if "--slurp" in args:
+            slurp("reviews")
+            sys.exit(0)
         print(json.dumps(canned.get("reviews", [])))
     elif path.endswith("/issues/5/comments"):
+        if "--slurp" in args:
+            slurp("issue_comments")
+            sys.exit(0)
         print(json.dumps(canned.get("issue_comments", [])))
     elif path.endswith("/pulls/5/comments"):
         print(json.dumps(canned.get("inline_comments", [])))
@@ -1577,27 +1613,29 @@ def case_the_driver_refuses_a_third_party_comment(failures: list[str]) -> None:
 
 
 def case_the_driver_allows_the_loop_to_comment(failures: list[str]) -> None:
-    # The reviewer's and the implementer's own comments are the loop's.
+    # The implementer's own comment asks nothing of the merge; the
+    # reviewer's waits, in the case below.
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         clone, _head, _main, env = setup(tmp, issue_comments=[
-            {"user": {"login": REVIEWER}, "body": "a comment"},
             {"user": {"login": IMPLEMENTER}, "body": "a comment"}])
         r = run(env, clone)
         if r.returncode != 0:
-            fail(failures, "comments: the loop's own comments stopped the "
-                           "merge", f"rc={r.returncode} stderr={r.stderr}")
+            fail(failures, "comments: the implementer's own comment stopped "
+                           "the merge", f"rc={r.returncode} stderr={r.stderr}")
 
 
 def case_an_answered_third_party_comment_passes(failures: list[str]) -> None:
-    # A comment blocks only while it is unanswered. The reviewer's review
-    # came after it, so the comment was answered and the merge waits for
-    # nothing.
+    # A comment blocks only while it is unanswered: the implementer's
+    # reply came after it, so the comment was answered and the merge
+    # waits for nothing.
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         clone, head, _main, env = setup(tmp, issue_comments=[
             {"user": {"login": "the-owner"}, "body": "OK to merge",
-             "created_at": "2026-01-01T00:00:00Z"}])
+             "created_at": "2026-01-01T00:00:00Z"},
+            {"user": {"login": IMPLEMENTER}, "body": "done",
+             "created_at": "2026-01-02T00:00:00Z"}])
         env["FAKE_GH_DATA"] = str(tmp / "gh.json")
         data = json.loads(Path(env["FAKE_GH_DATA"]).read_text())
         data["reviews"] = [{"state": "APPROVED", "commit_id": head, "id": 2,
@@ -1649,6 +1687,172 @@ def case_a_bot_comment_passes(failures: list[str]) -> None:
         if r.returncode != 0:
             fail(failures, "comments: a bot's comment stopped the merge",
                  f"rc={r.returncode} stderr={r.stderr}")
+
+
+def case_the_driver_refuses_a_review_body_with_no_thread(
+        failures: list[str]) -> None:
+    # A COMMENTED review whose finding is in its body, with no threads:
+    # the thread check sees nothing, and the body still waits for the
+    # implementer's answer.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, head, _main, env = setup(tmp)
+        data = json.loads(Path(env["FAKE_GH_DATA"]).read_text())
+        data["reviews"] = [
+            {"state": "COMMENTED", "commit_id": head, "id": 2,
+             "submitted_at": "2026-01-02T00:00:00Z",
+             "user": {"login": REVIEWER},
+             "body": "the merge conflict has to be resolved"}]
+        Path(env["FAKE_GH_DATA"]).write_text(json.dumps(data))
+        r = run(env, clone)
+        if r.returncode == 0:
+            fail(failures, "posts: a review body with no thread was "
+                           "accepted", r.stdout)
+            return
+        if "FAIL posts" not in r.stderr:
+            fail(failures, "posts: the refusal does not name the check",
+                 r.stderr)
+        if "the-reviewer" not in r.stderr:
+            fail(failures, "posts: the refusal does not name the author",
+                 r.stderr)
+
+
+def case_the_driver_passes_a_review_body_the_implementer_answered(
+        failures: list[str]) -> None:
+    # The implementer's later comment on the pull request answers the
+    # review body, and the merge waits for nothing.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, head, _main, env = setup(
+            tmp,
+            issue_comments=[
+                {"user": {"login": IMPLEMENTER}, "body": "rebased",
+                 "created_at": "2026-01-03T00:00:00Z"}])
+        data = json.loads(Path(env["FAKE_GH_DATA"]).read_text())
+        data["reviews"] = [
+            {"state": "COMMENTED", "commit_id": head, "id": 2,
+             "submitted_at": "2026-01-02T00:00:00Z",
+             "user": {"login": REVIEWER},
+             "body": "the merge conflict has to be resolved"}]
+        Path(env["FAKE_GH_DATA"]).write_text(json.dumps(data))
+        r = run(env, clone)
+        if r.returncode != 0:
+            fail(failures, "posts: an answered review body still stopped "
+                           "the merge", f"rc={r.returncode} stderr={r.stderr}")
+
+
+def case_the_driver_refuses_a_conversation_comment(failures: list[str]) -> None:
+    # The reviewer's comment on the conversation tab creates no thread,
+    # and waits for the implementer's answer like any other post.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(tmp, issue_comments=[
+            {"user": {"login": REVIEWER}, "body": "one more thing",
+             "created_at": "2026-01-04T00:00:00Z"}])
+        r = run(env, clone)
+        if r.returncode == 0:
+            fail(failures, "posts: a conversation comment was accepted",
+                 r.stdout)
+            return
+        if "FAIL posts" not in r.stderr:
+            fail(failures, "posts: the refusal does not name the check",
+                 r.stderr)
+
+
+def case_the_driver_passes_an_approval_with_a_body(
+        failures: list[str]) -> None:
+    # The reviewer's approval comes after the implementer's last reply
+    # and usually carries a body: it is the answer the loop was waiting
+    # for, not a post that waits for one.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, head, _main, env = setup(
+            tmp,
+            issue_comments=[
+                {"user": {"login": IMPLEMENTER}, "body": "rebased",
+                 "created_at": "2026-01-03T00:00:00Z"}])
+        data = json.loads(Path(env["FAKE_GH_DATA"]).read_text())
+        data["reviews"] = [
+            {"state": "COMMENTED", "commit_id": head, "id": 2,
+             "submitted_at": "2026-01-02T00:00:00Z",
+             "user": {"login": REVIEWER},
+             "body": "the merge conflict has to be resolved"},
+            {"state": "APPROVED", "commit_id": head, "id": 3,
+             "submitted_at": "2026-01-04T00:00:00Z",
+             "user": {"login": REVIEWER},
+             "body": "rebased cleanly; looks good"}]
+        Path(env["FAKE_GH_DATA"]).write_text(json.dumps(data))
+        r = run(env, clone)
+        if r.returncode != 0:
+            fail(failures, "posts: an approval with a body stopped the "
+                           "merge", f"rc={r.returncode} stderr={r.stderr}")
+
+
+def case_the_driver_refuses_a_changes_requested_body_after_the_reply(
+        failures: list[str]) -> None:
+    # A body that asks for changes after the implementer's last reply
+    # still waits for one, approval or not.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, head, _main, env = setup(
+            tmp,
+            issue_comments=[
+                {"user": {"login": IMPLEMENTER}, "body": "rebased",
+                 "created_at": "2026-01-03T00:00:00Z"}])
+        data = json.loads(Path(env["FAKE_GH_DATA"]).read_text())
+        data["reviews"] = [
+            {"state": "CHANGES_REQUESTED", "commit_id": head, "id": 2,
+             "submitted_at": "2026-01-04T00:00:00Z",
+             "user": {"login": REVIEWER},
+             "body": "the naming is still wrong"}]
+        Path(env["FAKE_GH_DATA"]).write_text(json.dumps(data))
+        r = run(env, clone)
+        if r.returncode == 0:
+            fail(failures, "posts: a CHANGES_REQUESTED body after the last "
+                           "reply was accepted", r.stdout)
+            return
+        if "FAIL posts" not in r.stderr:
+            fail(failures, "posts: the refusal does not name the check",
+                 r.stderr)
+
+
+def case_the_driver_reads_comment_page_two(failures: list[str]) -> None:
+    # Thirty comments fill the first page: a finding on the second page
+    # refuses, and a reply on the second page answers a finding on the
+    # first.
+    filler = [{"user": {"login": IMPLEMENTER}, "body": "noise",
+               "created_at": "2025-12-01T00:00:00Z"}] * 30
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(tmp)
+        data = json.loads(Path(env["FAKE_GH_DATA"]).read_text())
+        data["issue_comments_pages"] = [
+            filler,
+            [{"user": {"login": REVIEWER}, "body": "one more thing",
+             "created_at": "2026-01-04T00:00:00Z"}]]
+        Path(env["FAKE_GH_DATA"]).write_text(json.dumps(data))
+        r = run(env, clone)
+        if r.returncode == 0:
+            fail(failures, "pages: a finding on the second page was "
+                           "accepted", r.stdout)
+            return
+        if "FAIL posts" not in r.stderr:
+            fail(failures, "pages: the refusal does not name the check",
+                 r.stderr)
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(tmp)
+        data = json.loads(Path(env["FAKE_GH_DATA"]).read_text())
+        data["issue_comments_pages"] = [
+            [{"user": {"login": REVIEWER}, "body": "one more thing",
+             "created_at": "2026-01-02T00:00:00Z"}],
+            [{"user": {"login": IMPLEMENTER}, "body": "done",
+             "created_at": "2026-01-03T00:00:00Z"}]]
+        Path(env["FAKE_GH_DATA"]).write_text(json.dumps(data))
+        r = run(env, clone)
+        if r.returncode != 0:
+            fail(failures, "pages: a reply on the second page did not "
+                           "answer", f"rc={r.returncode} stderr={r.stderr}")
 
 
 def case_hardcoded_does_not_ask_for_a_signoff(failures: list[str]) -> None:
@@ -1854,6 +2058,7 @@ def main() -> int:
     case_a_wrong_committer_is_refused(failures)
     case_a_third_party_comment_is_refused(failures)
     case_an_unanswered_thread_by_the_implementers_login_is_refused(failures)
+    case_an_unanswered_review_body_is_refused(failures)
     case_an_unanswered_thread_by_the_reviewer_is_refused(failures)
     case_a_replied_thread_passes(failures)
     case_a_resolved_thread_passes(failures)
@@ -1884,6 +2089,12 @@ def main() -> int:
     case_an_unanswered_third_party_comment_is_refused(failures)
     case_a_bot_comment_passes(failures)
     case_the_driver_allows_the_loop_to_comment(failures)
+    case_the_driver_refuses_a_review_body_with_no_thread(failures)
+    case_the_driver_passes_a_review_body_the_implementer_answered(failures)
+    case_the_driver_passes_an_approval_with_a_body(failures)
+    case_the_driver_refuses_a_changes_requested_body_after_the_reply(failures)
+    case_the_driver_refuses_a_conversation_comment(failures)
+    case_the_driver_reads_comment_page_two(failures)
     case_hardcoded_does_not_ask_for_a_signoff(failures)
     case_the_driver_accepts_a_branch_behind_the_base_that_merges_cleanly(failures)
     case_the_driver_refuses_a_branch_that_conflicts_with_the_base(failures)

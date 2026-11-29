@@ -250,6 +250,19 @@ def check_no_third_party(posts: list[dict]) -> list[Failure]:
     return [Failure("comments", f"commented by {names}")]
 
 
+def check_unanswered_posts(posts: list[dict]) -> list[Failure]:
+    """No review body or conversation comment waits for an answer.
+
+    Neither creates a thread, so the thread check never sees them.
+    """
+    if not posts:
+        return []
+    names = ", ".join(
+        f"{p.get('login', '?')} ({p.get('created_at') or 'unknown time'})"
+        for p in posts)
+    return [Failure("posts", f"unanswered review body or comment by {names}")]
+
+
 def check_threads_answered(threads: list) -> list[Failure]:
     """Every review thread is resolved or has a reply after its first comment.
 
@@ -275,7 +288,8 @@ def decide(*, base_tip: str, head: str, merge_base: str, head_parent: str | None
            reviewed_sha: str, commits: list[dict], expected_name: str,
            expected_email: str, require_signoff: bool, checks_pending: bool,
            pending_names: list[str], failing_names: list[str],
-           third_party: list[dict], threads: list, labels: list[str]) -> Verdict:
+           third_party: list[dict], threads: list, labels: list[str],
+           unanswered: list[dict] | None = None) -> Verdict:
     """Run every check, and report the ones that did not pass.
 
     Every check runs even after one fails, so a reader sees everything
@@ -291,6 +305,7 @@ def decide(*, base_tip: str, head: str, merge_base: str, head_parent: str | None
     failures += check_checks_passed(failing_names)
     failures += check_no_third_party(third_party)
     failures += check_threads_answered(threads)
+    failures += check_unanswered_posts(unanswered or [])
     failures += check_labels(labels)
     if failures:
         return Verdict(failures=failures)
