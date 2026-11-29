@@ -286,6 +286,47 @@ def case_command_missing(failures: list) -> None:
                 f"the gate did not measure: {r.stderr.strip()!r}")
 
 
+def case_builder_refusal_unprovable(failures: list) -> None:
+    """remote-task exits 4 when the builder refuses to start for lack of
+    disk. A post-revert run that exits 4 is infrastructure, not a failing
+    suite: the gate must report unprovable, never proof."""
+    with tempfile.TemporaryDirectory() as t:
+        tmpdir = Path(t)
+        snippet = (
+            "[ -f src.sh ] || { echo 'src.sh missing'; exit 4; }\n"
+            "grep -q '^BRANCH_VALUE=2$' src.sh || exit 4\n"
+        )
+        base_sha = build_repo(tmpdir, test_post_condition=snippet)
+        r = run_prove(tmpdir, base_sha)
+        assert_exit("builder refusal", 3, r, failures)
+        out = (r.stdout + r.stderr).lower()
+        if "did not run" not in out:
+            failures.append(
+                f"builder refusal: exit 3 reached, but the message does not "
+                f"say the command did not run: {r.stderr.strip()!r}")
+        if "depend on the change" in out:
+            failures.append(
+                f"builder refusal: exit 4 counted as proof: "
+                f"{r.stdout.strip()!r}")
+        assert_clean_tree(tmpdir, "builder refusal", failures)
+
+
+def case_nonzero_still_proof(failures: list) -> None:
+    """Only 4 joins 126 and 127 as unprovable. An ordinary non-zero exit
+    from the post-revert suite -- 2 here, 1 in case_passes_then_fails --
+    is still proof the tests depend on the change."""
+    with tempfile.TemporaryDirectory() as t:
+        tmpdir = Path(t)
+        snippet = (
+            "[ -f src.sh ] || { echo 'src.sh missing'; exit 2; }\n"
+            "grep -q '^BRANCH_VALUE=2$' src.sh || exit 2\n"
+        )
+        base_sha = build_repo(tmpdir, test_post_condition=snippet)
+        r = run_prove(tmpdir, base_sha)
+        assert_exit("exit 2 is proof", 0, r, failures)
+        assert_clean_tree(tmpdir, "exit 2 is proof", failures)
+
+
 def case_nothing_to_revert(failures: list) -> None:
     """A branch whose change reached the base by another route has
     nothing to revert. The gate must say so, and must not spend a suite
@@ -735,6 +776,8 @@ def main() -> int:
     case_passes_then_fails(failures)
     case_passes_then_passes(failures)
     case_command_missing(failures)
+    case_builder_refusal_unprovable(failures)
+    case_nonzero_still_proof(failures)
     case_nothing_to_revert(failures)
     case_tests_only_unprovable(failures)
     case_tests_plus_fixture_unprovable(failures)
