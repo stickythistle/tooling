@@ -4049,6 +4049,92 @@ def test_release_frees_an_incomplete_lease(env: Env) -> list[str]:
     return failures
 
 
+def test_release_while_the_spawn_runs(env: Env) -> list[str]:
+    """A release that lands between the claim and the window holds.
+
+    The spawn completes into a lease that is no longer busy: it reports
+    the lease, closes the window it opened, and the pool counts one
+    lane, not two. A lease whose spawn died before the window stays
+    releasable, so its unit comes back.
+    """
+    cfg = env.default_config()
+    cfg["pools"]["minimax"] = 1
+    env.write_config(cfg)
+    failures = []
+
+    def hold() -> subprocess.Popen:
+        (env.data / "hold_new_window").write_text("")
+        proc = subprocess.Popen(
+            [str(env.lane), "spawn", "--repo", REPO, "--issue", "1",
+             "--harness", "hermes", "--profile", "minimax", "--session",
+             "coord-a"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=env.env())
+        deadline = time.time() + 30
+        while time.time() < deadline \
+                and (env.data / "hold_new_window").exists():
+            time.sleep(0.05)
+        return proc
+
+    # the release lands while the spawn is between the claim and its
+    # window
+    spawned = hold()
+    released = env.run("release", "1")
+    if released.returncode != 0:
+        failures.append(f"release in flight: the release failed: "
+                        f"{released.stderr.strip()!r}")
+    (env.data / "release_new_window").write_text("")
+    _, err = spawned.communicate(timeout=60)
+    if spawned.returncode == 0:
+        failures.append("release in flight: the spawn reported success")
+    elif "ERR lease" not in err:
+        failures.append(f"release in flight: the spawn did not report the "
+                        f"lease: {err.strip()!r}")
+    if "tooling-1" in (env.sockets / "windows").read_text():
+        failures.append("release in flight: the window was left open")
+    second = env.spawn(2)
+    if second.returncode != 0:
+        failures.append(f"release in flight: the freed unit was not taken: "
+                        f"{second.stderr.strip()!r}")
+    row = lease_row(env, 1)
+    if row.get("state") != "released":
+        failures.append(f"release in flight: lease 1 reads "
+                        f"{row.get('state')!r} rather than 'released'")
+    row = lease_row(env, 2)
+    if row.get("state") != "busy":
+        failures.append(f"release in flight: lease 2 reads "
+                        f"{row.get('state')!r} rather than 'busy'")
+
+    # a lease whose spawn died before the window stays releasable
+    fresh = env.sibling("dead-spawn")
+    cfg = fresh.default_config()
+    cfg["pools"]["minimax"] = 1
+    fresh.write_config(cfg)
+    (fresh.data / "hold_new_window").write_text("")
+    spawned = subprocess.Popen(
+        [str(fresh.lane), "spawn", "--repo", REPO, "--issue", "1",
+         "--harness", "hermes", "--profile", "minimax", "--session",
+         "coord-a"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=fresh.env())
+    deadline = time.time() + 30
+    while time.time() < deadline \
+            and (fresh.data / "hold_new_window").exists():
+        time.sleep(0.05)
+    spawned.kill()
+    spawned.communicate()
+    (fresh.data / "release_new_window").write_text("")
+    released = fresh.run("release", "1")
+    if released.returncode != 0:
+        failures.append(f"dead spawn: the release failed: "
+                        f"{released.stderr.strip()!r}")
+    plain = fresh.spawn(2)
+    if plain.returncode != 0:
+        failures.append(f"dead spawn: the unit was not freed: "
+                        f"{plain.stderr.strip()!r}")
+    return failures
+
+
 def test_renamed_window_lets_the_recovery_stop_the_lease(env: Env) -> list[str]:
     """A window that is somebody else's can be renamed out of the way.
 
@@ -4157,6 +4243,7 @@ CASES = [
     ("same-issue", test_same_issue),
     ("same-worktree", test_same_worktree),
     ("released-frees", test_released_frees),
+    ("release-in-flight", test_release_while_the_spawn_runs),
     ("stopped-pool", test_stopped_holds_no_pool_unit),
     ("spawn-reconciles", test_spawn_reconciles),
     ("same-window", test_same_window),
