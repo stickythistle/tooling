@@ -406,6 +406,36 @@ REMOTE_PATH = ("$HOME/.local/share/mise/shims:$HOME/.local/bin:"
 # windows. The dollars stay literal, as PATH's do.
 REMOTE_TMUX_TMPDIR = '"${TMUX_TMPDIR:-$HOME/.tmux-sockets}"'
 
+# The characters a tools checkout may hold. The name reaches the far
+# side's command and PATH unquoted, so anything a shell would read as
+# its own is refused at load instead.
+TOOLS_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/~-")
+
+
+def remote_tools(tools: str) -> str:
+    """The checkout the far side runs from.
+
+    A leading `~` becomes a literal `$HOME` the far shell expands,
+    unquoted: quoted, it is a directory name; a checkout under the
+    far home must not need quoting.
+    """
+    if tools == "~":
+        return "$HOME"
+    if tools.startswith("~/"):
+        return "$HOME/" + tools[2:]
+    return tools
+
+
+def agent_tool() -> Path:
+    """The agent's helper, beside this tool.
+
+    The sibling, not one on PATH: the PATH copy may be another
+    checkout's, and the windows it reads belong to that checkout's
+    lanes.
+    """
+    return Path(__file__).resolve().parent.parent / "bin" / "lane-agent"
+
 
 class Agent:
     """The agent host, where the windows and the worktrees live.
@@ -414,8 +444,9 @@ class Agent:
     the process stop.
     """
 
-    def __init__(self, host: str):
+    def __init__(self, host: str, tools: str | None = None):
         self.host = host
+        self.tools = tools
 
     def run(self, argv: list[str]) -> tuple[int, str, str]:
         """Run a command on the agent host."""
@@ -429,8 +460,26 @@ class Agent:
         side needs travels with the command: a non-interactive ssh
         reads no profile, so a variable left out is missing there.
         """
-        return (f"PATH={REMOTE_PATH} TMUX_TMPDIR={REMOTE_TMUX_TMPDIR} "
-                f"{shlex.join(argv)}")
+        path = REMOTE_PATH
+        helper = ""
+        if self.tools:
+            # The helper comes from the checkout the settings name, so
+            # it is the deployed one and not whatever PATH holds; the
+            # same directory goes in front, for what it starts.
+            tools = remote_tools(self.tools)
+            path = f"{tools}/bin:{REMOTE_PATH}"
+            if argv and argv[0] == "lane-agent":
+                helper = f"{tools}/bin/lane-agent"
+                argv = argv[1:]
+        command = shlex.join(argv)
+        if helper:
+            # Unquoted when it holds a `$HOME`, so that expands on the
+            # far side; any other path is quoted like any other word.
+            if "$HOME" not in helper:
+                helper = shlex.quote(helper)
+            command = f"{helper} {command}"
+        return (f"PATH={path} TMUX_TMPDIR={REMOTE_TMUX_TMPDIR} "
+                f"{command}")
 
 
 class Local:
@@ -441,7 +490,13 @@ class Local:
     """
 
     def run(self, argv: list[str]) -> tuple[int, str, str]:
-        """Run a command here."""
+        """Run a command here.
+
+        The helper is the sibling, so the lane's panes are read by the
+        checkout that was asked about them.
+        """
+        if argv and argv[0] == "lane-agent":
+            argv = [str(agent_tool()), *argv[1:]]
         return run(argv)
 
 
@@ -489,6 +544,7 @@ class Config:
     keeper_url: str
     keeper_token: str
     agent_host: str | None
+    agent_tools: str | None
 
     def agent(self) -> "Agent":
         """The agent host, or a refusal naming the key that is missing."""
@@ -496,7 +552,7 @@ class Config:
             raise Refusal("config",
                           f"{self.path} does not set [agent] ssh, so there "
                           "is no host to make the side effects on")
-        return Agent(self.agent_host)
+        return Agent(self.agent_host, self.agent_tools)
 
     def client(self) -> KeeperClient:
         """The keeper's client, with the token the settings name."""
@@ -658,6 +714,12 @@ def load_config(path: Path | None = None) -> Config:
     host = agent.get("ssh")
     if host is not None and (not isinstance(host, str) or not host):
         raise Refusal("config", f"{path}: [agent] ssh is not a host")
+    tools = agent.get("tools")
+    if tools is not None and (not isinstance(tools, str) or not tools):
+        raise Refusal("config", f"{path}: [agent] tools is not a path")
+    if tools is not None and not set(tools) <= TOOLS_CHARS:
+        raise Refusal("config", f"{path}: [agent] tools {tools!r} holds a "
+                                 "character the remote command cannot carry")
 
     return Config(
         path=path,
@@ -672,6 +734,7 @@ def load_config(path: Path | None = None) -> Config:
         keeper_url=url,
         keeper_token=token,
         agent_host=host,
+        agent_tools=tools,
     )
 
 

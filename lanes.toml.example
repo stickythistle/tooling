@@ -25,6 +25,9 @@ token_file = "~/.config/agent-tools/lane-token"
 # processes are there, and this host only asks for them over ssh.
 [agent]
 ssh = "hermesagent"
+# The checkout the agent host runs the helper from. Unset, the helper
+# is found by name on the far side's PATH.
+tools = "~/agent-tools"
 
 # A pool is a cap; a profile's cost is what it takes from its pool.
 [pools]
