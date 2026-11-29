@@ -389,6 +389,26 @@ def issue_link(settings: Settings, repo: str, issue: int) -> str:
             f"{html.escape(repo)}#{issue}</a>")
 
 
+PILLS = {"busy": "s-busy", "starting": "s-starting", "idle": "s-idle",
+         "stopped": "s-stopped", "merged": "o-merged", "closed": "o-closed",
+         "abandoned": "o-abandoned", "open": "p-open"}
+
+
+def pill(value: str | None) -> str:
+    """A state, an outcome or a PR state as a coloured pill.
+
+    A value with no colour of its own wears the neutral pill, so an
+    unlisted outcome still reads as a pill.
+    """
+    if not value:
+        return "<span class=\"muted\">-</span>"
+    cls = PILLS.get(str(value), "")
+    if cls:
+        return (f"<span class=\"pill {cls}\">"
+                f"{html.escape(str(value))}</span>")
+    return f"<span class=\"pill\">{html.escape(str(value))}</span>"
+
+
 def pull_link(settings: Settings, repo: str, number: int | None,
               state: str | None) -> str:
     """The pull request, linked, with the state it is in."""
@@ -397,7 +417,7 @@ def pull_link(settings: Settings, repo: str, number: int | None,
     link = (f"<a href=\"{html.escape(f'{settings.web}/{repo}/pull/{number}')}\">"
             f"#{number}</a>")
     if state:
-        link += f" <span class=\"muted\">{html.escape(str(state))}</span>"
+        link += f" {pill(str(state))}"
     return link
 
 
@@ -409,10 +429,14 @@ def pool_bars(settings: Settings, pools: list[dict]) -> str:
         used = int(pool["used"])
         percent = int(used * 100 / size) if size else 0
         percent = max(0, min(100, percent))
+        # The colour warns before the number does: a full pool refuses
+        # spawns, so it is the one state that reads red.
+        fill = (" fill-full" if percent >= 100
+                else " fill-high" if percent >= 75 else "")
         bars.append(
             "<div class=\"pool\">"
             f"<span class=\"name\">{html.escape(str(pool['pool']))}</span>"
-            "<span class=\"bar\"><span class=\"fill\" "
+            f"<span class=\"bar\"><span class=\"fill{fill}\" "
             f"style=\"width:{percent}%\"></span></span>"
             f"<span class=\"muted\">{used} of {size}</span>"
             "</div>")
@@ -475,7 +499,7 @@ def now_section(settings: Settings, leases: list[dict], pools: list[dict],
             f"<td>{html.escape(str(lease['harness']))}"
             f"<span class=\"muted\">/{html.escape(str(lease['profile']))}</span></td>"
             "<td>"
-            f"<span class=\"state\">{html.escape(str(lease['state']))}</span>"
+            f"{pill(str(lease['state']))}"
             f"<span class=\"muted\">for {lane.human_age(lease['state_age_seconds'])}</span>"
             f"<span class=\"muted\">as of {clock(lease['state_since'])}</span>"
             "</td>"
@@ -511,7 +535,7 @@ def history_section(settings: Settings, leases: list[dict], days: int) -> str:
             f"<td>{stamp(started)}</td>"
             f"<td>{stamp(finished)}</td>"
             f"<td>{html.escape(duration)}</td>"
-            f"<td>{html.escape(str(lease['outcome'] or '-'))}</td>"
+            f"<td>{pill(lease['outcome'])}</td>"
             f"<td>{pull_link(settings, str(lease['repo']), lease['pr'], lease['pr_state'])}</td>"
             "</tr>")
     if not rows:
@@ -544,13 +568,23 @@ th { font-weight: 600; color: #5a6070; }
 a { color: #2b5fd9; text-decoration: none; }
 a:hover { text-decoration: underline; }
 .muted { color: #6b7180; margin-left: 0.4rem; }
-.state { font-weight: 600; }
+.pill { display: inline-block; padding: 0 0.5em; border-radius: 0.7em;
+        font-weight: 600; font-size: 0.85em; }
+.s-busy { background: #fde3ba; color: #7a4b00; }
+.s-starting { background: #d7e3fb; color: #1c3f8f; }
+.s-idle { background: #e3e6ec; color: #4a5060; }
+.s-stopped { background: #fbd9d9; color: #8f1d1d; }
+.o-merged { background: #cdefd8; color: #14652a; }
+.o-closed, .o-abandoned, .p-open { background: #dfe9d7; color: #3d5c2a; }
+.p-open { background: #d7e3fb; color: #1c3f8f; }
 .pools { margin-bottom: 0.8rem; }
 .pool { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.3rem; }
 .pool .name { width: 9rem; }
 .pool .bar { flex: 1; height: 0.55rem; background: #e3e6ec; border-radius: 0.3rem;
              overflow: hidden; }
-.pool .fill { display: block; height: 100%; background: #3b6fd4; }
+.pool .fill { display: block; height: 100%; background: #3d9e57; }
+.pool .fill-high { background: #d99a1e; }
+.pool .fill-full { background: #c92a2a; }
 .pool .muted { margin-left: 0; width: 6rem; }
 @media (prefers-color-scheme: dark) {
   body { background: #14161b; color: #e6e8ec; }
@@ -558,10 +592,28 @@ a:hover { text-decoration: underline; }
   th, h2 { color: #9aa1ae; }
   a { color: #7ea6ff; }
   .muted { color: #9aa1ae; }
+  .pill { opacity: 0.95; }
+  .s-busy { background: #6a4400; color: #ffd27a; }
+  .s-starting, .p-open { background: #1c3f8f; color: #a8c4ff; }
+  .s-idle { background: #2a2e37; color: #b3b9c6; }
+  .s-stopped { background: #6e2020; color: #ffb3b3; }
+  .o-merged { background: #1d5c33; color: #a5e8bd; }
+  .o-closed, .o-abandoned { background: #3a4030; color: #c4d8b0; }
+  .p-open { background: #1c3f8f; color: #a8c4ff; }
   .pool .bar { background: #262a33; }
-  .pool .fill { background: #4d7ce0; }
+  .pool .fill { background: #3d9e57; }
+  .pool .fill-high { background: #d99a1e; }
+  .pool .fill-full { background: #c92a2a; }
 }
 """
+
+
+# Distinct at 16 px on both tab strips: one strong colour, lane stripes.
+FAVICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' "
+           "viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' "
+           "fill='%23f59e0b'/%3E%3Cpath d='M3 13.5 13.5 3M3 8 8 3M8 13.5 "
+           "13.5 8' stroke='%2314161b' stroke-width='2.2' "
+           "stroke-linecap='round'/%3E%3C/svg%3E")
 
 
 def dashboard(keeper: Keeper, limit: int, days: int) -> str:
@@ -575,7 +627,8 @@ def dashboard(keeper: Keeper, limit: int, days: int) -> str:
         "<meta charset=\"utf-8\">\n"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
         "<meta http-equiv=\"refresh\" content=\"30\">\n"
-        "<title>lane-keeper</title>\n"
+        f"<title>{len(moment['leases'])} live · lanes</title>\n"
+        f"<link rel=\"icon\" href=\"{FAVICON}\">\n"
         f"<style>{STYLE}</style>\n"
         "</head>\n"
         "<body>\n"
