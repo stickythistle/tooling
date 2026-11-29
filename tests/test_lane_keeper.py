@@ -509,6 +509,141 @@ def test_dashboard(world: World) -> list[str]:
     return failures
 
 
+def now_of(page: str) -> str:
+    """The now part of a page."""
+    start = page.find('<section id="now">')
+    if start < 0:
+        return ""
+    end = page.find("</section>", start)
+    return page[start:end]
+
+
+def test_progress_cells(world: World) -> list[str]:
+    """The stats a reporter sends show as cells, and outlive the lease.
+
+    A live lane carries a progress cell, a finished lane its final
+    numbers, and a lane whose sources said nothing carries a dash.
+    """
+    failures = []
+    status, answer = world.claim(issue=5)
+    if status != 200:
+        return [f"progress cells: the claim failed: {answer!r}"]
+    lease = json.loads(answer)["lease"]
+    stats = {"commits": 3, "files": 2, "inserted": 120, "deleted": 8,
+             "turns": 41, "tool_calls": {"bash": 20, "edit": 5},
+             "last_tool": "bash", "last_tool_age": 120,
+             "tokens": {"input": 900, "output": 300, "cache_read": 100},
+             "context_fill": 18,
+             "checks": {"pass": 5, "fail": 1, "pending": 0, "skipped": 2}}
+    status, answer = world.call(f"/api/lease/{lease}/state",
+                                token=TOKENS["reporter"], method="POST",
+                                body={"state": "idle", "stats": stats})
+    if status != 200:
+        failures.append(f"progress cells: the state answered {status}, not "
+                        f"200: {answer[:120]!r}")
+    status, answer = world.call(f"/api/lease/{lease}", token=TOKENS["reader"])
+    record = json.loads(answer)
+    if record.get("stats") != stats:
+        failures.append(f"progress cells: the lease holds no stats object: "
+                        f"{record.get('stats')!r}")
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        failures.append(f"progress cells: GET / answered {status}, not 200: "
+                        f"{page[:120]!r}")
+        return failures
+    live = now_of(page)
+    for part in ("3 commits", "+120/−8", "41 turns", "ctx 18%",
+                 "checks 5/6 (1 failing) 2 skipped", "last: bash 2m"):
+        if part not in live:
+            failures.append(f"progress cells: the live cell does not show "
+                            f"{part!r}")
+    status, answer = world.call(f"/api/lease/{lease}/finish",
+                                token=TOKENS["writer"], method="POST",
+                                body={"outcome": "merged", "pr": 12,
+                                      "pr_state": "MERGED"})
+    if status != 200:
+        failures.append(f"progress cells: the finish answered {status}, not "
+                        f"200: {answer[:120]!r}")
+    status, page = world.call("/", token=TOKENS["reader"])
+    history = history_of(page)
+    for part in ("3 commits", "41 turns", "1,300 tokens"):
+        if part not in history:
+            failures.append(f"progress cells: the final cell does not show "
+                            f"{part!r}")
+    # A lane whose sources said nothing carries a dash, not a blank.
+    status, answer = world.claim(issue=6)
+    if status == 200:
+        second = json.loads(answer)["lease"]
+        world.call(f"/api/lease/{second}/state", token=TOKENS["reporter"],
+                   method="POST", body={"state": "busy"})
+        status, page = world.call("/", token=TOKENS["reader"])
+        if '<span class="muted">-</span>' not in now_of(page):
+            failures.append("progress cells: a lane with no stats shows no "
+                            "dash")
+    return failures
+
+
+def test_stats_refusal(world: World) -> list[str]:
+    """A stat the endpoint cannot read is refused, and an old row renders.
+
+    The reporter is the only writer of the stats, but the page is read
+    by everybody: a value that fails the rule never reaches the record,
+    and a row from before it still renders as dashes.
+    """
+    failures = []
+    status, answer = world.claim(issue=5)
+    if status != 200:
+        return [f"stats refusal: the claim failed: {answer!r}"]
+    lease = json.loads(answer)["lease"]
+    path = f"/api/lease/{lease}/state"
+    good = {"commits": 3, "turns": 41, "last_tool": "bash",
+            "last_tool_age": 120, "tokens": {"input": 900, "output": 300,
+                                             "cache_read": 100},
+            "checks": {"pass": 5, "fail": 1, "pending": 0, "skipped": 0}}
+    for name, stats in (
+            ("a string count", {**good, "commits": "three"}),
+            ("a negative count", {**good, "turns": -1}),
+            ("a long tool name", {**good, "last_tool": "x" * 65}),
+            ("a string check", {**good, "checks": {"pass": "lots"}}),
+            ("an unknown token", {**good, "tokens": {"input": 1, "spend": 2}}),
+            ("a boolean", {**good, "files": True}),
+            ("not an object", [3, "commits"])):
+        status, answer = world.call(path, token=TOKENS["reporter"],
+                                    method="POST",
+                                    body={"state": "idle", "stats": stats})
+        if status != 400:
+            failures.append(f"stats refusal: {name} was answered {status}, "
+                            f"not 400: {answer[:120]!r}")
+        elif "stats" not in answer:
+            failures.append(f"stats refusal: {name} was refused without "
+                            f"naming the field: {answer[:120]!r}")
+    status, answer = world.call(path, token=TOKENS["reporter"], method="POST",
+                                body={"state": "idle", "stats": good})
+    if status != 200:
+        failures.append(f"stats refusal: the stats that hold were answered "
+                        f"{status}, not 200: {answer[:120]!r}")
+    # A row written before the rule still renders: a non-count value
+    # shows as a dash, and the page answers.
+    conn = sqlite3.connect(f"file:{world.db}?mode=rw", uri=True, timeout=30)
+    conn.execute("UPDATE leases SET stats = ? WHERE id = ?",
+                 (json.dumps({"commits": "three", "turns": "many",
+                              "last_tool": 7,
+                              "tokens": {"input": "x", "output": 1,
+                                         "cache_read": 1},
+                              "checks": {"pass": "lots", "fail": 1,
+                                         "pending": 0, "skipped": 0}}),
+                  lease))
+    conn.close()
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        failures.append(f"stats refusal: GET / answered {status}, not 200: "
+                        f"{page[:120]!r}")
+    elif "three" in page or "many" in page:
+        failures.append("stats refusal: the page renders a value that is "
+                        "not a count")
+    return failures
+
+
 def test_tls(world: World) -> list[str]:
     """With a certificate and a key, the service answers HTTPS."""
     failures = []
@@ -1189,6 +1324,8 @@ CASES = [
     ("history", test_history, 1),
     ("history-window", test_history_window, 1),
     ("dashboard", test_dashboard, 1),
+    ("progress-cells", test_progress_cells, 2),
+    ("stats-refusal", test_stats_refusal, 1),
     ("tls", test_tls, 1),
     ("import", test_import, 1),
     ("single-lease", test_single_lease, 1),

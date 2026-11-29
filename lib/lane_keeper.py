@@ -298,7 +298,7 @@ LEASE_COLUMNS = (
     "branch", "base", "base_sha", "worktree", "clone", "tmux_session",
     "window", "window_opened_at", "session", "harness_session", "state",
     "state_since", "created_at", "finished_at", "outcome", "pr", "pr_state",
-    "brief", "queue_id",
+    "brief", "queue_id", "stats",
 )
 
 # The value each column takes in an older database.
@@ -312,6 +312,7 @@ IMPORT_DEFAULTS = {
     "pr_state": None,
     "brief": "",
     "queue_id": None,
+    "stats": None,
 }
 
 
@@ -486,6 +487,89 @@ def queue_rows(settings: Settings, queue: list[dict],
     return "".join(tables)
 
 
+def _stat_int(stats: dict, key: str) -> int | None:
+    """A stat as a count, or None when it holds something else.
+
+    A row written before the endpoint validated its stats may hold
+    anything; the page renders it as a dash, never a blank.
+    """
+    value = stats.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def progress_cell(lease: dict) -> str:
+    """One lane's progress, as a compact cell.
+
+    Every part a source did not give is left out, and a lane with
+    nothing to show carries a dash: a missing worktree or log is a
+    gap, not a failure.
+    """
+    stats = lease.get("stats") or {}
+    if not isinstance(stats, dict):
+        stats = {}
+    parts = []
+    commits = _stat_int(stats, "commits")
+    if commits is not None:
+        parts.append(f"{commits} commits")
+    inserted = _stat_int(stats, "inserted")
+    deleted = _stat_int(stats, "deleted")
+    if inserted is not None or deleted is not None:
+        parts.append(f"+{inserted or 0}/−{deleted or 0}")
+    turns = _stat_int(stats, "turns")
+    if turns is not None:
+        parts.append(f"{turns} turns")
+    fill = _stat_int(stats, "context_fill")
+    if fill is not None:
+        parts.append(f"ctx {fill}%")
+    checks = stats.get("checks")
+    if isinstance(checks, dict):
+        counted = {key: _stat_int(checks, key)
+                   for key in ("pass", "fail", "pending", "skipped")}
+        if all(value is not None for value in counted.values()):
+            total = sum(counted[key] or 0
+                        for key in ("pass", "fail", "pending"))
+            label = f"checks {counted['pass']}/{total}"
+            if counted["fail"]:
+                label += f" ({counted['fail']} failing)"
+            if counted["skipped"]:
+                label += f" {counted['skipped']} skipped"
+            parts.append(label)
+    if isinstance(stats.get("last_tool"), str):
+        age = _stat_int(stats, "last_tool_age")
+        when = lane.human_age(age) if age is not None else "-"
+        parts.append(f"last: {stats['last_tool']} {when}")
+    if not parts:
+        return "<span class=\"muted\">-</span>"
+    return ("<span class=\"muted\"> · </span>"
+            .join(html.escape(part) for part in parts))
+
+
+def final_cell(lease: dict) -> str:
+    """One ended lane's final numbers: its commits, its turns, its tokens."""
+    stats = lease.get("stats") or {}
+    if not isinstance(stats, dict):
+        stats = {}
+    parts = []
+    commits = _stat_int(stats, "commits")
+    if commits is not None:
+        parts.append(f"{commits} commits")
+    turns = _stat_int(stats, "turns")
+    if turns is not None:
+        parts.append(f"{turns} turns")
+    tokens = stats.get("tokens")
+    if isinstance(tokens, dict):
+        counted = [_stat_int(tokens, key)
+                   for key in ("input", "output", "cache_read")]
+        if all(value is not None for value in counted):
+            parts.append(f"{sum(counted):,} tokens")
+    if not parts:
+        return "<span class=\"muted\">-</span>"
+    return ("<span class=\"muted\"> · </span>"
+            .join(html.escape(part) for part in parts))
+
+
 def now_section(settings: Settings, leases: list[dict], pools: list[dict],
                 queue: list[dict], failed: list[dict]) -> str:
     """The lanes that are live."""
@@ -504,9 +588,10 @@ def now_section(settings: Settings, leases: list[dict], pools: list[dict],
             f"<span class=\"muted\">as of {clock(lease['state_since'])}</span>"
             "</td>"
             f"<td>{pull_link(settings, str(lease['repo']), lease['pr'], lease['pr_state'])}</td>"
+            f"<td>{progress_cell(lease)}</td>"
             "</tr>")
     if not rows:
-        rows.append("<tr><td colspan=\"6\" class=\"muted\">no lane is live"
+        rows.append("<tr><td colspan=\"7\" class=\"muted\">no lane is live"
                     "</td></tr>")
     return (
         "<section id=\"now\">"
@@ -514,7 +599,7 @@ def now_section(settings: Settings, leases: list[dict], pools: list[dict],
         f"<div class=\"pools\">{pool_bars(settings, pools)}</div>"
         f"{queue_rows(settings, queue, failed)}"
         "<table><thead><tr><th>ID</th><th>REPO#ISSUE</th><th>WINDOW</th>"
-        "<th>HARNESS</th><th>STATE</th><th>PR</th></tr></thead>"
+        "<th>HARNESS</th><th>STATE</th><th>PR</th><th>PROGRESS</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
         "</section>")
 
@@ -537,16 +622,18 @@ def history_section(settings: Settings, leases: list[dict], days: int) -> str:
             f"<td>{html.escape(duration)}</td>"
             f"<td>{pill(lease['outcome'])}</td>"
             f"<td>{pull_link(settings, str(lease['repo']), lease['pr'], lease['pr_state'])}</td>"
+            f"<td>{final_cell(lease)}</td>"
             "</tr>")
     if not rows:
-        rows.append("<tr><td colspan=\"7\" class=\"muted\">no lane has ended"
+        rows.append("<tr><td colspan=\"8\" class=\"muted\">no lane has ended"
                     "</td></tr>")
     window = "day" if days == 1 else "days"
     return (
         "<section id=\"history\">"
         f"<h2>History · last {days} {window}</h2>"
         "<table><thead><tr><th>ID</th><th>REPO#ISSUE</th><th>STARTED</th>"
-        "<th>FINISHED</th><th>DURATION</th><th>OUTCOME</th><th>PR</th></tr></thead>"
+        "<th>FINISHED</th><th>DURATION</th><th>OUTCOME</th><th>PR</th>"
+        "<th>PROGRESS</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
         "</section>")
 
@@ -643,6 +730,59 @@ def dashboard(keeper: Keeper, limit: int, days: int) -> str:
 
 
 # ----- the handler ---------------------------------------------------------
+
+def _stats_refusal(stats: object) -> str | None:
+    """The field that refuses the stats, or None when they hold.
+
+    Every count is a non-negative whole number and the last tool a
+    short name; anything else cannot be a stat the reporter read.
+    """
+    if not isinstance(stats, dict):
+        return "stats: it is not an object"
+    counts = ("commits", "files", "inserted", "deleted",
+              "last_commit_age", "turns", "last_tool_age", "context_fill")
+    for key in counts:
+        value = stats.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return f"stats.{key}: {value!r} is not a non-negative count"
+    tool = stats.get("last_tool")
+    if tool is not None and (not isinstance(tool, str) or not tool
+                             or len(tool) > 64):
+        return f"stats.last_tool: {tool!r} is not a short tool name"
+    calls = stats.get("tool_calls")
+    if calls is not None:
+        if not isinstance(calls, dict):
+            return "stats.tool_calls: it is not an object"
+        for name, value in calls.items():
+            if not isinstance(name, str) or isinstance(value, bool) \
+                    or not isinstance(value, int) or value < 0:
+                return (f"stats.tool_calls.{name!r}: {value!r} is not a "
+                        "non-negative count")
+    tokens = stats.get("tokens")
+    if tokens is not None:
+        if not isinstance(tokens, dict) \
+                or set(tokens) - {"input", "output", "cache_read"}:
+            return "stats.tokens: it is not the input, output and cache read"
+        for key, value in tokens.items():
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or value < 0:
+                return (f"stats.tokens.{key}: {value!r} is not a "
+                        "non-negative count")
+    checks = stats.get("checks")
+    if checks is not None:
+        if not isinstance(checks, dict) \
+                or set(checks) - {"pass", "fail", "pending", "skipped"}:
+            return "stats.checks: it is not the pass, fail, pending and " \
+                   "skipped counts"
+        for key, value in checks.items():
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or value < 0:
+                return (f"stats.checks.{key}: {value!r} is not a "
+                        "non-negative count")
+    return None
+
 
 class Handler(BaseHTTPRequestHandler):
     """One request from a client.
@@ -1037,6 +1177,17 @@ class Handler(BaseHTTPRequestHandler):
                 "UPDATE leases SET pr = COALESCE(?, pr), "
                 "pr_state = COALESCE(?, pr_state) WHERE id = ?",
                 (pr, pr_state, lease_id))
+        # The progress comes with the state: one JSON object a report
+        # cycle replaces, and the ending keeps. A stat the endpoint
+        # cannot read is refused, so a page never renders a value
+        # another report made up.
+        stats = body.get("stats")
+        if stats is not None:
+            bad = _stats_refusal(stats)
+            if bad:
+                raise BadRequest(bad)
+            conn.execute("UPDATE leases SET stats = ? WHERE id = ?",
+                         (json.dumps(stats), lease_id))
         self._json(200, {"lease": lease_id, "state": state})
 
     def _opened(self, lease_id: int, body: dict) -> None:

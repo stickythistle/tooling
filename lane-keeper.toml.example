@@ -24,6 +24,8 @@ model = "MiniMax"        # the model the lane runs on; it is shown, not used
 pool = "logan"
 cost = 2
 model = "flash-next-512k"
+# The model's context window, in tokens: the fill's denominator.
+context_window = 512000
 
 # A token is stored as its digest, never as itself, so a settings file
 # that leaks hands out nothing that can be used.

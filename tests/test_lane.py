@@ -254,7 +254,8 @@ def write_stub_gh(bin_dir: Path) -> None:
     A test asks `issue edit` to fail by creating `$STUB_DATA/fail_issue_edit`.
     `pr list` answers with the pull request the case wrote to
     `$STUB_DATA/pr_<branch>.json`, or with an empty list when it wrote
-    none.
+    none. `pr view` answers the checks the case wrote to
+    `$STUB_DATA/pr_view_<number>.json`, or with no checks at all.
     """
     body = r'''#!/usr/bin/env bash
 printf 'gh %s\n' "$*" >> "$STUB_DATA/gh.log"
@@ -271,6 +272,14 @@ if [ "$1 $2" = "pr list" ]; then
         cat "$STUB_DATA/pr_$name.json"
     else
         printf '[]\n'
+    fi
+    exit 0
+fi
+if [ "$1 $2" = "pr view" ]; then
+    if [ -f "$STUB_DATA/pr_view_$3.json" ]; then
+        cat "$STUB_DATA/pr_view_$3.json"
+    else
+        printf '{}\n'
     fi
     exit 0
 fi
@@ -3114,6 +3123,279 @@ def test_tools_a_shell_would_read_is_refused(env: Env) -> list[str]:
     return failures
 
 
+def write_session_log(env: Env, worktree: Path,
+                      lines: list[str] | None = None) -> Path:
+    """A pi session log for a worktree: turns, tool calls and usage.
+
+    The log lands where the pi harness files it, under the fake home
+    the tool runs with: the worktree's own path, dashed and wrapped.
+    """
+    now = time.time()
+
+    def stamp(seconds_ago: float) -> str:
+        return datetime.fromtimestamp(now - seconds_ago,
+                                      timezone.utc).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z")
+
+    def assistant(parts: list, usage: dict | None, seconds_ago: float) -> str:
+        message = {"role": "assistant", "content": parts}
+        if usage is not None:
+            message["usage"] = usage
+        return json.dumps({"type": "message", "timestamp": stamp(seconds_ago),
+                           "message": message})
+
+    if lines is None:
+        lines = [
+        assistant([{"type": "text", "text": "hello"}], None, 400),
+        assistant([{"type": "text", "text": "work"},
+                   {"type": "toolCall", "name": "bash", "arguments": {}},
+                   {"type": "toolCall", "name": "bash", "arguments": {}}],
+                  {"input": 300, "output": 100, "cacheRead": 50,
+                   "totalTokens": 450}, 200),
+        assistant([{"type": "toolCall", "name": "edit", "arguments": {}}],
+                  {"input": 1000, "output": 500, "cacheRead": 250,
+                   "totalTokens": 2000}, 60),
+    ]
+    key = "--" + str(worktree).lstrip("/").replace("/", "-") + "--"
+    directory = env.home / "pi-lane" / "config" / "sessions" / key
+    directory.mkdir(parents=True, exist_ok=True)
+    log = directory / "session.jsonl"
+    log.write_text("".join(line + "\n" for line in lines))
+    return log
+
+
+def test_report_progress(env: Env) -> list[str]:
+    """The report carries a lane's git, log and pull-request progress.
+
+    Every source is on the agent host and costs no model tokens: the
+    worktree's git, the pi session log, and the checks of the pull
+    request the reporter already looks at.
+    """
+    failures = []
+    env.cfg["profiles"]["minimax"]["context_window"] = 8000
+    env.write_config(env.cfg)
+    if env.spawn(5, harness="pi").returncode != 0:
+        return ["report progress: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    worktree = lane_worktree(env, 5)
+    for number in (1, 2):
+        (worktree / f"file{number}").write_text("work\n")
+        subprocess.run(["git", "-C", str(worktree), "add", "-A"], check=True,
+                      capture_output=True)
+        subprocess.run(["git", "-C", str(worktree), "-c",
+                        "user.email=t@example.com", "-c", "user.name=T",
+                        "commit", "-q", "-m", f"work {number}"], check=True,
+                       capture_output=True)
+    write_session_log(env, worktree)
+    head = git_out(worktree, "rev-parse", "HEAD")
+    set_pr(env, lease_branch(5, 1), 12, "OPEN", head)
+    # Both shapes a rollup carries: a StatusContext answers by state, a
+    # CheckRun by status and conclusion, and a skip is apart.
+    (env.data / "pr_view_12.json").write_text(json.dumps({
+        "statusCheckRollup": [
+            {"context": "checks / gates", "state": "SUCCESS"},
+            {"status": "COMPLETED", "conclusion": "SKIPPED"},
+            {"status": "COMPLETED", "conclusion": "FAILURE"},
+            {"status": "QUEUED", "conclusion": None}]}))
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    result = env.run("report", extra={"XDG_STATE_HOME": str(env.tmp / "state")})
+    if result.returncode != 0:
+        failures.append(f"report progress: the report failed: "
+                        f"{result.stderr.strip()!r}")
+        return failures
+    live = keeper_now(env)
+    if not live:
+        failures.append("report progress: the keeper holds no live lease")
+        return failures
+    stats = live[0].get("stats") or {}
+    for key, want in (("commits", 2), ("files", 2), ("inserted", 2),
+                      ("turns", 3)):
+        if stats.get(key) != want:
+            failures.append(f"report progress: {key} reads "
+                            f"{stats.get(key)!r} rather than {want!r}")
+    if stats.get("tool_calls") != {"bash": 2, "edit": 1}:
+        failures.append(f"report progress: the tool calls read "
+                        f"{stats.get('tool_calls')!r}")
+    if stats.get("last_tool") != "edit":
+        failures.append(f"report progress: the last tool reads "
+                        f"{stats.get('last_tool')!r}")
+    age = stats.get("last_tool_age")
+    if not isinstance(age, int) or not 50 <= age <= 70:
+        failures.append(f"report progress: the last tool's age reads "
+                        f"{age!r}")
+    commit_age = stats.get("last_commit_age")
+    if not isinstance(commit_age, int) or commit_age > 60:
+        failures.append(f"report progress: the last commit's age reads "
+                        f"{commit_age!r}")
+    tokens = stats.get("tokens")
+    if tokens != {"input": 1000, "output": 500, "cache_read": 250}:
+        failures.append(f"report progress: the tokens read {tokens!r}")
+    if stats.get("context_fill") != 25:
+        failures.append(f"report progress: the context fill reads "
+                        f"{stats.get('context_fill')!r}")
+    checks = stats.get("checks")
+    if checks != {"pass": 1, "fail": 1, "pending": 1, "skipped": 1}:
+        failures.append(f"report progress: the checks read {checks!r}")
+    return failures
+
+
+def test_report_log_cursor(env: Env) -> list[str]:
+    """The log counts are cumulative, kept in a cursor between runs.
+
+    The reporter is a oneshot: every report cycle is a fresh process,
+    so what it read before lives in a file under the state directory.
+    A run reads only the lines after its cursor, a log that grew adds
+    only its new lines, and a log that stops short of the cursor was
+    replaced and starts again.
+    """
+    failures = []
+    if env.spawn(5, harness="pi").returncode != 0:
+        return ["report log cursor: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    worktree = lane_worktree(env, 5)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    state = {"XDG_STATE_HOME": str(env.tmp / "state")}
+
+    def log_line(tool: str | None, usage: dict | None) -> str:
+        parts = [{"type": "text", "text": "work " * 12}]
+        if tool is not None:
+            parts.append({"type": "toolCall", "name": tool, "arguments": {}})
+        message = {"role": "assistant", "content": parts}
+        if usage is not None:
+            message["usage"] = usage
+        return json.dumps({"type": "message", "timestamp": "2026-01-01T00:00:00.000Z",
+                           "message": message})
+
+    usage = {"input": 100, "output": 50, "cacheRead": 10, "totalTokens": 160}
+    first = [log_line("bash", usage)] \
+        + [log_line(None, usage) for _ in range(8500)] \
+        + [log_line("edit", usage)]
+    log = write_session_log(env, worktree, first)
+    if log.stat().st_size <= 1_000_000:
+        return ["report log cursor: the first chunk does not pass the old "
+                "tail limit the counts once lost their head to"]
+
+    def report() -> dict:
+        result = env.run("report", extra=state)
+        if result.returncode != 0:
+            failures.append(f"report log cursor: the report failed: "
+                            f"{result.stderr.strip()!r}")
+            return {}
+        live = keeper_now(env)
+        return (live[0].get("stats") or {}) if live else {}
+
+    def cursor() -> dict:
+        files = list((env.tmp / "state" / "agent-tools" / "lane-report")
+                     .glob("*.json"))
+        if len(files) != 1:
+            failures.append(f"report log cursor: the state directory holds "
+                            f"{len(files)} cursors, not one")
+            return {}
+        return json.loads(files[0].read_text())
+
+    stats = report()
+    if stats.get("turns") != len(first):
+        failures.append(f"report log cursor: the first run reads "
+                        f"{stats.get('turns')!r} turns rather than "
+                        f"{len(first)}")
+    if stats.get("tool_calls") != {"bash": 1, "edit": 1}:
+        failures.append(f"report log cursor: the first run reads "
+                        f"{stats.get('tool_calls')!r}")
+    place = cursor()
+    if place.get("offset") != log.stat().st_size:
+        failures.append(f"report log cursor: the cursor sits at "
+                        f"{place.get('offset')!r} rather than the log's end")
+
+    # The log grows, and a line already counted changes under the
+    # cursor's feet: only the new lines are counted, so the change the
+    # cursor passed stays unread.
+    text = log.read_text()
+    log.write_text(text.replace('"bash"', '"edit"', 1)
+                   + log_line("bash", usage) + "\n"
+                   + log_line("read", usage) + "\n")
+    stats = report()
+    if stats.get("turns") != len(first) + 2:
+        failures.append(f"report log cursor: the second run reads "
+                        f"{stats.get('turns')!r} turns rather than "
+                        f"{len(first) + 2}")
+    if stats.get("tool_calls") != {"bash": 2, "edit": 1, "read": 1}:
+        failures.append(f"report log cursor: the second run counts the "
+                        f"lines it already had: {stats.get('tool_calls')!r}")
+    if stats.get("last_tool") != "read":
+        failures.append(f"report log cursor: the last tool reads "
+                        f"{stats.get('last_tool')!r}")
+    if cursor().get("offset") != log.stat().st_size:
+        failures.append("report log cursor: the cursor did not follow the "
+                        "log's growth")
+
+    # A log shorter than the cursor was replaced: the counts start again.
+    write_session_log(env, worktree, [log_line(None, usage) for _ in range(3)])
+    stats = report()
+    if stats.get("turns") != 3:
+        failures.append(f"report log cursor: a replaced log reads "
+                        f"{stats.get('turns')!r} turns rather than 3")
+    if stats.get("tool_calls") is not None:
+        failures.append(f"report log cursor: a replaced log reads "
+                        f"{stats.get('tool_calls')!r} tool calls")
+
+    # An undecodable line is skipped like malformed JSON, cursor past
+    # it: the record after it still counts, and a second run reads
+    # nothing new.
+    write_session_log(env, worktree,
+                      [log_line(None, usage), log_line("bash", usage)])
+    log.write_bytes(b'{"bad": "\xff"}\n' + log.read_bytes())
+    stats = report()
+    if stats.get("turns") != 2:
+        failures.append(f"report log cursor: an undecodable line costs "
+                        f"{stats.get('turns')!r} turns rather than 2")
+    if stats.get("last_tool") != "bash":
+        failures.append(f"report log cursor: an undecodable line costs the "
+                        f"record after it: {stats.get('last_tool')!r}")
+    if cursor().get("offset") != log.stat().st_size:
+        failures.append("report log cursor: an undecodable line leaves the "
+                        "cursor short of the log's end")
+    stats = report()
+    if stats.get("turns") != 2:
+        failures.append(f"report log cursor: the second run over an "
+                        f"undecodable line reads {stats.get('turns')!r} "
+                        f"turns rather than 2")
+    return failures
+
+
+def test_report_progress_missing(env: Env) -> list[str]:
+    """A worktree or log that is missing never fails the report.
+
+    The stats it would have given read empty, and the dashboard shows
+    a dash for each.
+    """
+    failures = []
+    if env.spawn(5).returncode != 0:
+        return ["report progress missing: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    shutil.rmtree(lane_worktree(env, 5))
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    result = env.run("report")
+    if result.returncode != 0:
+        failures.append(f"report progress missing: the report failed: "
+                        f"{result.stderr.strip()!r}")
+        return failures
+    live = keeper_now(env)
+    if not live:
+        failures.append("report progress missing: the keeper holds no live "
+                        "lease")
+        return failures
+    stats = live[0].get("stats") or {}
+    for key in ("commits", "files", "inserted", "turns", "tool_calls",
+                "last_tool", "tokens", "context_fill", "checks"):
+        if stats.get(key) is not None:
+            failures.append(f"report progress missing: {key} reads "
+                            f"{stats.get(key)!r} rather than nothing")
+    return failures
+
+
 def test_ssh_argv(env: Env) -> list[str]:
     """A path with a space reaches the agent host as one argument.
 
@@ -4530,6 +4812,9 @@ CASES = [
     ("remote-helper-checkout", test_remote_helper_from_the_named_checkout),
     ("remote-helper-runs", test_remote_helper_runs_from_the_named_checkout),
     ("tools-shell-chars", test_tools_a_shell_would_read_is_refused),
+    ("report-progress", test_report_progress),
+    ("report-log-cursor", test_report_log_cursor),
+    ("report-progress-missing", test_report_progress_missing),
     ("ssh-argv", test_ssh_argv),
     ("remote-command", test_remote_command_carries_the_socket_dir),
     ("remote-tmux", test_remote_tmux_finds_the_server),

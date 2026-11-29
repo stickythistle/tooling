@@ -7,6 +7,7 @@ side effects on the agent host over ssh.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -300,7 +301,8 @@ class KeeperClient:
 
     def state(self, lease_id: int, state: str,
               opened_at: float | None = None, pr: int | None = None,
-              pr_state: str | None = None) -> dict:
+              pr_state: str | None = None,
+              stats: dict | None = None) -> dict:
         """Record what a lane's pane says about it."""
         body: dict = {"state": state}
         if opened_at is not None:
@@ -309,6 +311,8 @@ class KeeperClient:
             body["pr"] = pr
         if pr_state is not None:
             body["pr_state"] = pr_state
+        if stats is not None:
+            body["stats"] = stats
         return self._call("POST", f"/api/lease/{lease_id}/state", body)
 
     def opened(self, lease_id: int, opened_at: float | None = None,
@@ -510,6 +514,8 @@ class Profile:
     pool: str
     cost: int
     model: str
+    # The model's context window, in tokens; zero omits the fill.
+    context_window: int = 0
 
 
 @dataclass(frozen=True)
@@ -786,7 +792,13 @@ def parse_profiles(raw: dict, path: Path,
             raise Refusal("profile",
                           f"profile {name} has model {model!r}, which is not "
                           f"a regular expression: {exc}") from exc
-        profiles[name] = Profile(name, pool, cost, model)
+        window = body.get("context_window", 0)
+        if window is True or window is False \
+                or not isinstance(window, int) or window < 0:
+            raise Refusal("profile",
+                          f"profile {name} has context_window {window!r}, "
+                          "which is not a whole number of tokens")
+        profiles[name] = Profile(name, pool, cost, model, window)
     return profiles
 
 # ----- the database --------------------------------------------------------
@@ -813,7 +825,8 @@ CREATE TABLE IF NOT EXISTS leases (
     harness_session TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL,
     state_since REAL NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    stats TEXT
 );
 CREATE INDEX IF NOT EXISTS leases_by_state ON leases(state);
 CREATE INDEX IF NOT EXISTS leases_by_pool ON leases(pool);
@@ -876,6 +889,7 @@ ADDED_COLUMNS = (
     ("pr_state", "TEXT"),
     ("brief", "TEXT NOT NULL DEFAULT ''"),
     ("queue_id", "INTEGER"),
+    ("stats", "TEXT"),
 )
 
 
@@ -2747,6 +2761,14 @@ def lease_record(lease: dict, now: float,
     record["state_age_seconds"] = int(max(0.0, now - lease["state_since"]))
     record["pr"] = pr.number if pr else lease["pr"]
     record["pr_state"] = pr.state if pr else lease["pr_state"]
+    stats = record.get("stats")
+    if isinstance(stats, str) and stats:
+        # The reporter sends one JSON object; the record stores it as it
+        # came, and the API hands it back as the object it is.
+        try:
+            record["stats"] = json.loads(stats)
+        except json.JSONDecodeError:
+            record["stats"] = None
     return record
 
 
@@ -2918,6 +2940,289 @@ def finish_merged(client: KeeperClient, agent: Agent, cfg: Config,
     return 1 if failures else 0
 
 
+# ----- the progress a lane has made ----------------------------------------
+
+# Where the pi harness keeps its session logs, keyed by the worktree's
+# own path. The reporter runs on the agent host, so the logs are local
+# files, and reading them costs no model tokens.
+SESSIONS_DIR = "~/pi-lane/config/sessions"
+
+# Where the reporter keeps its place in each session log, and the
+# counts it has already made: one JSON file per log. The reporter is a
+# systemd oneshot, so an in-process cache starts empty on every tick.
+
+
+def session_log_dir(worktree: str) -> Path:
+    """The directory a worktree's pi sessions are filed under.
+
+    The pi harness names it after the working directory: the slashes
+    become dashes and the name is wrapped in two.
+    """
+    stripped = re.sub(r"^[/\\]", "", worktree)
+    return Path(os.path.expanduser(SESSIONS_DIR)).expanduser() / (
+        "--" + re.sub(r"[/\\:]", "-", stripped) + "--")
+
+
+def newest_session_log(worktree: str) -> Path | None:
+    """The session log a lane is writing now, or None when the
+    directory holds none.
+
+    The newest file is the lane's: an earlier one belongs to a session
+    the lane left.
+    """
+    try:
+        logs = sorted(session_log_dir(worktree).glob("*.jsonl"),
+                      key=lambda path: path.stat().st_mtime)
+    except OSError:
+        return None
+    return logs[-1] if logs else None
+
+
+def _epoch(stamp: object) -> float | None:
+    """A log record's timestamp, as epoch seconds."""
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")
+                                      ).timestamp()
+    except ValueError:
+        return None
+
+
+def _cursor_path(log: Path) -> Path:
+    """The file that holds the reporter's place in one session log.
+
+    The name is the log's own path, hashed: two lanes in two worktrees
+    never share a cursor, and a path cannot be a file name.
+    """
+    digest = hashlib.sha256(str(log).encode("utf-8")).hexdigest()[:16]
+    base = os.path.expanduser(os.environ.get("XDG_STATE_HOME")
+                              or "~/.local/state")
+    return Path(base).expanduser() / "agent-tools" / "lane-report" / (
+        f"{digest}.json")
+
+
+def _read_cursor(path: Path) -> dict:
+    """The cursor a log carries, or nothing when it holds none."""
+    try:
+        cursor = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return cursor if isinstance(cursor, dict) else {}
+
+
+def _write_cursor(path: Path, cursor: dict) -> None:
+    """Write a cursor, so the next run starts where this one stopped.
+
+    The write lands as a rename: a run that dies between the two keeps
+    the cursor it had, whole.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(cursor), encoding="utf-8")
+        os.replace(temp, path)
+    except OSError:
+        pass  # a cursor that cannot be written costs a reread, not a report
+
+
+def _count_log(path: Path, offset: int, counts: dict) -> int:
+    """Read a session log from `offset` on, adding to the counts, and
+    say where the complete lines end. A last line without its newline
+    awaits the next run, and an unreadable line is skipped.
+    """
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(offset)
+            for raw in handle:
+                if not raw.endswith(b"\n"):
+                    break
+                offset += len(raw)
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    # Malformed JSON and an undecodable byte land here
+                    # alike; both are skipped, offset already past them.
+                    continue
+                if not isinstance(record, dict) \
+                        or record.get("type") != "message":
+                    continue
+                message = record.get("message")
+                if not isinstance(message, dict) \
+                        or message.get("role") != "assistant":
+                    continue
+                counts["turns"] = counts.get("turns", 0) + 1
+                stamp = _epoch(record.get("timestamp"))
+                content = message.get("content")
+                if isinstance(content, list):
+                    for part in content:
+                        if not isinstance(part, dict) \
+                                or part.get("type") != "toolCall":
+                            continue
+                        name = str(part.get("name") or "?")
+                        calls = counts.setdefault("tool_calls", {})
+                        calls[name] = calls.get(name, 0) + 1
+                        counts["last_tool"] = name
+                        counts["last_tool_at"] = stamp
+                if isinstance(message.get("usage"), dict):
+                    counts["usage"] = message["usage"]
+    except OSError:
+        return offset
+    return offset
+
+
+def log_progress(path: Path | None, context_window: int,
+                 moment: float) -> dict:
+    """What the session log says about a lane, and how full its
+    context is. The counts are cumulative, kept in a cursor between
+    runs, because the reporter starts empty. A log shorter than the
+    offset was replaced.
+    """
+    stats = {"turns": None, "tool_calls": None, "last_tool": None,
+             "last_tool_age": None, "tokens": None, "context_fill": None}
+    if path is None:
+        return stats
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return stats
+    cursor_path = _cursor_path(path)
+    cursor = _read_cursor(cursor_path)
+    offset = cursor.get("offset")
+    if not isinstance(offset, int) or offset < 0 or offset > size:
+        # A log that stops short of the offset was replaced.
+        cursor = {}
+        offset = 0
+    counts = {key: value for key, value in cursor.items() if key != "offset"}
+    offset = _count_log(path, offset, counts)
+    _write_cursor(cursor_path, {"offset": offset, **counts})
+    stats["turns"] = counts.get("turns")
+    calls = counts.get("tool_calls")
+    stats["tool_calls"] = calls if isinstance(calls, dict) else None
+    last_tool = counts.get("last_tool")
+    stats["last_tool"] = last_tool if isinstance(last_tool, str) else None
+    last_tool_at = counts.get("last_tool_at")
+    if isinstance(last_tool_at, (int, float)):
+        stats["last_tool_age"] = int(max(0.0, moment - last_tool_at))
+    usage = counts.get("usage")
+    if isinstance(usage, dict):
+        def _tokens(key: str) -> int:
+            value = usage.get(key)
+            return value if isinstance(value, int) else 0
+        stats["tokens"] = {"input": _tokens("input"),
+                           "output": _tokens("output"),
+                           "cache_read": _tokens("cacheRead")}
+        total = usage.get("totalTokens")
+        if isinstance(total, int) and context_window > 0:
+            # Computed apart from the cursor: a profile without a
+            # window still shows the rest.
+            stats["context_fill"] = int(100 * total / context_window)
+    return stats
+
+
+def git_progress(runner: Local, worktree: str, base_sha: str,
+                 moment: float) -> dict:
+    """What the worktree says about a lane's git progress. A missing
+    worktree or an unrecorded base leaves its stat empty, and the
+    report still lands.
+    """
+    stats = {"commits": None, "files": None, "inserted": None,
+             "deleted": None, "last_commit_age": None}
+
+    def _git(*args: str) -> str | None:
+        code, out, _ = runner.run(["git", "-C", worktree, *args])
+        return out.strip() if code == 0 else None
+
+    if base_sha:
+        count = _git("rev-list", "--count", f"{base_sha}..HEAD")
+        if count is not None and count.isdigit():
+            stats["commits"] = int(count)
+    stamp = _git("log", "-1", "--format=%ct")
+    if stamp is not None and stamp.isdigit():
+        stats["last_commit_age"] = int(max(0.0, moment - int(stamp)))
+    if base_sha:
+        shortstat = _git("diff", "--shortstat", base_sha)
+        if shortstat is not None:
+            for key, pattern in (("files", r"(\d+) files? changed"),
+                                 ("inserted", r"(\d+) insertions?\(\+\)"),
+                                 ("deleted", r"(\d+) deletions?\(-\)")):
+                found = re.search(pattern, shortstat)
+                if found:
+                    stats[key] = int(found.group(1))
+    return stats
+
+
+def pr_checks(repo: str, number: int) -> dict | None:
+    """How the pull request's checks stand: passing, failing, skipped,
+    pending. A `CheckRun` answers by status and conclusion, a
+    `StatusContext` by state, and a skip is its own bucket. None says
+    the forge answered nothing the report can use.
+    """
+    code, out, _ = run(["gh", "pr", "view", str(number), "-R", repo,
+                        "--json", "statusCheckRollup"])
+    if code != 0:
+        return None
+    try:
+        record = json.loads(out or "{}")
+    except json.JSONDecodeError:
+        return None
+    rollup = record.get("statusCheckRollup") if isinstance(record, dict) \
+        else None
+    if not isinstance(rollup, list):
+        return None
+    counts = {"pass": 0, "fail": 0, "skipped": 0, "pending": 0}
+    for item in rollup:
+        if not isinstance(item, dict):
+            continue
+        if "state" in item and "status" not in item:
+            # A StatusContext: the state is the whole result.
+            state = str(item.get("state") or "")
+            key = {"SUCCESS": "pass", "PENDING": "pending",
+                   "EXPECTED": "pending", "FAILURE": "fail",
+                   "ERROR": "fail"}.get(state, "pending")
+        else:
+            # A CheckRun: not completed is pending; a completed one's
+            # conclusion says what it said, and a skip is apart.
+            if str(item.get("status") or "") != "COMPLETED":
+                key = "pending"
+            else:
+                conclusion = str(item.get("conclusion") or "")
+                key = {"SUCCESS": "pass", "NEUTRAL": "skipped",
+                       "SKIPPED": "skipped"}.get(conclusion, "fail")
+        counts[key] += 1
+    return counts
+
+
+def lease_progress(runner: Local, lease: dict, cfg: Config,
+                   pr_number: int | None, moment: float) -> dict | None:
+    """One lane's progress, from the git, the log and the pull request.
+    Each source is read on its own, and a missing one leaves its part
+    empty. Only the pi harness writes a session log the reader knows.
+    """
+    stats: dict = {}
+    stats.update(git_progress(runner, str(lease.get("worktree") or ""),
+                              str(lease.get("base_sha") or ""), moment))
+    if lease.get("harness") == "pi":
+        try:
+            window = cfg.profile(str(lease.get("profile") or "")).context_window
+        except Refusal:
+            window = 0
+        stats.update(log_progress(newest_session_log(
+            str(lease.get("worktree") or "")), window, moment))
+    else:
+        stats.update({"turns": None, "tool_calls": None, "last_tool": None,
+                      "last_tool_age": None, "tokens": None,
+                      "context_fill": None})
+    checks = None
+    if pr_number is not None:
+        try:
+            checks = pr_checks(str(lease.get("repo") or ""), pr_number)
+        except OSError:
+            checks = None
+    stats["checks"] = checks
+    return stats
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     """Say what the lanes' panes show, and which pull requests they carry.
 
@@ -2935,9 +3240,17 @@ def cmd_report(args: argparse.Namespace) -> int:
         try:
             state = pane_state_of(runner, lease)
             pr = find_pr(lease["repo"], lease["branch"], lease["created_at"])
+            # A stat that cannot be read is a dash on the dashboard;
+            # the lane's state still reaches the keeper.
+            try:
+                stats = lease_progress(runner, lease, cfg,
+                                       pr.number if pr else None, time.time())
+            except Exception:
+                stats = None
             client.state(lease["id"], state,
                          pr=pr.number if pr else None,
-                         pr_state=pr.state if pr else None)
+                         pr_state=pr.state if pr else None,
+                         stats=stats)
         except (Refusal, StepFailure) as exc:
             failures += 1
             print(f"ERR lease {lease['id']}: {exc.detail}", file=sys.stderr)
