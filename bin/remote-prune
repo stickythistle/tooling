@@ -5,9 +5,9 @@
 # is pure cache and can go from a tree nothing has built in days. `git cherry`,
 # not an ancestry test: a squash merge lands the same patches under a new sha.
 #
-# Dry run by default. `--prune` is the only thing that unlinks, and it takes the
-# same `$HOME/bench/.lock` every `remote-task` run holds, so a build in flight
-# cannot lose the tree it is about to use.
+# Dry run by default. `--prune` is the only thing that unlinks, under the
+# short `$HOME/bench/.reap.lock` with a deadline, never a bench slot: a tree
+# a held slot names stays.
 #
 # Kept: a dir with no worktree behind it, the trunk, and any name outside the
 # alphabet `tree_name` emits. Uncertainty means keep.
@@ -263,8 +263,9 @@ prune_host() { # <lane name, or empty for the default host>
 			case "$name" in
 			*[!A-Za-z0-9._-]*) continue ;;
 			esac
-			# Only a directory the bench actually holds is removed, and
-			# only under the lock a build holds.
+			# Only a directory the bench actually holds is removed, and only
+			# under the reap lock, never a slot: a build in flight on this
+			# tree is named in a slot record and is skipped, not waited for.
 			if ssh "$REMOTE" "test -d \$HOME/bench/$name"; then
 				found=1
 			else
@@ -275,7 +276,24 @@ prune_host() { # <lane name, or empty for the default host>
 				continue
 			fi
 			echo "  rm -rf \$HOME/bench/$name"
-			ssh "$REMOTE" "flock \$HOME/bench/.lock rm -rf \$HOME/bench/$name"
+			ssh "$REMOTE" "flock -w $REAP_LOCK_WAIT -E 75 \$HOME/bench/.reap.lock bash -euo pipefail -s" <<REMOTE_RM \
+				|| { echo "remote-prune: could not take the reap lock within ${REAP_LOCK_WAIT}s; left $name in place" >&2; continue; }
+shopt -s nullglob
+records=("\$HOME"/bench/.slot.*.tree)
+if [ \${#records[@]} -eq 0 ]; then
+	held=1
+else
+	held=0
+	grep -Fxqs -- "$name" "\${records[@]}" || held=\$?
+fi
+if [ "\$held" -eq 0 ]; then
+	echo "  left alone: a bench slot holds $name"
+elif [ "\$held" -ne 1 ]; then
+	echo "  left alone: cannot read the slot records"
+else
+	rm -rf "\$HOME/bench/$name"
+fi
+REMOTE_RM
 		done
 		if [ "$found" -eq 0 ]; then
 			echo "==> nothing to prune for ${TREE} on $REMOTE"
@@ -461,34 +479,68 @@ REMOTE_INC
 		return 0
 	fi
 
-	# `flock` is blocking: a concurrent run holds the lock for its whole build and
-	# we wait. The lock lives on the remote, because agents reach the builder from
-	# more than one machine.
+	# The reap lock, never a bench slot: `flock` skips queued waiters, so a
+	# prune waiting on a build's slot would starve behind every gate. The
+	# deadline exists for the same reason; a busy lock is reported and the
+	# trees stay.
 	echo
-	echo "==> acquiring \$HOME/bench/.lock on $REMOTE"
+	echo "==> acquiring \$HOME/bench/.reap.lock on $REMOTE"
 
 	# The heredoc carries both halves of the prune into one flocked session:
 	# landed dirs disappear outright, and the idle trees lose only the
-	# incremental cache. `rm -rf` on the landed side, `rm -rf` on the
-	# incremental side -- one per candidate, so a permission failure on one
-	# does not silently skip the rest.
-	ssh "$REMOTE" "flock \$HOME/bench/.lock bash -euo pipefail -s" <<REMOTE_PRUNE
+	# incremental cache, one rm per candidate. A tree a held slot names
+	# stays; any status beyond held-or-not keeps it too.
+	if ssh "$REMOTE" "flock -w $REAP_LOCK_WAIT -E 75 \$HOME/bench/.reap.lock bash -euo pipefail -s" <<REMOTE_PRUNE
 cd \$HOME/bench
 for name in ${landed[@]+"${landed[@]}"}; do
 	[ -d "\$name" ] || continue
+	shopt -s nullglob
+	records=("\$HOME"/bench/.slot.*.tree)
+	if [ \${#records[@]} -eq 0 ]; then
+		held=1
+	else
+		held=0
+		grep -Fxqs -- "\$name" "\${records[@]}" || held=\$?
+	fi
+	if [ "\$held" -eq 0 ]; then
+		echo "  left alone: a bench slot holds \$name"
+		continue
+	elif [ "\$held" -ne 1 ]; then
+		echo "  left alone: cannot read the slot records"
+		continue
+	fi
 	echo "  rm -rf \$name"
 	rm -rf "\$name"
 done
 for name in ${idle[@]+"${idle[@]}"}; do
 	d=\$name/target/debug/incremental
 	[ -d "\$d" ] || continue
+	shopt -s nullglob
+	records=("\$HOME"/bench/.slot.*.tree)
+	if [ \${#records[@]} -eq 0 ]; then
+		held=1
+	else
+		held=0
+		grep -Fxqs -- "\$name" "\${records[@]}" || held=\$?
+	fi
+	if [ "\$held" -eq 0 ]; then
+		echo "  left alone: a bench slot holds \$name"
+		continue
+	elif [ "\$held" -ne 1 ]; then
+		echo "  left alone: cannot read the slot records"
+		continue
+	fi
 	echo "  rm -rf \$d"
 	rm -rf "\$d"
 done
 REMOTE_PRUNE
-
-	echo "==> done"
-	return 0
+	then
+		echo "==> done"
+		return 0
+	else
+		echo "remote-prune: could not take the reap lock within ${REAP_LOCK_WAIT}s on $REMOTE; nothing removed" >&2
+		return 4
+	fi
 }
 
 # Formats the byte sum into a line a human can sanity-check against

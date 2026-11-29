@@ -163,6 +163,21 @@ it was built on, and the trees are known by name rather than guessed from
 `git cherry`. `remote-prune --prune --tree <name>` removes that tree and
 its `_prove` copy on every lane, in the same coordinator step as the merge.
 
+## A builder that runs more than one gate at a time
+
+A builder holds one bench slot per concurrent run. `remote-task` takes the
+first free slot on the host and on the dispatching machine, waiting with the
+existing lock deadline once every slot is taken.
+
+A run records the tree its slot holds (`.slot.K.tree`); reaping skips every
+tree so named, and the `rm` runs under a short `.reap.lock` — also all a
+prune takes, so `lane finish` never queues behind a build again.
+
+`BUILDER_SLOTS` sets the count per builder (a lane: `BUILDER_SLOTS_<LANE>`),
+defaulting to 1, as before. Raise it only after measuring a cold build's
+peak RSS and checking N fit in the guest — N suites share one Postgres
+`max_connections`.
+
 ## The review that runs the code
 
 `hermes-review-pr --phase review` sends the diff to a second model, and that

@@ -130,7 +130,7 @@ case "$HOST" in
   fakehost)
     if [[ "$CMD" == "ls -1 \\$HOME/bench"* ]]; then
 {bench_block}      exit {bench_rc}
-    elif [[ "$CMD" == "flock \\$HOME/bench/.lock"* ]]; then
+    elif [[ "$CMD" == flock*".reap.lock"* ]]; then
       cat
     elif [ "$1" = "bash" ] && [ "$2" = "-s" ]; then
       shift 3
@@ -170,7 +170,7 @@ CMD="$*"
 case "$HOST" in
   fakehost)
     if [[ "$CMD" == "ls -1 \\$HOME/bench"* ]]; then
-{block}    elif [[ "$CMD" == "flock \\$HOME/bench/.lock"* ]]; then
+{block}    elif [[ "$CMD" == flock*".reap.lock"* ]]; then
       cat
     elif [ "$1" = "bash" ] && [ "$2" = "-s" ]; then
       shift 3
@@ -340,7 +340,7 @@ case "$HOST" in
     if [[ "$CMD" == "ls -1 \\$HOME/bench"* ]]; then
       echo "wt_landed"
       echo "ghost_tree"
-    elif [[ "$CMD" == "flock \\$HOME/bench/.lock"* ]]; then
+    elif [[ "$CMD" == flock*".reap.lock"* ]]; then
       cat > "{log_file}"
     elif [ "$1" = "bash" ] && [ "$2" = "-s" ]; then
       shift 3
@@ -363,7 +363,7 @@ esac
             fail(failures, "prune exit code",
                  f"got {r.returncode}, stderr={r.stderr!r}")
 
-        assert_in("lock acquired", "acquiring $HOME/bench/.lock", r.stdout, failures)
+        assert_in("lock acquired", "acquiring $HOME/bench/.reap.lock", r.stdout, failures)
 
         if not log_file.exists():
             fail(failures, "prune heredoc never reached the fake ssh",
@@ -411,7 +411,7 @@ case "$HOST" in
       echo "wt_landed"
     elif [[ "$CMD" == "du -sb "* ]]; then
       echo "1"
-    elif [[ "$CMD" == "flock \\$HOME/bench/.lock"* ]]; then
+    elif [[ "$CMD" == flock*".reap.lock"* ]]; then
       echo "FLOCK_INVOKED" >> "{flock_hits}"
     elif [ "$1" = "bash" ] && [ "$2" = "-s" ]; then
       cat > /dev/null
@@ -692,10 +692,10 @@ def test_prune_tree_with_the_issue_arguments(failures: list) -> None:
         if r.returncode != 0:
             fail(failures, "issue-arguments exit",
                  f"got {r.returncode}, stderr={r.stderr!r}")
-        assert_in("issue-arguments prunes", "rm -rf $HOME/bench/wt_landed",
+        assert_in("issue-arguments prunes", 'rm -rf "$HOME/bench/wt_landed"',
                   r.stdout, failures)
         assert_in("issue-arguments prunes the prove copy",
-                  "rm -rf $HOME/bench/wt_landed_prove", r.stdout, failures)
+                  'rm -rf "$HOME/bench/wt_landed_prove"', r.stdout, failures)
         assert_in("issue-arguments finishes", "==> done", r.stdout, failures)
 
 
@@ -732,8 +732,245 @@ def test_dash_dash_precedes_a_dash_leading_path(failures: list) -> None:
         if r.returncode != 0:
             fail(failures, "dash-leading path exit",
                  f"got {r.returncode}, stderr={r.stderr!r}")
-        assert_in("dash-leading path prunes", "rm -rf $HOME/bench/proj",
+        assert_in("dash-leading path prunes", 'rm -rf "$HOME/bench/proj"',
                   r.stdout, failures)
+
+
+def make_real_fake(tmpdir: Path, remote_root: Path,
+                   flock_rc: int = 0) -> Path:
+    """A fake ssh that runs every command for real against `remote_root`.
+
+    Single-argument ssh calls (the bench listing, `test -d`, the flocked
+    prune) run through `bash -c`; multi-argument calls (`bash -s -- name`)
+    run directly. Both get HOME pointed at the fake remote root, so the
+    heredoc scripts the prune sends execute against real files.
+    `flock_rc` non-zero makes the reap lock refuse, for the deadline path.
+    """
+    fake = tmpdir / "realbin"
+    fake.mkdir()
+    script = f"""#!/bin/bash
+HOST="$1"; shift
+case "$1" in
+  flock*)
+    if [ "{flock_rc}" -ne 0 ]; then
+      exit {flock_rc}
+    fi
+    ;;
+esac
+if [ "$#" -eq 1 ]; then
+  HOME="{remote_root}" bash -c "$1"
+else
+  HOME="{remote_root}" "$@"
+fi
+"""
+    (fake / "ssh").write_text(script)
+    (fake / "ssh").chmod(0o755)
+    return fake
+
+
+def test_prune_leaves_a_tree_a_slot_holds(failures: list) -> None:
+    """A tree named in a slot record is a build in flight: it stays.
+
+    The prune takes the reap lock, never a bench slot, and deletes only
+    what no slot holds, without waiting for the build to finish.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        (bench / "wt_landed").mkdir()
+        (bench / ".slot.0.tree").write_text("wt_landed\n")
+        fake = make_real_fake(tmp, remote_root)
+        r = run_prune(project, fake, "--prune",
+                      env_extra={"REMOTE_ROOT": str(remote_root)})
+        if r.returncode != 0:
+            fail(failures, "held-tree exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        assert_in("the held tree is named",
+                  "left alone: a bench slot holds wt_landed", r.stdout,
+                  failures)
+        if not (bench / "wt_landed").exists():
+            fail(failures, "the held tree was removed",
+                 f"stdout={r.stdout!r}")
+
+
+def test_prune_tree_path_leaves_a_tree_a_slot_holds(failures: list) -> None:
+    """The landing path skips a held tree too; its `_prove` copy names a
+    different tree and still goes."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        (bench / "wt_landed").mkdir()
+        (bench / "wt_landed_prove").mkdir()
+        (bench / ".slot.0.tree").write_text("wt_landed\n")
+        fake = make_real_fake(tmp, remote_root)
+        r = run_prune(project, fake, "--prune", "--tree", "wt_landed",
+                      env_extra={"BUILDER_LANES": "",
+                                 "REMOTE_ROOT": str(remote_root)})
+        if r.returncode != 0:
+            fail(failures, "held-tree landing exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        assert_in("the held tree is named on the landing path",
+                  "left alone: a bench slot holds wt_landed", r.stdout,
+                  failures)
+        if not (bench / "wt_landed").exists():
+            fail(failures, "the landing path removed a held tree",
+                 f"stdout={r.stdout!r}")
+        if (bench / "wt_landed_prove").exists():
+            fail(failures, "the prove copy was kept without a slot",
+                 f"stdout={r.stdout!r}")
+
+
+def test_prune_reports_a_reap_lock_it_cannot_take(failures: list) -> None:
+    """A busy reap lock is reported and the trees stay.
+
+    The old prune queued behind the build lock with no deadline; the
+    deadline is what stops a `lane finish` waiting hours for a slot.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        (bench / "wt_landed").mkdir()
+        fake = make_real_fake(tmp, remote_root, flock_rc=75)
+        r = run_prune(project, fake, "--prune",
+                      env_extra={"REMOTE_ROOT": str(remote_root)})
+        if r.returncode != 4:
+            fail(failures, "busy reap lock exit",
+                 f"want 4, got {r.returncode}, stderr={r.stderr!r}")
+        assert_in("the busy reap lock is named",
+                  "could not take the reap lock", r.stderr, failures)
+        if not (bench / "wt_landed").exists():
+            fail(failures, "a refused prune still removed the tree",
+                 f"stdout={r.stdout!r} stderr={r.stderr!r}")
+
+
+def plant_slot_records(bench: Path, held: str) -> None:
+    """The held tree's record early in glob order, then 64 KiB of padding.
+
+    With a pipe through printf, the padding is what makes the failure
+    deterministic: grep matches the held name early and printf dies of
+    SIGPIPE writing the rest, and pipefail turns the match into a reap.
+    """
+    (bench / ".slot.1.tree").write_text(held + "\n")
+    # The drift suite's fixture comment says why the padding is sized
+    # past a pipe buffer.
+    padding = "p" * 7000
+    for i in range(300):
+        (bench / f".slot.{100 + i}.tree").write_text(padding + "\n")
+
+
+def test_prune_tree_path_many_records_keeps_the_held_tree(failures: list) -> None:
+    """The landing path keeps a held tree with 64 KiB of records after it."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        (bench / "wt_landed").mkdir()
+        (bench / "wt_landed_prove").mkdir()
+        plant_slot_records(bench, "wt_landed")
+        fake = make_real_fake(tmp, remote_root)
+        r = run_prune(project, fake, "--prune", "--tree", "wt_landed",
+                      env_extra={"BUILDER_LANES": "",
+                                 "REMOTE_ROOT": str(remote_root)})
+        if r.returncode != 0:
+            fail(failures, "many-records landing exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        if not (bench / "wt_landed").exists():
+            fail(failures, "the landing path reaped a held tree",
+                 f"stdout={r.stdout!r}")
+        assert_in("the held tree is named",
+                  "left alone: a bench slot holds wt_landed", r.stdout,
+                  failures)
+        if (bench / "wt_landed_prove").exists():
+            fail(failures, "the unheld prove copy stayed",
+                 f"stdout={r.stdout!r}")
+
+
+def _second_worktree(project: Path, tmp: Path, dirname: str,
+                     extra: bool) -> Path:
+    """A sibling worktree: landed when `extra` is false, carrying when true."""
+    wt = tmp / dirname
+    git(project, "worktree", "add", "--quiet", str(wt), "-b",
+        dirname + "_branch", "main")
+    if extra:
+        (wt / "EXTRA").write_text("work\n")
+        git(wt, "add", "EXTRA")
+        git(wt, "commit", "--quiet", "-m", "extra work")
+    return wt
+
+
+def test_prune_landed_many_records_keeps_the_held_tree(failures: list) -> None:
+    """The landed loop keeps a held tree with 64 KiB of records after it,
+    and still removes the unheld one."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        _second_worktree(project, tmp, "wt_landed2", extra=False)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        (bench / "wt_landed").mkdir()
+        (bench / "wt_landed2").mkdir()
+        plant_slot_records(bench, "wt_landed")
+        fake = make_real_fake(tmp, remote_root)
+        r = run_prune(project, fake, "--prune",
+                      env_extra={"REMOTE_ROOT": str(remote_root)})
+        if r.returncode != 0:
+            fail(failures, "many-records landed exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        if not (bench / "wt_landed").exists():
+            fail(failures, "a held landed tree was removed",
+                 f"stdout={r.stdout!r}")
+        assert_in("the held tree is named",
+                  "left alone: a bench slot holds wt_landed", r.stdout,
+                  failures)
+        if (bench / "wt_landed2").exists():
+            fail(failures, "the unheld landed tree stayed",
+                 f"stdout={r.stdout!r}")
+
+
+def test_prune_idle_many_records_keeps_the_held_tree(failures: list) -> None:
+    """The idle loop keeps a held tree's incremental cache with 64 KiB of
+    records after it, and still drops the unheld one."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        _second_worktree(project, tmp, "wt_unlanded2", extra=True)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        for name in ("wt_unlanded", "wt_unlanded2"):
+            (bench / name / "target" / "debug" / "incremental").mkdir(
+                parents=True)
+        plant_slot_records(bench, "wt_unlanded")
+        fake = make_real_fake(tmp, remote_root)
+        r = run_prune(project, fake, "--prune",
+                      env_extra={"REMOTE_ROOT": str(remote_root),
+                                 "REMOTE_PRUNE_IDLE_DAYS": "0"})
+        if r.returncode != 0:
+            fail(failures, "many-records idle exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        if not (bench / "wt_unlanded" / "target" / "debug"
+                / "incremental").exists():
+            fail(failures, "a held tree's incremental cache was dropped",
+                 f"stdout={r.stdout!r}")
+        assert_in("the held tree is named",
+                  "left alone: a bench slot holds wt_unlanded", r.stdout,
+                  failures)
+        if (bench / "wt_unlanded2" / "target" / "debug"
+                / "incremental").exists():
+            fail(failures, "the unheld tree's incremental cache stayed",
+                 f"stdout={r.stdout!r}")
 
 
 def main() -> int:
@@ -753,6 +990,12 @@ def main() -> int:
     test_prune_tree_with_the_issue_arguments(failures)
     test_option_shaped_argument_is_refused(failures)
     test_dash_dash_precedes_a_dash_leading_path(failures)
+    test_prune_leaves_a_tree_a_slot_holds(failures)
+    test_prune_tree_path_leaves_a_tree_a_slot_holds(failures)
+    test_prune_reports_a_reap_lock_it_cannot_take(failures)
+    test_prune_tree_path_many_records_keeps_the_held_tree(failures)
+    test_prune_landed_many_records_keeps_the_held_tree(failures)
+    test_prune_idle_many_records_keeps_the_held_tree(failures)
 
     if failures:
         print("FAIL:")

@@ -202,6 +202,56 @@ def main() -> int:
         if rc != 2:
             failures.append(f"an unopenable lock did not return 2: rc={rc} out={out!r} err={err!r}")
 
+    # 10. builder_slots: the default is 1, BUILDER_SLOTS sets the default
+    # builder's, a lane's own variable wins for that lane, and anything
+    # besides a positive integer refuses loudly.
+    envfile = write_env(['export HOST_BUILDER=user@build-host'])
+    rc, out, err = source_common(base_env(envfile), 'builder_slots')
+    if rc != 0 or out.strip() != "1":
+        failures.append(f"default slot count is not 1: rc={rc} out={out!r} err={err!r}")
+
+    rc, out, err = source_common(base_env(envfile, BUILDER_SLOTS="3"), 'builder_slots')
+    if rc != 0 or out.strip() != "3":
+        failures.append(f"BUILDER_SLOTS ignored: rc={rc} out={out!r} err={err!r}")
+
+    envfile = write_env(['export HOST_BUILDER_FAST_LANE=user@fast-builder',
+                         'export BUILDER_SLOTS_FAST_LANE=2'])
+    rc, out, err = source_common(base_env(envfile, REMOTE_LANE="fast-lane",
+                                         BUILDER_SLOTS="5"),
+                                 'builder_slots')
+    if rc != 0 or out.strip() != "2":
+        failures.append(f"lane slot count did not win: rc={rc} out={out!r} err={err!r}")
+
+    rc, out, err = source_common(base_env(envfile, BUILDER_SLOTS="two"),
+                                 'builder_slots')
+    if rc == 0 or "BUILDER_SLOTS" not in err:
+        failures.append(f"a bad slot count was accepted: rc={rc} out={out!r} err={err!r}")
+
+    # 11. A lane with two slots: a held slot 0 leaves the lane pickable on
+    # slot 1; with both held the lane is skipped as before.
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        locks = home / ".local/state/agent-tools"
+        holder = hold(locks / "a.lock")
+        try:
+            rc, out, err = pick(home, "a b", BUILDER_SLOTS_A="2")
+            if rc != 0 or out != f"a|{locks}/a.slot.1.lock":
+                failures.append(f"a held slot 0 busied a two-slot lane: rc={rc} out={out!r} err={err!r}")
+            if (locks / "builder-lane/t").read_text() != "a\n":
+                failures.append("the slot pick was not recorded for the tree")
+
+            other = hold(locks / "a.slot.1.lock")
+            try:
+                rc, out, err = pick(home, "a b", BUILDER_SLOTS_A="2")
+                if rc != 0 or out != f"b|{locks}/b.lock":
+                    failures.append(f"a fully held lane was not skipped: rc={rc} out={out!r} err={err!r}")
+            finally:
+                other.kill()
+                other.wait()
+        finally:
+            holder.kill()
+            holder.wait()
+
     for f in failures:
         print(f"FAIL {f}")
     if failures:

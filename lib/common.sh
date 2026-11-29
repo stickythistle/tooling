@@ -231,6 +231,11 @@ host_for() {
 	printf '%s' "${!var}"
 }
 
+# How long anything waits for the reap lock before giving up and saying so.
+# The lock is held only around an rm, so seconds suffice; the deadline exists
+# so a prune never queues behind a build again.
+REAP_LOCK_WAIT=300
+
 # Builders whose memory comes from one pool share a dispatch lock. A lane
 # without LANE_POOL_<LANE> shares it too: a wrong shared lock costs
 # parallelism, a wrong private one costs the protection the lock exists for.
@@ -257,13 +262,61 @@ export_lane_build_env() {
 	esac
 }
 
-# `pick_builder_lane <tree>` returns 0 holding the first idle lane's pool lock,
-# with REMOTE_LANE, BUILD_LOCK and lockfd set; 1 if all stay busy; 2 if a lock
-# cannot be opened. It polls, because blocking on one lane waits behind a build
-# while another sits idle. The tree's last lane goes first, since moving a tree
-# costs a cold compile.
+# Bench slots for the builder in force: BUILDER_SLOTS_<LANE> for a lane,
+# BUILDER_SLOTS for the default builder, 1 when neither is set. A lane
+# never inherits the default's count. Bad input refuses: a silent 1
+# oversubscribes the host.
+builder_slots() {
+	local var n
+	if [ -n "${REMOTE_LANE:-}" ]; then
+		var="BUILDER_SLOTS_$(env_name "$REMOTE_LANE")"
+		n=${!var:-}
+	else
+		var=BUILDER_SLOTS
+		n=${BUILDER_SLOTS:-}
+	fi
+	[ -n "$n" ] || { printf '1\n'; return 0; }
+	if ! [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
+		echo "builder_slots: $var must be a positive integer, got '$n'" >&2
+		return 1
+	fi
+	printf '%s\n' "$n"
+}
+
+# The lock file of pool slot <k>. Slot 0 is the pool's own lock path, so one
+# slot locks exactly where it always did; slot k>0 sits beside it, shared by
+# every pool of that name.
+slot_lock_path() { # <pool lock path> <k>
+	local base=$1 k=$2
+	if [ "$k" = 0 ]; then
+		printf '%s\n' "$base"
+		return
+	fi
+	printf '%s/%s.slot.%d.lock\n' "$(dirname "$base")" "$(basename "$base" .lock)" "$k"
+}
+
+# Runs of one tree share one bench directory and one database, so they queue
+# on their own lock beside the pool's slots. Sets TREE_LOCK and treefd; the
+# wait uses the caller's LOCK_WAIT deadline, with the reason in FAIL_REASON.
+acquire_tree_lock() { # <tree name> <pool directory>
+	local tree=$1 dir=$2
+	TREE_LOCK="$dir/tree-$tree.lock"
+	mkdir -p "$dir"
+	if ! exec {treefd}>"$TREE_LOCK"; then
+		FAIL_REASON="cannot open local lock $TREE_LOCK"
+		return 1
+	fi
+	if ! flock -w "${LOCK_WAIT:-7200}" "$treefd"; then
+		FAIL_REASON="timed out after ${LOCK_WAIT:-7200}s waiting on local lock $TREE_LOCK"
+		return 1
+	fi
+}
+
+# `pick_builder_lane <tree>` returns 0 holding an idle lane's pool slot,
+# with REMOTE_LANE, BUILD_LOCK and lockfd set; 1 all busy; 2 an unopenable
+# lock. The tree's last lane goes first: moving a tree costs a cold compile.
 pick_builder_lane() {
-	local tree=$1 lane last deadline lanes=()
+	local tree=$1 lane last deadline n k lock lanes=()
 	local record="$HOME/.local/state/agent-tools/builder-lane/$tree"
 	read -ra lanes <<<"$BUILDER_LANES"
 	last=$(cat "$record" 2>/dev/null || true)
@@ -277,12 +330,17 @@ pick_builder_lane() {
 			REMOTE_LANE=$lane
 			BUILD_LOCK=$(lock_for)
 			mkdir -p "$(dirname "$BUILD_LOCK")" || return 2
-			exec {lockfd}>"$BUILD_LOCK" || return 2
-			if flock -n "$lockfd"; then
-				printf '%s\n' "$lane" >"$record"
-				return 0
-			fi
-			exec {lockfd}>&-
+			n=$(builder_slots) || return 2
+			for ((k = 0; k < n; k++)); do
+				lock=$(slot_lock_path "$BUILD_LOCK" "$k")
+				exec {lockfd}>"$lock" || return 2
+				if flock -n "$lockfd"; then
+						BUILD_LOCK=$lock
+						printf '%s\n' "$lane" >"$record"
+						return 0
+					fi
+					exec {lockfd}>&-
+			done
 		done
 		[ "$SECONDS" -lt "$deadline" ] || return 1
 		sleep "${PICK_LANE_POLL:-10}"

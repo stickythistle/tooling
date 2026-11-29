@@ -50,6 +50,13 @@ if [[ "$cmdline" == *"BUILDER_SPACE_TREE="*" bash" ]]; then
       ;;
   esac
 fi
+# The tree-lock coprocess: run it for real, so 'held' reaches the caller.
+case "$cmdline" in
+*"exec 9>"*)
+  HOME="$root" bash -c "$cmdline" <&0
+  exit $?
+  ;;
+esac
 verb="${cmdline%% *}"
 case "$verb" in
 mkdir)
@@ -108,21 +115,16 @@ flock)
 docker)
   ;;
 *)
-  # The dispatch command line looks like:
-  #   fakehost CALLER=\\$PPID flock -w 7200 -E 75 \\$HOME/bench/.lock timeout -k 30 N bash ...
-  # Extract N from `timeout -k 30 N` and record it.
-  if echo "$cmdline" | grep -q 'timeout -k 30'; then
-      # Split on spaces and find the number after "-k 30"
-      set -- $cmdline
-      while [ $# -gt 0 ]; do
-        if [ "$1" = "timeout" ] && [ "$2" = "-k" ] && [ "$3" = "30" ] && [ $# -ge 4 ]; then
-            echo "$4" > "$root/.timeout-recorded"
-            break
-        fi
-        shift
-      done
+  # The dispatch arrives as `CALLER=<pid> bash -euo pipefail -s` and carries
+  # the task under `timeout -k 30 N` in the script on stdin. Extract N and
+  # record it; anything else on stdin is consumed.
+  if [[ "$cmdline" == CALLER=* ]]; then
+    script=$(cat)
+    val=$(printf '%s\n' "$script" | grep -m1 -o 'timeout -k 30 [0-9][0-9]*' | awk '{print $NF}')
+    [ -n "$val" ] && echo "$val" > "$root/.timeout-recorded"
+  else
+    cat > /dev/null
   fi
-  cat > /dev/null
   ;;
 esac
 """

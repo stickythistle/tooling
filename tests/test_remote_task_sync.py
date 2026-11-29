@@ -61,6 +61,13 @@ if [[ "$cmdline" == *"BUILDER_SPACE_TREE="*" bash" ]]; then
       ;;
   esac
 fi
+# The tree-lock coprocess: run it for real, so 'held' reaches the caller.
+case "$cmdline" in
+*"exec 9>"*)
+  HOME="$root" bash -c "$cmdline" <&0
+  exit $?
+  ;;
+esac
 verb="${cmdline%% *}"
 case "$verb" in
 mkdir)

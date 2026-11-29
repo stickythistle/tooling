@@ -22,7 +22,9 @@ TASK=bench NAME=unknown REMOTE_TASK_DONE=0
 #
 # `timeout` reaches us with exit 124 (its documented timeout status).
 verdict() {
-	local status=$?
+	# The tree-lock trap runs commands before verdict, so the status that
+	# triggered the exit arrives as an argument when there is one.
+	local status=${1:-$?}
 	trap - EXIT
 	if [ "$status" -eq 0 ] && [ "$REMOTE_TASK_DONE" = 1 ]; then
 		printf '==> PASS (%s: %s)\n' "$TASK" "$NAME" || :
@@ -96,13 +98,26 @@ fi
 # The remote lock serialises the reaping below, which removes directories a
 # concurrent run may be about to build in, and the one database container every
 # tree resets. It is remote because runs reach a host from more than one agent.
+# Both sides are N slots per builder: the sweep takes the first free slot and
+# waits with the existing -w deadline once every slot is taken.
 #
 # The local lock guards the hypervisors: builders are the largest guests on
 # memory-overcommitted nodes, so builds on two different hosts can still exhaust
 # one memory pool. A lane with its own LANE_POOL has its own lock. It is taken
 # before the host is resolved, because with BUILDER_LANES the lock that comes
 # free decides the host.
+
+# Runs of one tree share bench/$NAME and one database; the local lock below
+# queues this machine's runs of one tree, and the remote one serialises the
+# rest.
 if [ -z "${REMOTE_LANE:-}" ] && [ -n "${BUILDER_LANES:-}" ] && [ "$TASK_ROLE" = builder ]; then
+	# Before the pick, in the default pool's directory (the lane is unknown
+	# yet): both branches take the tree lock before any slot, so a pinned
+	# run and a picking run of one tree cannot deadlock.
+	acquire_tree_lock "$NAME" "$(dirname "$(lock_for)")" || {
+		echo "remote-task: $FAIL_REASON" >&2
+		exit 1
+	}
 	picked=0
 	pick_builder_lane "$NAME" || picked=$?
 	if [ "$picked" -ne 0 ]; then
@@ -116,13 +131,50 @@ if [ -z "${REMOTE_LANE:-}" ] && [ -n "${BUILDER_LANES:-}" ] && [ "$TASK_ROLE" = 
 	fi
 else
 	BUILD_LOCK=$(lock_for)
+	NSLOTS=$(builder_slots) || {
+		echo "remote-task: bad slot count for the builder" >&2
+		exit 1
+	}
 	mkdir -p "$(dirname "$BUILD_LOCK")"
-	exec {lockfd}>"$BUILD_LOCK"
-	if ! flock -w "$LOCK_WAIT" "$lockfd"; then
-		FAIL_REASON="timed out after ${LOCK_WAIT}s waiting on local lock $BUILD_LOCK"
+	# Earns its place by queueing this machine's same-tree runs before they
+	# take a slot; the remote lock below is what spans machines.
+	acquire_tree_lock "$NAME" "$(dirname "$BUILD_LOCK")" || {
 		echo "remote-task: $FAIL_REASON" >&2
 		exit 1
-	fi
+	}
+	slot_taken=0
+	slot_deadline=$((SECONDS + LOCK_WAIT))
+	while [ "$slot_taken" = 0 ]; do
+		for ((slotk = 0; slotk < NSLOTS; slotk++)); do
+			slot_file=$(slot_lock_path "$BUILD_LOCK" "$slotk")
+			exec {lockfd}>"$slot_file" || {
+				FAIL_REASON="cannot open local lock $slot_file"
+				echo "remote-task: $FAIL_REASON" >&2
+				exit 1
+			}
+			if flock -n "$lockfd"; then
+				slot_taken=1
+				BUILD_LOCK=$slot_file
+				break
+			fi
+			exec {lockfd}>&-
+		done
+		[ "$slot_taken" = 1 ] && break
+		if [ "$SECONDS" -ge "$slot_deadline" ]; then
+			FAIL_REASON="timed out after ${LOCK_WAIT}s waiting on local lock $BUILD_LOCK"
+			echo "remote-task: $FAIL_REASON" >&2
+			exit 1
+		fi
+		sleep 1
+	done
+fi
+# The pick path resolves the chosen lane's own slot count, which needs the
+# REMOTE_LANE the pick set.
+if [ -z "${NSLOTS:-}" ]; then
+	NSLOTS=$(builder_slots) || {
+		echo "remote-task: bad slot count for the builder" >&2
+		exit 1
+	}
 fi
 REMOTE=$(host_for "$TASK_ROLE")
 if [ -n "${REMOTE_LANE:-}" ]; then
@@ -163,8 +215,57 @@ if [ "$space_rc" -ne 0 ]; then
 	exit 4
 fi
 
+# The per-tree lock is remote: runs of one tree reach the builder from
+# more than one machine. An ssh coprocess holds it, and closing its
+# stdin -- or dying -- releases it. It precedes the rsync.
+TREE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/remote-task-tree.XXXXXX")
+mkfifo "$TREE_DIR/in"
+ssh "$REMOTE" "mkdir -p \$HOME/bench; exec 9>\$HOME/bench/.tree-$NAME.lock; flock -w $LOCK_WAIT 9 || exit 75; echo held; cat >/dev/null" \
+	<"$TREE_DIR/in" >"$TREE_DIR/out" 2>/dev/null &
+TREE_SSH=$!
+exec 9>"$TREE_DIR/in"
+TREE_HELD=1
+trap '__rt=$?; if [ "${TREE_HELD:-0}" = 1 ]; then exec 9>&-; fi; if [ -d "${TREE_DIR:-}" ]; then rm -f "$TREE_DIR/in" "$TREE_DIR/out" 2>/dev/null || true; rmdir "$TREE_DIR" 2>/dev/null || true; fi; verdict "$__rt"' EXIT
+tree_deadline=$((SECONDS + $LOCK_WAIT))
+until grep -q '^held$' "$TREE_DIR/out" 2>/dev/null; do
+	# A holder that has exited holds nothing, so its death ends the wait.
+	if ! kill -0 "$TREE_SSH" 2>/dev/null; then
+		wait "$TREE_SSH" 2>/dev/null || true
+		FAIL_REASON="timed out after ${LOCK_WAIT}s waiting on the tree lock for $NAME on $REMOTE"
+		echo "remote-task: $FAIL_REASON" >&2
+		exit 75
+	fi
+	if [ "$SECONDS" -ge "$tree_deadline" ]; then
+		kill "$TREE_SSH" 2>/dev/null || true
+		wait "$TREE_SSH" 2>/dev/null || true
+		FAIL_REASON="timed out after ${LOCK_WAIT}s waiting on the tree lock for $NAME on $REMOTE"
+		echo "remote-task: $FAIL_REASON" >&2
+		exit 75
+	fi
+	sleep 1
+done
+
+# The lock lives as long as the coprocess ssh, so its holder is checked
+# before each stage that needs it: a connection dropped after 'held' would
+# leave the run building unlocked while another machine takes the tree.
+require_tree_lock() {
+	# A holder bash has not reaped yet answers kill -0 as a zombie, so the
+	# fifo is probed too: writing to a fifo whose reader is gone dies of
+	# SIGPIPE, and the live coprocess consumes and discards the byte.
+	if kill -0 "$TREE_SSH" 2>/dev/null && (printf x >&9) 2>/dev/null; then
+		return 0
+	fi
+	FAIL_REASON="the tree lock for $NAME on $REMOTE was lost"
+	echo "remote-task: $FAIL_REASON" >&2
+	exit 1
+}
 echo "==> syncing $SRC to $REMOTE:$DEST"
 ssh "$REMOTE" "mkdir -p $DEST"
+
+# Between the tree's directory and the transfer: the last point before the
+# rsync lands on the tree, and the first a dropped connection can be caught
+# past the directory preparation.
+require_tree_lock
 
 # `sqlx::migrate!` embeds the migrations at compile time and stable cargo
 # registers no rerun-if-changed for them, so the warm `target/` this tool keeps
@@ -206,6 +307,10 @@ fi
 rsync -rlpgoD --checksum --delete --exclude 'target/' --exclude '.git/' \
 	--exclude 'node_modules/' --exclude '.migrations-fingerprint' \
 	"$SRC/" "$REMOTE:$DEST/"
+
+# After the transfer, before the database reset: a lock lost during the
+# rsync must not reach DROP DATABASE on the shared container.
+require_tree_lock
 
 # After the sync, not before it. The sync no longer preserves the
 # source's mtimes, so a touch applied to the remote copy beforehand is
@@ -254,6 +359,8 @@ forward_signal() {
 	trap - "$sig"
 	kill -"$sig" "$$" 2>/dev/null || true
 }
+require_tree_lock
+
 trap 'forward_signal TERM' TERM
 trap 'forward_signal INT' INT
 trap 'forward_signal HUP' HUP
@@ -261,43 +368,119 @@ trap 'forward_signal HUP' HUP
 # subshell is a bash that forks ssh as a grandchild, and $! is the bash --
 # killing it leaves ssh running.
 {
-exec ssh "$REMOTE" "CALLER=\$PPID flock -w $LOCK_WAIT -E 75 \$HOME/bench/.lock timeout -k 30 $TASK_TIMEOUT bash -euo pipefail -s" <<REMOTE_SCRIPT
+exec ssh "$REMOTE" "CALLER=\$PPID bash -euo pipefail -s" <<REMOTE_SCRIPT
 # Caller guard: refuse to run if the ssh that queued us is gone.
-kill -0 "\$CALLER" 2>/dev/null || { echo "remote-task: caller gone before the lock; not running" >&2; exit 125; }
-# Watchdog: TERM the build's pgrp when the caller disappears.
-( while kill -0 "\$CALLER" 2>/dev/null; do sleep 5; done; kill -TERM 0 2>/dev/null || true ) &
-WD=\$!
-trap 'kill "\$WD" 2>/dev/null || true' EXIT
+kill -0 "\$CALLER" 2>/dev/null || { echo "remote-task: caller gone before the slot; not running" >&2; exit 125; }
 export PATH=$REMOTE_PATH
+
+# A bench slot: the first free of N, swept non-blockingly so the first freed
+# slot is taken, with the existing -w deadline once every slot is busy. The
+# sweep re-checks the caller, so a waiter whose caller died never runs.
+slot=
+slot_deadline=\$((SECONDS + $LOCK_WAIT))
+while :; do
+	for k in \$(seq 0 $((NSLOTS - 1))); do
+		{ exec {sfd}>\$HOME/bench/.slot.\$k; } 2>/dev/null || exit 3
+		if flock -n "\$sfd"; then
+			slot=\$k
+			# The slot and its tree record are published together under the
+			# reap lock: a prune snapshots the records inside its own lock
+			# session and would miss -- and reap -- an unpublished tree.
+			# Failure retries, then exits 75.
+			recorded=0
+			while [ "\$recorded" = 0 ]; do
+				if exec {rfd}>\$HOME/bench/.reap.lock; then
+					if flock -w $REAP_LOCK_WAIT "\$rfd"; then
+						printf '%s\n' '$NAME' >"\$HOME/bench/.slot.\$slot.tree"
+						flock -u "\$rfd" 2>/dev/null || true
+						recorded=1
+					fi
+					exec {rfd}>&-
+				fi
+				[ "\$recorded" = 1 ] && break
+				if [ "\$SECONDS" -ge "\$slot_deadline" ]; then
+					echo "remote-task: timed out after ${LOCK_WAIT}s publishing the slot record for '$NAME' on $REMOTE; not running" >&2
+					exit 75
+				fi
+				sleep 1
+			done
+			break 2
+		fi
+		exec {sfd}>&-
+	done
+	kill -0 "\$CALLER" 2>/dev/null || { echo "remote-task: caller gone while waiting for a bench slot; not running" >&2; exit 125; }
+	if [ "\$SECONDS" -ge "\$slot_deadline" ]; then
+		echo "remote-task: timed out after ${LOCK_WAIT}s waiting for a bench slot on $REMOTE" >&2
+		exit 75
+	fi
+	sleep 1
+done
 
 # Each tree keeps its own build cache and the sync excludes it, so nothing ever
 # removed one: a builder accumulated a cache per branch ever benched until a
-# compile died on ENOSPC, which reads as a broken build rather than a full
-# disk. Reaped by recency, because what bounds the disk is how many caches
-# exist and not how old any one of them is.
-#
-# Inside the lock, so a concurrent run cannot lose the cache it is about to
-# use, and ahead of the build, so the space is free when this run needs it.
-# The tree being built is excluded by name rather than by its rank in the
-# listing: its own cache is stale by mtime whenever anything else was benched
-# more recently, and reaping it would make every run cold.
-#
-# A reaped tree pays one cold rebuild. That is the cost this trades against
-# losing the host, and the trees here are the same workspace at different
-# commits, so the rebuild is one it was going to pay for its own diff anyway.
+# compile died on ENOSPC, which reads as a broken build with a full disk
+# behind it. Reaped by recency, because what bounds the disk is how many
+# caches exist and not how old any one of them is.
+
+# A tree named in a slot record ('.slot.K.tree') is a build in flight and
+# stays; the rm runs under the short '.reap.lock', so a reap or prune waits
+# seconds. The tree being built is excluded by name.
 stale=\$( { ls -dt \$HOME/bench/*/target 2>/dev/null || true; } \
 	| grep -v "^\$HOME/bench/$NAME/target\$" \
 	| tail -n +$KEEP_CACHES || true )
 if [ -n "\$stale" ]; then
 	printf '%s\n' "\$stale" | while read -r dir; do
-		echo "==> reaping \$dir"
-		rm -rf "\$dir"
+		# The record read and the rm share one reap-lock session. grep
+		# reads the files itself: a printf pipe's SIGPIPE would reap a
+		# match, and an unreadable record leaves the tree.
+		flock -o -w $REAP_LOCK_WAIT \$HOME/bench/.reap.lock bash -euo pipefail -c '
+			dir=\$1
+			tree=\$(basename "\$(dirname "\$dir")")
+			shopt -s nullglob
+			records=("\$HOME"/bench/.slot.*.tree)
+			if [ \${#records[@]} -eq 0 ]; then
+				held=1
+			else
+				held=0
+				grep -Fxqs -- "\$tree" "\${records[@]}" || held=\$?
+			fi
+			if [ "\$held" -eq 0 ]; then
+					echo "==> leaving \$dir in place: a bench slot holds \$tree"
+				exit 0
+			elif [ "\$held" -ne 1 ]; then
+					echo "==> leaving \$dir in place: cannot read the slot records" >&2
+				exit 0
+			fi
+			echo "==> reaping \$dir"
+			rm -rf "\$dir"' bash "\$dir" \
+			|| echo "remote-task: could not take the reap lock within ${REAP_LOCK_WAIT}s; left \$dir in place" >&2
 	done
 fi
 
+# The caller is checked again after the reap, so a run whose caller died
+# mid-reap never launches an unattended task.
+kill -0 "\$CALLER" 2>/dev/null || { echo "remote-task: caller gone before the task; not running" >&2; exit 125; }
+
+# 'timeout' puts the build in its own pgrp; '-k 30' hard-kills a TERM-eater.
+# '{sfd}>&-' keeps every descendant from holding the slot fd: a TERM-ignoring
+# process the task leaves behind cannot keep the slot busy after it exits.
+timeout -k 30 $TASK_TIMEOUT bash -euo pipefail -s {sfd}>&- <<'TASK' &
 cd $DEST
 $DB_ENV
 $TASK_COMMAND
+TASK
+TASK_PID=\$!
+
+# Watchdog: TERM the script's pgrp and the task's own pgrp (through timeout,
+# which relays to it) when the caller disappears. Started after TASK_PID so
+# it can name the task; the slot wait and the reap each re-check the caller
+# themselves.
+( while kill -0 "\$CALLER" 2>/dev/null; do sleep 5; done
+  kill -TERM 0 2>/dev/null || true
+  kill -TERM "\$TASK_PID" 2>/dev/null || true ) {sfd}>&- &
+WD=\$!
+trap 'kill "\$WD" "\$TASK_PID" 2>/dev/null || true; rm -f "\$HOME/bench/.slot.\$slot.tree"' EXIT
+wait "\$TASK_PID"
 REMOTE_SCRIPT
 } &
 SSH_PID=$!
@@ -322,6 +505,16 @@ for f in ${TASK_FETCH[@]+"${TASK_FETCH[@]}"}; do
 		rsync -a "$REMOTE:$DEST/$f" "$SRC/$f"
 	fi
 done
+
+# After the fetch too: the artifacts came back under the lock.
+require_tree_lock
+
+# The tree lock goes back before the report: the coprocess's cat reads
+# EOF, and the ssh -- and with it the lock -- exits.
+if [ "${TREE_HELD:-0}" = 1 ]; then
+	exec 9>&-
+	TREE_HELD=0
+fi
 
 # Drift report between the command that just ran and the CI job it mirrors.
 # Before the final verdict: a failed build is already red, and the report is
