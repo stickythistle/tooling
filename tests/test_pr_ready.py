@@ -54,7 +54,11 @@ def make_repo(tmpdir: Path) -> tuple[Path, str, str]:
     subprocess.run(["git", "-C", str(repo), "config", "user.name",
                     "Test"], check=True)
     (repo / "README").write_text("test\n")
-    subprocess.run(["git", "-C", str(repo), "add", "README"], check=True)
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("ci\n")
+    (repo / ".github" / "workflows" / "lint.yml").write_text("lint\n")
+    subprocess.run(["git", "-C", str(repo), "add", "README", ".github"],
+                   check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"],
                    check=True)
     oid = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
@@ -133,19 +137,44 @@ def write_stub_gh(bin_dir: Path, data_dir: Path) -> None:
         "    cat \"$STUB_DATA/run_$3.json\" 2>/dev/null || echo '{\"jobs\":[]}'\n"
         "    ;;\n"
         "  api)\n"
-        "    # args: api repos/{owner}/{repo}/actions/workflows --jq .total_count\n"
-        "    # The count comes from a file, so a scenario can say how\n"
-        "    # many workflows the repository runs. A scenario can also\n"
-        "    # ask the query to fail by creating\n"
+        "    # args: api repos/{owner}/{repo}/git/ref/heads/NAME --jq .object.sha\n"
+        "    # The live base tip comes from $STUB_DATA/base_ref_tip; the\n"
+        "    # PR's baseRefOid stands in when no file says otherwise, as\n"
+        "    # a scenario whose snapshot is current would see.\n"
+        "    case \" $* \" in *\"git/ref/heads/\"*)\n"
+        "      if [ -e \"$STUB_DATA/base_ref_tip\" ]; then\n"
+        "        cat \"$STUB_DATA/base_ref_tip\"\n"
+        "      else\n"
+        "        jq -r '.baseRefOid // \" \"' \"$STUB_DATA/pr_view.json\"\n"
+        "      fi\n"
+        "      ;;\n"
+        "    *)\n"
+        "    # args: api repos/{owner}/{repo}/actions/workflows [--paginate] --jq EXPR\n"
+        "    # The registered paths come from a file, one per line, so a\n"
+        "    # scenario can say which workflow files the repository has\n"
+        "    # registered. A scenario can also ask the listing to fail by\n"
+        "    # creating\n"
         "    # $STUB_DATA/gh_workflow_count_fail: pr-ready is then expected\n"
         "    # to refuse, not to read the failure as a repository with no\n"
         "    # workflows.\n"
+        "    # A second page, in workflow_paths_page2, is joined to page\n"
+        "    # one only when --paginate is passed: a pr-ready that forgets\n"
+        "    # --paginate sees page one alone, as real gh would.\n"
         "    if [ -e \"$STUB_DATA/gh_workflow_count_fail\" ]; then\n"
         "      echo \"gh: could not count workflows (simulated)\" >&2\n"
         "      exit 1\n"
         "    fi\n"
-        "    cat \"$STUB_DATA/workflow_count\" 2>/dev/null || echo 0\n"
+        "    if [ -e \"$STUB_DATA/workflow_paths_page2\" ]; then\n"
+        "      cat \"$STUB_DATA/workflow_paths\"\n"
+        "      case \" $* \" in *\" --paginate \"*)\n"
+        "        cat \"$STUB_DATA/workflow_paths_page2\"\n"
+        "        ;;\n"
+        "      esac\n"
+        "    else\n"
+        "      cat \"$STUB_DATA/workflow_paths\" 2>/dev/null || true\n"
+        "    fi\n"
         "    ;;\n"
+        "    esac\n"
         "esac\n"
     )
     gh = bin_dir / "gh"
@@ -255,12 +284,15 @@ def write_real_finder_wrapper(bin_dir: Path, real_finder: Path) -> Path:
 
 
 def install_fixtures(data_dir: Path, scenario: str, oid: str,
-                     branch: str, body: str | None = None) -> None:
+                     branch: str, body: str | None = None,
+                     base_oid: str | None = None,
+                     base_name: str = "main") -> None:
     """Copy a scenario's canned JSON into data_dir with the test repo's HEAD
     and branch substituted, so the pushed-head comparison passes.
 
     ``body`` is what ``gh pr view --json body`` returns; None leaves the
-    field out.
+    field out. ``base_oid`` is the PR's base commit; None defaults to
+    the repo HEAD, which every local path check can resolve.
     """
     pr_view = {
         "state": "OPEN",
@@ -268,6 +300,8 @@ def install_fixtures(data_dir: Path, scenario: str, oid: str,
         "headRefName": branch,
         "headRefOid": oid,
         "mergeable": "MERGEABLE",
+        "baseRefName": base_name,
+        "baseRefOid": base_oid if base_oid is not None else oid,
     }
     if body is not None:
         pr_view["body"] = body
@@ -1082,16 +1116,17 @@ def main() -> int:
             # Scenarios 19-24: a repository that runs no workflows, where
             # every head reports no checks. The count is asked for only
             # when there are no checks at all.
-            def no_ci(name, workflows=0, count_fails=False, prepare=None):
-                """A head with no checks, in a repository whose workflow
-                count the scenario sets."""
+            def no_ci(name, paths=(), count_fails=False, prepare=None):
+                """A head with no checks, in a repository whose registered
+                workflow paths the scenario sets."""
                 data = tmp / f"data_no_ci_{name}"
                 data.mkdir()
                 install_fixtures(data, "no_checks", oid, branch)
                 if count_fails:
                     (data / "gh_workflow_count_fail").write_text("")
-                else:
-                    (data / "workflow_count").write_text(str(workflows))
+                elif paths:
+                    (data / "workflow_paths").write_text(
+                        "".join(p + "\n" for p in paths))
                 if prepare is not None:
                     prepare(data)
                 return data, run_pr_ready(worktree, bin_dir, data)
@@ -1177,10 +1212,13 @@ def main() -> int:
                         "no_ci (dirty tree) promoted after refusing"
                     )
 
-            # Scenario 22: the repository runs two workflows and reports
-            # no checks for this head. The head's checks have not
-            # registered yet, so it is refused.
-            data, r = no_ci("with_workflows", workflows=2)
+            # Scenario 22: the repository has workflows registered whose
+            # files exist at the head, and reports no checks for this
+            # head. The head's checks have not registered yet, so it is
+            # refused.
+            data, r = no_ci("with_workflows",
+                            paths=(".github/workflows/ci.yml",
+                                   ".github/workflows/lint.yml"))
             if r.returncode == 0:
                 failures.append(
                     "no_ci (repository has workflows) should refuse: "
@@ -1196,6 +1234,213 @@ def main() -> int:
                     failures.append(
                         "no_ci (repository has workflows) promoted after "
                         "refusing"
+                    )
+
+            # Scenario 22b: the repository's only registered workflow is
+            # a stale registration -- its file left every branch, so no
+            # check run can ever appear for it. The head is treated the
+            # same as a repository with zero workflows.
+            data, r = no_ci(
+                "stale_workflow",
+                paths=(".github/workflows/hypatia-roles.yml",),
+            )
+            if r.returncode != 0:
+                failures.append(
+                    "no_ci (stale workflow) should promote: "
+                    f"rc={r.returncode} stderr={r.stderr.strip()!r}"
+                )
+            else:
+                if not (data / "ready_called").exists():
+                    failures.append(
+                        "no_ci (stale workflow) did not call `gh pr ready`"
+                    )
+                if "note: this repository has no workflows; no CI applies" not in r.stderr:
+                    failures.append(
+                        "no_ci (stale workflow) did not say that no CI "
+                        f"applies: {r.stderr!r}"
+                    )
+
+            # Scenario 22c: page one of the workflow listing is full of
+            # stale registrations and the one live workflow sits on page
+            # two. Only the live workflow can produce a check run, so the
+            # head is refused as pushed-but-unreported -- a pr-ready that
+            # reads page one alone would treat the repository as no-CI.
+            data = tmp / "data_no_ci_paginated"
+            data.mkdir()
+            install_fixtures(data, "no_checks", oid, branch)
+            (data / "workflow_paths").write_text("".join(
+                f".github/workflows/stale-{i}.yml\n" for i in range(30)))
+            (data / "workflow_paths_page2").write_text(
+                ".github/workflows/ci.yml\n")
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode == 0:
+                failures.append(
+                    "no_ci (paginated) should refuse: "
+                    f"stderr={r.stderr.strip()!r}"
+                )
+            else:
+                if "no CI checks reported" not in r.stderr:
+                    failures.append(
+                        "no_ci (paginated) did not name the missing "
+                        f"checks: {r.stderr!r}"
+                    )
+                if (data / "ready_called").exists():
+                    failures.append(
+                        "no_ci (paginated) promoted after refusing"
+                    )
+
+            # Scenario 22d: a workflow added to the base after the branch
+            # forked -- present at the PR's base tip only, while the
+            # local tracking ref sits stale at the fork point. It runs on
+            # the PR's merge result, so the head is refused as pushed-
+            # but-unreported; reading the base from the stale tracking
+            # ref instead would treat the repository as no-CI.
+            data = tmp / "data_no_ci_base_tip"
+            data.mkdir()
+            install_fixtures(data, "no_checks", oid, branch)
+            (worktree / ".github" / "workflows" / "new.yml").write_text(
+                "new\n")
+            subprocess.run(["git", "-C", str(worktree), "add",
+                            ".github/workflows/new.yml"], check=True)
+            subprocess.run(["git", "-C", str(worktree), "commit", "-q",
+                            "-m", "base adds a workflow"], check=True)
+            BASE_TIP = subprocess.run(
+                ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+                check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "-C", str(worktree), "reset", "--hard",
+                            oid], check=True)
+            subprocess.run(["git", "-C", str(worktree), "update-ref",
+                            "refs/remotes/origin/main", oid], check=True)
+            pv = json.loads((data / "pr_view.json").read_text())
+            pv["baseRefOid"] = BASE_TIP
+            (data / "pr_view.json").write_text(json.dumps(pv))
+            (data / "workflow_paths").write_text(
+                ".github/workflows/new.yml\n")
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode == 0:
+                failures.append(
+                    "no_ci (base tip) should refuse: "
+                    f"stderr={r.stderr.strip()!r}"
+                )
+            else:
+                if "no CI checks reported" not in r.stderr:
+                    failures.append(
+                        "no_ci (base tip) did not name the missing "
+                        f"checks: {r.stderr!r}"
+                    )
+                if (data / "ready_called").exists():
+                    failures.append(
+                        "no_ci (base tip) promoted after refusing"
+                    )
+
+            # Scenario 22f: both the local tracking ref and the PR's
+            # baseRefOid snapshot trail the live tip, and the workflow
+            # exists only at the live tip. It runs on the merge result,
+            # so the head is refused; a pr-ready that trusts either the
+            # snapshot or the tracking ref would read no-CI.
+            data = tmp / "data_no_ci_base_live_ahead"
+            data.mkdir()
+            install_fixtures(data, "no_checks", oid, branch,
+                             base_oid=oid)
+            (worktree / ".github" / "workflows" / "live.yml").write_text(
+                "live\n")
+            subprocess.run(["git", "-C", str(worktree), "add",
+                            ".github/workflows/live.yml"], check=True)
+            subprocess.run(["git", "-C", str(worktree), "commit", "-q",
+                            "-m", "base adds a workflow"], check=True)
+            LIVE_TIP = subprocess.run(
+                ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+                check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "-C", str(worktree), "reset", "--hard",
+                            oid], check=True)
+            subprocess.run(["git", "-C", str(worktree), "update-ref",
+                            "refs/remotes/origin/main", oid], check=True)
+            (data / "base_ref_tip").write_text(LIVE_TIP + "\n")
+            (data / "workflow_paths").write_text(
+                ".github/workflows/live.yml\n")
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode == 0:
+                failures.append(
+                    "no_ci (base live ahead) should refuse: "
+                    f"stderr={r.stderr.strip()!r}"
+                )
+            else:
+                if "no CI checks reported" not in r.stderr:
+                    failures.append(
+                        "no_ci (base live ahead) did not name the missing "
+                        f"checks: {r.stderr!r}"
+                    )
+                if (data / "ready_called").exists():
+                    failures.append(
+                        "no_ci (base live ahead) promoted after refusing"
+                    )
+
+            # Scenario 22g: the inverse of 22f -- the workflow exists
+            # only at the PR's stale baseRefOid snapshot, with HEAD, the
+            # merge base, and the live tip all past it. The live tip is
+            # the authority, so the repository reads as no-CI and the
+            # head promotes.
+            data = tmp / "data_no_ci_snapshot_only"
+            data.mkdir()
+            install_fixtures(data, "no_checks", oid, branch)
+            (worktree / ".github" / "workflows" / "gone.yml").write_text(
+                "gone\n")
+            subprocess.run(["git", "-C", str(worktree), "add",
+                            ".github/workflows/gone.yml"], check=True)
+            subprocess.run(["git", "-C", str(worktree), "commit", "-q",
+                            "-m", "base adds a workflow"], check=True)
+            SNAPSHOT = subprocess.run(
+                ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+                check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "-C", str(worktree), "reset", "--hard",
+                            oid], check=True)
+            pv = json.loads((data / "pr_view.json").read_text())
+            pv["baseRefOid"] = SNAPSHOT
+            (data / "pr_view.json").write_text(json.dumps(pv))
+            (data / "base_ref_tip").write_text(oid + "\n")
+            (data / "workflow_paths").write_text(
+                ".github/workflows/gone.yml\n")
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode != 0:
+                failures.append(
+                    "no_ci (snapshot only) should promote: "
+                    f"rc={r.returncode} stderr={r.stderr.strip()!r}"
+                )
+            else:
+                if not (data / "ready_called").exists():
+                    failures.append(
+                        "no_ci (snapshot only) did not call `gh pr ready`"
+                    )
+                if "note: this repository has no workflows; no CI applies" not in r.stderr:
+                    failures.append(
+                        "no_ci (snapshot only) did not say that no CI "
+                        f"applies: {r.stderr!r}"
+                    )
+
+            # Scenario 22e: the PR's base commit is unfetchable, so
+            # the head is refused -- failing closed beats a no-CI
+            # promotion.
+            data = tmp / "data_no_ci_base_unfetchable"
+            data.mkdir()
+            install_fixtures(data, "no_checks", oid, branch,
+                             base_oid="e" * 40)
+            (data / "workflow_paths").write_text(
+                ".github/workflows/ci.yml\n")
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode == 0:
+                failures.append(
+                    "no_ci (base unfetchable) should refuse: "
+                    f"stderr={r.stderr.strip()!r}"
+                )
+            else:
+                if "could not read the PR's base branch" not in r.stderr:
+                    failures.append(
+                        "no_ci (base unfetchable) did not name the base "
+                        f"read failure: {r.stderr!r}"
+                    )
+                if (data / "ready_called").exists():
+                    failures.append(
+                        "no_ci (base unfetchable) promoted after refusing"
                     )
 
             # Scenario 23: the workflow count could not be read. A failed
