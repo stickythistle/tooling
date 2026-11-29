@@ -43,6 +43,8 @@ model = "MiniMax"           # regex the pane footer must match; else `fallback`
 pool = "logan"
 cost = 2
 model = "flash-next-512k"
+# The model's context window, in tokens: what the fill divides by.
+context_window = 512000
 
 [harnesses.hermes]
 # The session id names the harness's conversation: `--continue <name>`
