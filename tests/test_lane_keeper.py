@@ -488,6 +488,18 @@ def test_dashboard(world: World) -> list[str]:
                         "script tag")
     if "http-equiv=\"refresh\"" not in page:
         failures.append("dashboard: the page does not refresh itself")
+    if "<link rel=\"icon\" href=\"data:image/svg+xml," not in page:
+        failures.append("dashboard: the page has no inline favicon")
+    if "<title>1 live · lanes</title>" not in page:
+        failures.append("dashboard: the title carries no live count: "
+                         f"{page[:200]!r}")
+    if "class=\"pill s-busy\"" not in page:
+        failures.append("dashboard: a busy lease wears no state class")
+    # A single response, no external resource: anything the page pulls in
+    # is a request the stdlib server never made.
+    for tag in ("src=\"http", "stylesheet", "<script"):
+        if tag in page:
+            failures.append(f"dashboard: the page asks for {tag!r}")
     # The page changes nothing: a write on it is refused.
     status, answer = world.call("/", token=TOKENS["writer"], method="POST",
                                 body={})
