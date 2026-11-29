@@ -397,6 +397,76 @@ class StubProvider:
             self._server.server_close()
 
 
+class EchoingProvider:
+    """A provider whose errors echo the key it was asked with.
+
+    One path answers with a JSON error object whose message holds the
+    key, and another answers with a plain-text body that holds it too,
+    so both paths through the proxy's error handling are driven.
+
+    The plain-text body puts the key across the 200-character cut of
+    the message: it starts at 180 and ends at 213. The marker that
+    replaces it is ten characters, so it fits inside the cut where the
+    key did not.
+    """
+
+    def __init__(self) -> None:
+        self._server: ThreadingHTTPServer | None = None
+        self.json_body = {
+            "error": {
+                "message": f"invalid api key: {PROVIDER_KEY}",
+                "type": "authentication_error",
+                "code": "invalid_api_key",
+            },
+        }
+        self.plain_body = ("Unauthorized: " + "A" * 166 + PROVIDER_KEY
+                           + "B" * 20)
+
+    def start(self) -> str:
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a: object, **_k: object) -> None:
+                return  # silence stderr noise during tests
+
+            def do_POST(self) -> None:  # noqa: N802 -- http.server contract
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                self.rfile.read(length)
+                if self.path == "/v1/responses":
+                    raw = outer.plain_body.encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                payload = json.dumps(outer.json_body).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        port = free_port()
+        self._server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self._server.daemon_threads = True
+        threading.Thread(target=self._server.serve_forever,
+                         daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{port}"
+        return self.base_url
+
+    def url(self) -> str:
+        """The provider's base URL."""
+        return self.base_url
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+
+
 # ----- the proxy under test --------------------------------------------------
 
 class ProxyRun:
@@ -562,6 +632,96 @@ def read_stream_events(raw: bytes) -> list[str]:
 
 
 # ----- the cases ------------------------------------------------------------
+
+def case_a_json_error_echoing_the_key_holds_no_key(tmp: Path) -> None:
+    """A JSON error that echoes the key holds no key.
+
+    A provider that refuses a key may echo it back, and the record is
+    kept on disk. The key is redacted from the error text before the
+    text is parsed and before it is cut.
+    """
+    record = tmp / "records" / "redacted-json.jsonl"
+    env = make_env(tmp)
+    stub = EchoingProvider()
+    stub.start()
+    try:
+        proxy = ProxyRun("hermes", stub.url(), record, env)
+        try:
+            status, raw, _ = proxy.post(
+                "/v1/chat/completions",
+                {"model": ASSIGNED_MODEL,
+                 "messages": [{"role": "user", "content": "hello"}]})
+            check("the json error was relayed", status == 401,
+                  f"status {status}, body {raw[:200]!r}")
+
+            records = proxy.wait_for_records(1)
+            check("one record written", len(records) == 1,
+                  f"got {len(records)}")
+            recorded = records[0]
+            error = recorded.get("error") or {}
+            check("the error was recorded", bool(error), recorded)
+            for field, value in recorded.items():
+                check(f"the {field} field holds no key",
+                      PROVIDER_KEY not in json.dumps(value), value)
+            for line in record.read_text().splitlines():
+                check("no record line holds the key",
+                      PROVIDER_KEY not in line, line)
+            check("the message is redacted",
+                  "[redacted]" in error.get("message", ""),
+                  error.get("message"))
+            check("the code was kept", error.get("code") == "invalid_api_key",
+                  error.get("code"))
+            check("the type was kept",
+                  error.get("type") == "authentication_error",
+                  error.get("type"))
+        finally:
+            proxy.stop()
+    finally:
+        stub.stop()
+
+
+def case_a_plain_text_error_echoing_the_key_holds_no_key(tmp: Path) -> None:
+    """A plain-text error that echoes the key holds no key.
+
+    The plain-text body takes the other path through the proxy's error
+    handling, and its key sits across the 200-character cut of the
+    message. A redaction made after the cut would leave the key's first
+    characters behind.
+    """
+    record = tmp / "records" / "redacted-text.jsonl"
+    env = make_env(tmp)
+    stub = EchoingProvider()
+    stub.start()
+    try:
+        proxy = ProxyRun("hermes", stub.url(), record, env)
+        try:
+            status, raw, _ = proxy.post(
+                "/v1/responses",
+                {"model": ASSIGNED_MODEL, "input": "hello"})
+            check("the plain-text error was relayed", status == 401,
+                  f"status {status}, body {raw[:200]!r}")
+
+            records = proxy.wait_for_records(1)
+            check("one record written", len(records) == 1,
+                  f"got {len(records)}")
+            recorded = records[0]
+            error = recorded.get("error") or {}
+            check("the error was recorded", bool(error), recorded)
+            for field, value in recorded.items():
+                check(f"the {field} field holds no key",
+                      PROVIDER_KEY not in json.dumps(value), value)
+            for line in record.read_text().splitlines():
+                check("no record line holds the key",
+                      PROVIDER_KEY not in line, line)
+            message = error.get("message", "")
+            check("the message is redacted", "[redacted]" in message, message)
+            check("the cut left no part of the key",
+                  PROVIDER_KEY[:12] not in message, message)
+        finally:
+            proxy.stop()
+    finally:
+        stub.stop()
+
 
 def case_normal_request_is_forwarded_and_recorded(stub: StubProvider,
                                                    tmp: Path) -> None:
@@ -1616,6 +1776,200 @@ def case_input_is_the_uncached_input_in_every_style(tmp: Path) -> None:
         stub.stop()
 
 
+def case_error_is_recorded_on_non_200(stub: StubProvider, tmp: Path) -> None:
+    """A non-200 answer records the provider's error code.
+
+    z.AI answers 429 for two different things: `1302` (rate limit, retried)
+    and `1308` (quota limit, not retried). The record must carry the code
+    and the message (including the reset time) so a lane can tell them apart.
+
+    A non-JSON error body still yields a message from its start. A 200
+    answer carries no `error` field.
+    """
+    record = tmp / "records" / "error.jsonl"
+    env = make_env(tmp)
+
+    class ErrorProvider:
+        """A provider that answers with configurable error bodies."""
+
+        def __init__(self) -> None:
+            self._server: ThreadingHTTPServer | None = None
+
+        def start(self) -> str:
+            outer = self
+
+            class Handler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, *_a: object, **_k: object) -> None:
+                    return
+
+                def do_POST(self) -> None:  # noqa: N802 -- http.server contract
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                    self.rfile.read(length)
+                    if self.path == "/v1/messages":
+                        # Anthropic-style 1302 rate limit
+                        body = {
+                            "type": "error",
+                            "error": {
+                                "type": "rate_limit_error",
+                                "code": "1302",
+                                "message": (
+                                    "[1302][Rate limit reached for "
+                                    "requests][<request id>]"
+                                ),
+                            },
+                        }
+                        self._json(429, body)
+                    elif self.path == "/v1/chat/completions":
+                        # Anthropic-style 1308 quota limit
+                        body = {
+                            "type": "error",
+                            "error": {
+                                "type": "insufficient_quota",
+                                "code": "1308",
+                                "message": (
+                                    "Usage limit reached for 5 hour. "
+                                    "Your limit will reset at 2026-11-29 "
+                                    "15:22:19"
+                                ),
+                            },
+                        }
+                        self._json(429, body)
+                    elif self.path == "/v1/responses":
+                        # Plain-text error body
+                        raw = b"Internal server error\n"
+                        self.send_response(500)
+                        self.send_header("Content-Type", "text/plain")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                    else:
+                        self._json(200, {
+                            "id": "ok",
+                            "model": ANSWERED_MODEL,
+                            "usage": ANTHROPIC_USAGE,
+                        })
+
+                def _json(self, status: int, body: dict) -> None:
+                    payload = json.dumps(body).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            port = free_port()
+            self._server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            self._server.daemon_threads = True
+            threading.Thread(target=self._server.serve_forever,
+                             daemon=True).start()
+            self.base_url = f"http://127.0.0.1:{port}"
+            return self.base_url
+
+        def url(self) -> str:
+            return self.base_url
+
+        def stop(self) -> None:
+            if self._server is not None:
+                self._server.shutdown()
+                self._server.server_close()
+
+    stub = ErrorProvider()
+    stub.start()
+    try:
+        proxy = ProxyRun("hermes", stub.url(), record, env)
+        try:
+            # 1302 rate limit on Anthropic-style path
+            status, raw, _ = proxy.post(
+                "/v1/messages",
+                {"model": ASSIGNED_MODEL, "max_tokens": 64,
+                 "messages": [{"role": "user", "content": "hello"}]})
+            check("1302 is a 429", status == 429,
+                  f"status {status}, body {raw[:200]!r}")
+
+            # 1308 quota limit on OpenAI-style path
+            status, raw, _ = proxy.post(
+                "/v1/chat/completions",
+                {"model": ASSIGNED_MODEL,
+                 "messages": [{"role": "user", "content": "hello"}]})
+            check("1308 is a 429", status == 429,
+                  f"status {status}, body {raw[:200]!r}")
+
+            # Plain-text 500 on Responses-style path
+            status, raw, _ = proxy.post(
+                "/v1/responses",
+                {"model": ASSIGNED_MODEL, "input": "hello"})
+            check("plain-text is a 500", status == 500,
+                  f"status {status}, body {raw[:200]!r}")
+
+            records = proxy.wait_for_records(3)
+            check("three records written", len(records) == 3,
+                  f"got {len(records)}")
+            by_style = {r["style"]: r for r in records}
+
+            # 1302: code recorded
+            anthropic_record = by_style["anthropic"]
+            check("1302 code recorded",
+                  anthropic_record.get("error", {}).get("code") == "1302",
+                  anthropic_record.get("error"))
+            check("1302 type recorded",
+                  anthropic_record.get("error", {}).get("type")
+                  == "rate_limit_error",
+                  anthropic_record.get("error"))
+            check("1302 message recorded",
+                  "Rate limit reached" in anthropic_record.get("error", {})
+                  .get("message", ""),
+                  anthropic_record.get("error"))
+
+            # 1308: message with reset time
+            openai_record = by_style["openai"]
+            check("1308 code recorded",
+                  openai_record.get("error", {}).get("code") == "1308",
+                  openai_record.get("error"))
+            check("1308 message contains reset time",
+                  "Your limit will reset at 2026-11-29 15:22:19"
+                  in openai_record.get("error", {}).get("message", ""),
+                  openai_record.get("error", {}).get("message"))
+
+            # Plain-text 500: message from start of body
+            responses_record = by_style["responses"]
+            check("500 message from plain text",
+                  "Internal server error" in responses_record
+                  .get("error", {}).get("message", ""),
+                  responses_record.get("error", {}).get("message"))
+            # No type for non-Anthropic error shapes
+            check("500 has no type field",
+                  "type" not in responses_record.get("error", {}),
+                  responses_record.get("error"))
+        finally:
+            proxy.stop()
+    finally:
+        stub.stop()
+
+
+def case_normal_request_has_no_error(stub: StubProvider, tmp: Path) -> None:
+    """A 200 answer records no `error` field.
+
+    The record is clean: only status, usage and the usual fields appear.
+    """
+    record = tmp / "records" / "no-error.jsonl"
+    env = make_env(tmp)
+    proxy = ProxyRun("hermes", stub.url(), record, env)
+    try:
+        proxy.post("/v1/chat/completions",
+                   {"model": ASSIGNED_MODEL,
+                    "messages": [{"role": "user", "content": "hello"}]})
+        records = proxy.wait_for_records(1)
+        check("one record written", len(records) == 1,
+              f"got {len(records)}")
+        check("a 200 has no error field",
+              "error" not in records[0],
+              records[0])
+    finally:
+        proxy.stop()
+
+
 def case_stream_is_read_in_bulk(tmp: Path) -> None:
     """A stream is read in bulk, not a byte at a time.
 
@@ -1680,6 +2034,10 @@ def main() -> int:
     cases = [
         ("a normal request is forwarded and recorded",
          case_normal_request_is_forwarded_and_recorded),
+        ("a json error that echoes the key holds no key",
+         case_a_json_error_echoing_the_key_holds_no_key),
+        ("a plain-text error that echoes the key holds no key",
+         case_a_plain_text_error_echoing_the_key_holds_no_key),
         ("a streamed request's usage is recorded from the final event",
          case_streamed_usage_is_recorded),
         ("a stream is forwarded as it arrives, not buffered",
@@ -1704,6 +2062,10 @@ def main() -> int:
          case_responses_style_is_served),
         ("a provider's own error is relayed unchanged",
          case_responses_provider_error_is_relayed),
+        ("a non-200 answer records the provider's error",
+         case_error_is_recorded_on_non_200),
+        ("a 200 answer records no error field",
+         case_normal_request_has_no_error),
         ("a stream is read in bulk, not a byte at a time",
          case_stream_is_read_in_bulk),
         ("input is the uncached input in every style",
