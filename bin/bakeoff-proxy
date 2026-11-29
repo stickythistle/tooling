@@ -40,6 +40,9 @@ UPSTREAM_TIMEOUT_S = 300
 # stream.
 STREAM_READ_SIZE = 65536
 
+# What a secret is replaced with, where a secret would otherwise be.
+REDACTED = "[redacted]"
+
 # The header each style expects the key in. The harness's own key, if it
 # sends one, is ignored: the provider sees the one key from the env file
 # and nothing else.
@@ -126,6 +129,50 @@ def error_body(style: str, message: str, kind: str) -> bytes:
         }
     }
     return json.dumps(payload).encode("utf-8")
+
+
+def redact(text: str, secret: str) -> str:
+    """The text with every occurrence of the secret replaced.
+
+    A provider may echo a refused key back, so the replacement comes
+    before the cut and before the parse.
+    """
+    if not secret:
+        return text
+    return text.replace(secret, REDACTED)
+
+
+def error_of(body: bytes, secret: str) -> dict:
+    """Extract code, type and message from a provider's error body."""
+    # Message is capped at 200 characters, and the operator's key is
+    # redacted out of the body before it is parsed and before it is cut.
+    text = redact(body.decode("utf-8", errors="replace"), secret)
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return {
+            "message": text[:200],
+        }
+    if not isinstance(payload, dict):
+        return {
+            "message": redact(str(payload), secret)[:200],
+        }
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return {
+            "message": redact(str(payload), secret)[:200],
+        }
+    result: dict[str, str] = {}
+    message = error.get("message")
+    if isinstance(message, str):
+        result["message"] = redact(message, secret)[:200]
+    code = error.get("code")
+    if isinstance(code, str):
+        result["code"] = redact(code, secret)
+    error_type = error.get("type")
+    if isinstance(error_type, str):
+        result["type"] = redact(error_type, secret)
+    return result
 
 
 # ----- usage ---------------------------------------------------------------
@@ -499,7 +546,8 @@ class Handler(BaseHTTPRequestHandler):
             # The provider was never reached, so `refused` stays false:
             # that flag means the proxy turned the request away.
             self._record(started, arrived, requested, 502, style,
-                         {"input": 0, "cached": 0, "output": 0}, "", {}, False)
+                         {"input": 0, "cached": 0, "output": 0}, "", {}, False,
+                         None)
             return
 
         if stream is not None:
@@ -511,8 +559,9 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(status, body)
             usage, raw = self._usage_of(style, body)
             answered = self._model_of(style, body)
+        error = error_of(body, self.proxy.key) if status >= 400 else None
         self._record(started, arrived, requested, status, style, usage,
-                     answered, raw, False)
+                     answered, raw, False, error)
 
     def _refuse(self, style: str, requested: str, started: float,
                 arrived: datetime) -> None:
@@ -526,7 +575,8 @@ class Handler(BaseHTTPRequestHandler):
                    f"the assigned model is {self.proxy.model!r}")
         self._respond(400, error_body(style, message, "model_not_allowed"))
         self._record(started, arrived, requested, 400, style,
-                     {"input": 0, "cached": 0, "output": 0}, "", {}, True)
+                     {"input": 0, "cached": 0, "output": 0}, "", {}, True,
+                     None)
 
     def _upstream_headers(self, style: str) -> dict:
         """The headers the provider is asked with.
@@ -646,14 +696,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _record(self, started: float, arrived: datetime, requested: str,
                 status: int, style: str, usage: dict, answered: str,
-                raw: dict, refused: bool) -> None:
+                raw: dict, refused: bool,
+                error: dict | None = None) -> None:
         """One JSON line for this request.
 
         The key is never in the record: it is no argument of this
-        function, and nothing reaching it carries one. `usage_raw` is
+        function, and the error text is stripped of it. `usage_raw` is
         the provider's own usage block, so the counts can be audited.
+        `error` carries the provider's error code, type and message
+        for non-200 answers, so a quota stop is told from a rate limit.
         """
-        self.proxy.recorder.write({
+        record: dict[str, object] = {
             "harness": self.proxy.harness,
             "time": arrived.isoformat(),
             "model": requested,
@@ -665,7 +718,10 @@ class Handler(BaseHTTPRequestHandler):
             "usage": usage,
             "usage_raw": raw,
             "refused": refused,
-        })
+        }
+        if error is not None:
+            record["error"] = error
+        self.proxy.recorder.write(record)
 
 
 def build_parser() -> argparse.ArgumentParser:
