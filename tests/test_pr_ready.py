@@ -162,6 +162,19 @@ def write_stub_gate_verify(bin_dir: Path) -> None:
     body = (
         "#!/usr/bin/env bash\n"
         "printf '%s\\n' \"$*\" >> \"$STUB_DATA/gate_verify.log\"\n"
+        "# --status is the recorded-run lookup: a scenario that creates\n"
+        "# $STUB_DATA/gate_status_pass holds a recorded passing run for the\n"
+        "# head, and pr-ready is expected to trust it and never call the\n"
+        "# run face.\n"
+        "if [ \"$1\" = \"--status\" ]; then\n"
+        "  if [ -e \"$STUB_DATA/gate_status_pass\" ]; then\n"
+        "    echo 'state: done'\n"
+        "    echo 'verdict: ==> all gates passed: bench,artifacts'\n"
+        "    exit 0\n"
+        "  fi\n"
+        "  echo 'no recorded gate run' >&2\n"
+        "  exit 2\n"
+        "fi\n"
         "case \"$2\" in\n"
         "  --list)\n"
         "    echo '  bench       remote-task $REPO'\n"
@@ -376,6 +389,58 @@ def main() -> int:
                         "all_pass (promote) posted a comment without "
                         "any never-started check to annotate"
                     )
+
+            # Scenario 1b: a recorded passing run for this head.
+            # pr-ready must trust it: gate-verify is asked for the
+            # record and never run again on the tree.
+            data = tmp / "data_recorded_pass"
+            data.mkdir()
+            install_fixtures(data, "all_pass", oid, branch)
+            (data / "gate_status_pass").write_text("")
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode != 0:
+                failures.append(
+                    f"recorded_pass should promote: rc={r.returncode} "
+                    f"stderr={r.stderr.strip()!r}")
+            else:
+                if not (data / "ready_called").exists():
+                    failures.append(
+                        "recorded_pass did not call `gh pr ready`")
+                if not (data / "gate_verify.log").exists():
+                    failures.append(
+                        "recorded_pass: gate-verify was never consulted")
+                else:
+                    log_lines = (data / "gate_verify.log").read_text(
+                        ).splitlines()
+                    if not any(ln.startswith("--status") for ln in log_lines):
+                        failures.append(
+                            "recorded_pass: pr-ready never looked up the "
+                            f"recorded run: {log_lines!r}")
+                    runs = [ln for ln in log_lines
+                            if not ln.startswith("--status")]
+                    if runs:
+                        failures.append(
+                            "recorded_pass re-ran the gates on a head the "
+                            f"record already proved: {runs!r}")
+
+            # Scenario 1c: no recorded run. The gates run, as before.
+            data = tmp / "data_no_record"
+            data.mkdir()
+            install_fixtures(data, "all_pass", oid, branch)
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode != 0:
+                failures.append(
+                    f"no_record should promote: rc={r.returncode} "
+                    f"stderr={r.stderr.strip()!r}")
+            else:
+                log_lines = (data / "gate_verify.log").read_text(
+                    ).splitlines()
+                runs = [ln for ln in log_lines
+                        if not ln.startswith("--status")]
+                if not runs:
+                    failures.append(
+                        "no_record did not run the gates: "
+                        f"{log_lines!r}")
 
             # Scenario 2: one check failed for real (steps present).
             # Refuse. The reason must name the failing check, and

@@ -29,8 +29,231 @@ BASE=${VERIFY_BASE:-origin/main}
 # the one that selected it is wrong in a way neither of them can see.
 export VERIFY_BASE=$BASE
 
-usage() { echo "usage: gate-verify <worktree> [--all] [--skip NAME]... [--list]" >&2; exit 2; }
+usage() {
+	echo "usage: gate-verify <worktree> [--all] [--skip NAME]... [--list]" >&2
+	echo "       gate-verify --submit <worktree> | --status <worktree>" >&2
+	echo "exit codes: 0 pass | 1 fail | 2 usage or no record | 3 running," >&2
+	echo "           retry later | 4 lost | 5 stale | 6 other" >&2
+	exit 2
+}
+# --submit hands the run to a systemd user unit and returns at once, so
+# a lane can give its pool unit back. Records live under
+# agent-tools/gates/<tree-key>/<sha>.json, one run per (tree, sha).
+MODE="" RECORD_INTO="" RECORD_BASE=""
+REST=()
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--submit|--status) MODE="$1"; shift ;;
+	--record-into) [ $# -ge 2 ] || usage; RECORD_INTO="$2"; shift 2 ;;
+	--record-base) [ $# -ge 2 ] || usage; RECORD_BASE="$2"; shift 2 ;;
+	*) REST+=("$1"); shift ;;
+	esac
+done
+set -- ${REST[@]+"${REST[@]}"}
 [ $# -ge 1 ] || usage
+
+# The worker selects gates against the base the submitter resolved: the
+# user manager's environment would re-default VERIFY_BASE, and a run
+# selected against one base's diff cannot speak for another's.
+if [ -n "$RECORD_BASE" ]; then
+	BASE="$RECORD_BASE"
+	VERIFY_BASE="$RECORD_BASE"
+	export VERIFY_BASE
+fi
+
+GATE_STATE_BASE=${XDG_STATE_HOME:-$HOME/.local/state}/agent-tools/gates
+# Hashed, like the lock below: a raw path holds slashes, and two names
+# for one tree are one tree.
+tree_key() { printf '%s' "$1" | sha1sum | cut -d' ' -f1; }
+
+# A pass is reusable only for a clean tree at the recorded sha: one
+# built from uncommitted inputs describes files the commit lacks. An
+# isolated checkout per run would rebuild the builder caches, which are
+# keyed by the tree's path.
+record_tree_matches() {
+	local tree=$1 sha=$2
+	[ -n "$tree" ] && [ -n "$sha" ] || return 1
+	[ "$(git -C "$tree" rev-parse HEAD 2>/dev/null)" = "$sha" ] || return 1
+	[ -z "$(git -C "$tree" status --porcelain 2>/dev/null)" ]
+}
+
+# A run whose unit died without its EXIT trap (OOM-kill, reboot) leaves
+# its record saying running, and trusting the record would block that
+# head forever. Liveness is asked of the unit.
+unit_is_active() {
+	systemctl --user is-active --quiet "$1" >/dev/null 2>&1
+}
+
+# Finished by the EXIT trap when the spawned run ends. Only a
+# still-running record is written, so a cancel is never overwritten.
+# The recorded sha is re-checked: the checkout can move under the
+# gates, and a mismatch writes `stale`.
+record_exit() {
+	local rc=$1
+	[ -n "$RECORD_INTO" ] || return 0
+	[ -f "$RECORD_INTO" ] || return 0
+	[ "$(jq -r '.state // empty' "$RECORD_INTO" 2>/dev/null)" = "running" ] || return 0
+	local log verdict="" tree sha
+	log=$(jq -r '.log // empty' "$RECORD_INTO" 2>/dev/null)
+	if [ -n "$log" ] && [ -f "$log" ]; then
+		verdict=$(grep '==>' "$log" 2>/dev/null | tail -n 1)
+	fi
+	tree=$(jq -r '.tree // empty' "$RECORD_INTO" 2>/dev/null)
+	sha=$(jq -r '.sha // empty' "$RECORD_INTO" 2>/dev/null)
+	if ! record_tree_matches "$tree" "$sha"; then
+		jq --argjson now "$(date +%s)" '.state="stale" | .verdict="" | .end=$now' \
+			"$RECORD_INTO" >"$RECORD_INTO.tmp" && mv "$RECORD_INTO.tmp" "$RECORD_INTO"
+		return 0
+	fi
+	jq --arg v "$verdict" --argjson rc "$rc" --argjson now "$(date +%s)" \
+		'.state="done" | .verdict=$v | .exit=$rc | .end=$now' \
+		"$RECORD_INTO" >"$RECORD_INTO.tmp" && mv "$RECORD_INTO.tmp" "$RECORD_INTO"
+}
+
+do_submit() {
+	local tree sha dir rec unit log f state old_unit base_ref base rec_base
+	tree=$(readlink -f "$(repo_root "$1")") || exit 2
+	sha=$(git -C "$tree" rev-parse HEAD) || exit 2
+	# Resolved here, as a foreground run resolves it, and carried to the
+	# worker by value: the user manager's environment drops VERIFY_BASE.
+	base_ref=${VERIFY_BASE:-origin/main}
+	base=$(git -C "$tree" rev-parse --verify --quiet "$base_ref^{commit}")
+	[ -n "$base" ] || { echo "gate-verify: cannot resolve base $base_ref" >&2; exit 2; }
+	dir=$GATE_STATE_BASE/$(tree_key "$tree")
+	mkdir -p "$dir" || { echo "gate-verify: cannot create $dir" >&2; exit 2; }
+	# Two submits can both pass the running check, then truncate the
+	# same log and race the unit name; the loser's systemd-run failure
+	# marks the winner's live run failed. Serialized by a lock held from
+	# the record read through systemd-run.
+	exec {subfd}>>"$dir/.submit.lock" || { echo "gate-verify: cannot open $dir/.submit.lock" >&2; exit 2; }
+	flock "$subfd"
+	rec=$dir/$sha.json
+	# A newer head cancels the older run: systemctl stop waits for the
+	# unit to die before returning, so the unit's own EXIT trap has already
+	# run by the time the cancel is written over it.
+	for f in "$dir"/*.json; do
+		[ -e "$f" ] || continue
+		[ "$f" = "$rec" ] && continue
+		state=$(jq -r '.state // empty' "$f" 2>/dev/null)
+		[ "$state" = "running" ] || continue
+		old_unit=$(jq -r '.unit // empty' "$f" 2>/dev/null)
+		if [ -z "$old_unit" ] || ! unit_is_active "$old_unit"; then
+			jq --argjson now "$(date +%s)" '.state="lost" | .end=$now' \
+				"$f" >"$f.tmp" && mv "$f.tmp" "$f"
+			echo "gate run for $(jq -r '.sha // empty' "$f" | cut -c1-7) is lost (unit ${old_unit:-unknown} inactive)" >&2
+			continue
+		fi
+		systemctl --user stop "$old_unit" >/dev/null 2>&1 || true
+		jq --argjson now "$(date +%s)" '.state="cancelled" | .end=$now' \
+			"$f" >"$f.tmp" && mv "$f.tmp" "$f"
+		echo "cancelled gate run for $(jq -r '.sha // empty' "$f" | cut -c1-7) (unit $old_unit)" >&2
+	done
+	if [ -f "$rec" ] && [ "$(jq -r '.state // empty' "$rec" 2>/dev/null)" = "running" ]; then
+		old_unit=$(jq -r '.unit // empty' "$rec" 2>/dev/null)
+		if [ -n "$old_unit" ] && unit_is_active "$old_unit"; then
+			# A live run for another base covers a different diff: report
+			# it and ask for a retry. Starting a second unit is out (the
+			# unit name is per head), and cancelling would let two
+			# submitters cancel each other forever.
+			rec_base=$(jq -r '.base // empty' "$rec" 2>/dev/null)
+			if [ "$rec_base" != "$base" ]; then
+				echo "gate-verify is running for ${sha:0:7} against base ${rec_base:0:7}; resubmit when it ends" >&2
+				exit 3
+			fi
+			echo "gate-verify already running for ${sha:0:7} as unit $old_unit" >&2
+			exit 0
+		fi
+		jq --argjson now "$(date +%s)" '.state="lost" | .end=$now' \
+			"$rec" >"$rec.tmp" && mv "$rec.tmp" "$rec"
+		echo "recorded run for ${sha:0:7} is lost (unit ${old_unit:-unknown} inactive); resubmitting" >&2
+	fi
+	unit=gate-verify-$(tree_key "$tree" | cut -c1-8)-${sha:0:8}
+	log=$dir/$sha.log
+	: >"$log" || exit 2
+	printf '{"sha":"%s","state":"running","unit":"%s","log":"%s","tree":"%s","base":"%s","start":%s}\n' \
+		"$sha" "$unit" "$log" "$tree" "$base" "$(date +%s)" >"$rec"
+	BIN=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+	if ! systemd-run --user --collect --unit="$unit" {subfd}>&- \
+		bash -c "exec >>$(printf '%q' "$log") 2>&1; $(printf '%q' "$BIN/gate-verify") $(printf '%q' "$tree") --record-into $(printf '%q' "$rec") --record-base $(printf '%q' "$base")" \
+		>/dev/null; then
+		echo "gate-verify: systemd-run failed to start unit $unit" >&2
+		jq '.state="failed"' "$rec" >"$rec.tmp" && mv "$rec.tmp" "$rec"
+		exit 2
+	fi
+	echo "submitted gate run for ${sha:0:7} as unit $unit"
+	echo "log: $log"
+	exit 0
+}
+
+do_status() {
+	local tree sha rec state verdict rc old_unit base_ref base
+	tree=$(readlink -f "$(repo_root "$1")") || exit 2
+	sha=$(git -C "$tree" rev-parse HEAD) || exit 2
+	rec=$GATE_STATE_BASE/$(tree_key "$tree")/$sha.json
+	if [ ! -f "$rec" ]; then
+		echo "no recorded gate run for ${sha:0:7} on this tree" >&2
+		exit 2
+	fi
+	# A pass selected against one base's diff cannot speak for another's:
+	# the caller resolves its base the same way a run does, and a record
+	# for any other base counts as no record.
+	base_ref=${VERIFY_BASE:-origin/main}
+	base=$(git -C "$tree" rev-parse --verify --quiet "$base_ref^{commit}")
+	if [ -z "$base" ] || [ "$base" != "$(jq -r '.base // empty' "$rec" 2>/dev/null)" ]; then
+		echo "no recorded gate run for ${sha:0:7} against this base" >&2
+		exit 2
+	fi
+	state=$(jq -r '.state // empty' "$rec")
+	# Same liveness question as submit's: a running record whose unit is
+	# gone is reported as lost, with its own exit code, so a caller can
+	# tell "wait" from "resubmit".
+	if [ "$state" = "running" ]; then
+		old_unit=$(jq -r '.unit // empty' "$rec")
+		if [ -z "$old_unit" ] || ! unit_is_active "$old_unit"; then
+			state=lost
+		fi
+	fi
+	verdict=$(jq -r '.verdict // empty' "$rec")
+	echo "state: $state"
+	[ -n "$verdict" ] && echo "verdict: $verdict"
+	jq -r '"log: " + (.log // "")' "$rec"
+	case "$state" in
+	done)
+		rc=$(jq -r '.exit // 2' "$rec")
+		[ "$rc" = "0" ] && exit 0
+		exit 1 ;;
+	running) exit 3 ;;
+	lost) exit 4 ;;
+	stale) exit 5 ;;
+	*) exit 6 ;;
+	esac
+}
+
+case "$MODE" in
+--submit) do_submit "$1"; exit 0 ;;
+--status) do_status "$1"; exit 0 ;;
+esac
+
+# Registered before anything that can fail: an early exit still
+# finishes the record, so --status never reports it in flight forever.
+# Replaced below by the trap that also kills the group.
+[ -n "$RECORD_INTO" ] && trap 'record_exit "$?"' EXIT
+
+# The same questions at the start: the checkout can move or carry
+# uncommitted edits between submit and the unit's first step, and a run
+# that begins on such a tree has proved nothing about the recorded sha.
+if [ -n "$RECORD_INTO" ]; then
+	RECORD_SHA=$(jq -r '.sha // empty' "$RECORD_INTO" 2>/dev/null)
+	RECORD_TREE=$(jq -r '.tree // empty' "$RECORD_INTO" 2>/dev/null)
+	if [ -z "$RECORD_SHA" ] || [ -z "$RECORD_TREE" ] \
+		|| ! record_tree_matches "$RECORD_TREE" "$RECORD_SHA"; then
+		echo "gate-verify: tree is dirty or off ${RECORD_SHA:-unknown}; recording stale" >&2
+		jq --argjson now "$(date +%s)" '.state="stale" | .end=$now' \
+			"$RECORD_INTO" >"$RECORD_INTO.tmp" && mv "$RECORD_INTO.tmp" "$RECORD_INTO"
+		exit 2
+	fi
+fi
+
 SRC=$(repo_root "$1")
 shift
 LIST=0 SKIP=() ALL=0
@@ -83,7 +306,13 @@ forward_signal() {
 	trap - "$sig"
 	kill -"$sig" "$$" 2>/dev/null || true
 }
-trap kill_gate_group EXIT
+if [ -n "$RECORD_INTO" ]; then
+	# rc first: kill_gate_group would otherwise leave its own status in $?
+	# for the record.
+	trap 'rc=$?; kill_gate_group; record_exit "$rc"' EXIT
+else
+	trap kill_gate_group EXIT
+fi
 trap 'forward_signal TERM' TERM
 trap 'forward_signal INT' INT
 trap 'forward_signal HUP' HUP
