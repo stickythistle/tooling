@@ -1105,6 +1105,68 @@ def test_fail_takes_the_lease_with_it(world: World) -> list[str]:
     return failures
 
 
+def test_fail_after_resume(world: World) -> list[str]:
+    """A late failure report leaves a resumed lane's lease alone:
+    a resume re-takes the unit under the stopped lease's id, and the
+    report that arrives after it must not free the lease again.
+    """
+    failures = []
+    status, answer = world.claim(issue=5)
+    if status != 200:
+        return [f"fail after resume: the claim failed: {answer!r}"]
+    status, answer = world.call("/api/queue", token=TOKENS["writer"],
+                                method="POST", body=queue_body(world, 6))
+    if status != 200:
+        return [f"fail after resume: the enqueue failed: {answer!r}"]
+    request = json.loads(answer)["queue"]
+    status, answer = world.call("/api/lease/1/release", token=TOKENS["writer"],
+                                method="POST", body={})
+    promoted = json.loads(answer).get("promoted") or []
+    if len(promoted) != 1:
+        return [f"fail after resume: the release did not promote: {answer!r}"]
+    lease = int(promoted[0]["id"])
+    status, answer = world.call(f"/api/lease/{lease}/start",
+                                token=TOKENS["writer"], method="POST", body={})
+    if status != 200:
+        return [f"fail after resume: the take failed: {answer!r}"]
+    # cut short: interrupted stops the lease, resume re-takes it
+    status, answer = world.call(f"/api/lease/{lease}/interrupted",
+                                token=TOKENS["writer"], method="POST", body={})
+    if status != 200 or not json.loads(answer).get("stopped"):
+        return [f"fail after resume: the interruption failed: {answer!r}"]
+    status, answer = world.call(f"/api/lease/{lease}/resume",
+                                token=TOKENS["writer"], method="POST", body={})
+    if status != 200:
+        return [f"fail after resume: the resume failed: {answer!r}"]
+    # the delayed failure report
+    body = {"detail": "the start did not work", "lease": lease}
+    status, answer = world.call(f"/api/queue/{request}/fail",
+                                token=TOKENS["writer"], method="POST",
+                                body=body)
+    if status != 200:
+        failures.append(f"fail after resume: the failure was refused: "
+                        f"{answer!r}")
+    status, answer = world.call(f"/api/lease/{lease}", token=TOKENS["reader"])
+    if status != 200:
+        failures.append(f"fail after resume: the resumed lease is gone: "
+                        f"{answer!r}")
+    elif json.loads(answer).get("state") != "busy":
+        failures.append(f"fail after resume: the resumed lease is not busy: "
+                        f"{answer!r}")
+    # the unit stays held
+    status, answer = world.call("/api/claim", token=TOKENS["writer"],
+                                method="POST", body=world.claim_body(issue=7))
+    if status != 409:
+        failures.append(f"fail after resume: a claim took the unit of the "
+                        f"resumed lease: {answer!r}")
+    status, answer = world.call("/api/now", token=TOKENS["reader"])
+    failed = json.loads(answer).get("failed") or []
+    if len(failed) != 1 or failed[0].get("issue") != 6:
+        failures.append(f"fail after resume: the request was not failed: "
+                        f"{answer!r}")
+    return failures
+
+
 CASES = [
     ("no-token", test_no_token, 1),
     ("reader", test_reader, 1),
@@ -1129,6 +1191,7 @@ CASES = [
     ("promotion-refusal", test_promotion_refusal, 2),
     ("impossible-request", test_impossible_request, 2),
     ("fail-with-lease", test_fail_takes_the_lease_with_it, 1),
+    ("fail-after-resume", test_fail_after_resume, 1),
 ]
 
 

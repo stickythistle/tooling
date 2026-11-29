@@ -893,11 +893,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, lane.lease_record(row, time.time(), None))
 
     def _fail(self, request_id: int, body: dict) -> None:
-        """Mark a request failed: the lane never came up.
-
-        The lease goes with it, in one transaction: a dispatcher that
-        dies between the writes leaves no request pointing at a lease
-        that is gone. A retry changes nothing.
+        """Mark a request failed: the lane never came up. The recorded
+        lease goes with it, in one transaction; one a resume re-took is
+        not taken.
         """
         conn = self.keeper.store.connection()
         with lane.transaction(conn):
@@ -915,9 +913,14 @@ class Handler(BaseHTTPRequestHandler):
                              "lease_id = NULL, updated_at = ? WHERE id = ?",
                              (lane.FAILED, _optional(body, "detail"),
                               time.time(), request_id))
-            lease_id = _integer(body, "lease")
-            if lease_id is not None:
-                lane.undo_claim(conn, lease_id, state="busy")
+                # a late failure report must not take a lease a resume
+                # re-took under the same id: it goes only while it still
+                # points back at this request
+                if row["lease_id"]:
+                    conn.execute(
+                        "DELETE FROM leases WHERE id = ? AND state = ? "
+                        "AND queue_id = ?",
+                        (row["lease_id"], "busy", request_id))
         self._json(200, {"request": request_id, "state": lane.FAILED})
 
     def _dequeue(self, request_id: int) -> None:
