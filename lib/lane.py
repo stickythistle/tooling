@@ -1673,6 +1673,24 @@ def pr_opened_at(record: dict) -> float | None:
     return opened.timestamp()
 
 
+def lease_pr(agent: Agent, lease: dict) -> tuple[PullRequest, str] | None:
+    """The lane's pull request and its branch: the recorded branch first,
+    then the worktree's current branch, read through the agent executor.
+    An implementer can push from a branch the spawn did not cut; the
+    cleanup takes that branch down.
+    """
+    pr = find_pr(lease["repo"], lease["branch"], lease["created_at"])
+    if pr is not None:
+        return pr, lease["branch"]
+    branch = worktree_branch(agent, Path(lease["worktree"]))
+    if not branch or branch == lease["branch"]:
+        return None
+    pr = find_pr(lease["repo"], branch, lease["created_at"])
+    if pr is None:
+        return None
+    return pr, branch
+
+
 def find_pr(repo: str, branch: str,
             since: float | None = None) -> PullRequest | None:
     """The pull request whose head is the branch.
@@ -2141,6 +2159,19 @@ def worktree_head(agent: Agent, worktree: Path) -> str:
     return out.strip()
 
 
+def worktree_branch(agent: Agent, worktree: Path) -> str:
+    """The branch the worktree is on, or empty when it cannot be read.
+
+    Empty is also what a detached HEAD answers, so the recorded branch
+    stays the first choice either way.
+    """
+    code, out, _ = agent.run(["git", "-C", str(worktree), "branch",
+                              "--show-current"])
+    if code != 0:
+        return ""
+    return out.strip()
+
+
 def remote_head(agent: Agent, clone: Path, branch: str) -> str:
     """The commit the remote branch is at, or empty when it is gone."""
     code, out, err = agent.run(["git", "-C", str(clone), "ls-remote", "origin",
@@ -2153,7 +2184,7 @@ def remote_head(agent: Agent, clone: Path, branch: str) -> str:
 
 
 def check_finished(agent: Agent, lease: dict, pr: PullRequest,
-                   abandon: bool) -> Path:
+                   abandon: bool, branch: str) -> Path:
     """Refuse unless the lane can be taken down.
 
     Everything that can refuse is asked before anything is removed.
@@ -2178,13 +2209,13 @@ def check_finished(agent: Agent, lease: dict, pr: PullRequest,
         raise Refusal("worktree", f"{worktree} is dirty:\n{status.strip()}")
     head = worktree_head(agent, worktree)
     if abandon:
-        remote = remote_head(agent, Path(lease["clone"]), lease["branch"])
+        remote = remote_head(agent, Path(lease["clone"]), branch)
         if not remote:
-            raise Refusal("head", f"the remote branch {lease['branch']} is "
+            raise Refusal("head", f"the remote branch {branch} is "
                                   f"gone, so there is no head to match")
         if head != remote:
             raise Refusal("head", f"the worktree is at {head} and the remote "
-                                  f"branch {lease['branch']} at {remote}")
+                                  f"branch {branch} at {remote}")
     else:
         if not pr.head:
             raise Refusal("head", f"pull request {pr.number} records no head")
@@ -2196,7 +2227,8 @@ def check_finished(agent: Agent, lease: dict, pr: PullRequest,
 
 def take_down(client: KeeperClient, agent: Agent, lease: dict,
               worktree: Path, pr: PullRequest | None = None,
-              outcome: str = OUTCOME_RELEASED) -> list[dict]:
+              outcome: str = OUTCOME_RELEASED,
+              branch: str | None = None) -> list[dict]:
     """The steps, in order, stopping at the first one that fails. Each step
     says what it did, so a failure leaves the account of what already
     went.
@@ -2210,7 +2242,10 @@ def take_down(client: KeeperClient, agent: Agent, lease: dict,
     for is free now.
     """
     clone = Path(lease["clone"])
-    branch = lease["branch"]
+    # The branch the pull request hangs off, not the recorded name: an
+    # implementer can have renamed it, and `-D` on the recorded name
+    # then fails after the worktree is already gone.
+    branch = branch or lease["branch"]
     if window_exists(agent, lease):
         code, _, err = agent.run(["lane-agent", "tmux", "kill-window", "-t",
                                    window_target(lease)])
@@ -2594,8 +2629,8 @@ def cmd_list(args: argparse.Namespace) -> int:
             # Asking again costs a call per finished lane, and the
             # list grows without bound.
             try:
-                pr = find_pr(lease["repo"], lease["branch"],
-                             lease["created_at"])
+                matched = lease_pr(agent, lease)
+                pr = matched[0] if matched else None
             except StepFailure as exc:
                 print(f"ERR pr: lease {lease['id']}: {exc.detail}",
                       file=sys.stderr)
@@ -2771,12 +2806,14 @@ def cmd_finish(args: argparse.Namespace) -> int:
     lease = client.lease(args.lease)
     if lease is None:
         raise Refusal("lease", f"no lease {args.lease}")
-    pr = find_pr(lease["repo"], lease["branch"], lease["created_at"])
-    if pr is None:
+    matched = lease_pr(agent, lease)
+    if matched is None:
         raise Refusal("pr", f"no pull request for branch {lease['branch']}")
-    worktree = check_finished(agent, lease, pr, args.abandon)
+    pr, branch = matched
+    worktree = check_finished(agent, lease, pr, args.abandon, branch)
     outcome = OUTCOME_ABANDONED if args.abandon else OUTCOME_MERGED
-    promoted = take_down(client, agent, lease, worktree, pr, outcome)
+    promoted = take_down(client, agent, lease, worktree, pr, outcome,
+                         branch)
     dispatch(client, agent, cfg, promoted)
     return 0
 
@@ -2802,12 +2839,15 @@ def finish_merged(client: KeeperClient, agent: Agent, cfg: Config,
         if not all_sessions and lease["session"] != session:
             continue
         try:
-            pr = find_pr(lease["repo"], lease["branch"], lease["created_at"])
-            if pr is None or pr.state != MERGED:
+            matched = lease_pr(agent, lease)
+            if matched is None:
                 continue
-            worktree = check_finished(agent, lease, pr, False)
+            pr, branch = matched
+            if pr.state != MERGED:
+                continue
+            worktree = check_finished(agent, lease, pr, False, branch)
             promoted.extend(take_down(client, agent, lease, worktree, pr,
-                                      OUTCOME_MERGED))
+                                      OUTCOME_MERGED, branch))
         except (Refusal, StepFailure) as exc:
             failures += 1
             print(f"ERR lease {lease['id']}: {exc.detail}", file=sys.stderr)

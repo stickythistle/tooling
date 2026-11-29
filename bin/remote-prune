@@ -54,11 +54,20 @@ while [ $# -gt 0 ]; do
 	--task) [ $# -ge 2 ] || usage; TASK=$2; shift 2 ;;
 	--all-lanes) ALL_LANES=1; shift ;;
 	--tree) [ $# -ge 2 ] || usage; TREE="$2"; shift 2 ;;
-	-h | --help) usage ;;
+	# `--` ends the options, and an unknown one is refused: a token that
+	# falls through to `*)` becomes the worktree path, and repo_root's
+	# `cd` then answers `cd: --: invalid option` (#292).
+	--) shift; break ;;
+	-h | --help) usage; exit 0 ;;
+	-*)
+		echo "remote-prune: unknown option: $1" >&2
+		usage
+		exit 2
+		;;
 	*) ARGS+=("$1"); shift ;;
 	esac
 done
-set -- "${ARGS[@]+"${ARGS[@]}"}"
+set -- "${ARGS[@]+"${ARGS[@]}"}" "$@"
 
 SRC=$(repo_root "${1:-$PWD}")
 # `git worktree list` is read from the repo, not the worktree: a worktree can

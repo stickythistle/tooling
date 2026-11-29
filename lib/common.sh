@@ -301,7 +301,10 @@ pick_builder_lane() {
 # never share one.
 tree_name() { basename "$1" | tr -c 'A-Za-z0-9_' '_' | tr -s '_' | sed 's/_$//'; }
 
-repo_root() { (cd "${1:-$PWD}" && git rev-parse --show-toplevel); }
+# `--` so a caller-supplied path beginning with a dash is a directory,
+# not an option cluster: `cd -foo` is `cd: -f: invalid option`, an error
+# that names neither the path nor the tool that misread it.
+repo_root() { (cd -- "${1:-$PWD}" && git rev-parse --show-toplevel); }
 
 # The identity a lane's commits must carry: the operator's role binding,
 # read through lib/roles.py. The binding names it per repository, and a

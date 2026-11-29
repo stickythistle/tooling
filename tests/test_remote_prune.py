@@ -217,7 +217,8 @@ def write_lane_final(state_root: Path, worktree: Path,
 
 
 def run_prune(project: Path, fakebin: Path, *args: str,
-              env_extra: dict | None = None) -> subprocess.CompletedProcess:
+              env_extra: dict | None = None,
+              cwd: Path | None = None) -> subprocess.CompletedProcess:
     """Invoke the real remote-prune against a hermetic environment."""
     env_file = project / "tools.env"
     env_file.write_text("")
@@ -230,7 +231,8 @@ def run_prune(project: Path, fakebin: Path, *args: str,
     if env_extra:
         env.update(env_extra)
     return subprocess.run([str(REMOTE_PRUNE), *args, str(project)],
-                          capture_output=True, text=True, env=env)
+                          capture_output=True, text=True, env=env,
+                          cwd=cwd)
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +676,66 @@ def test_merged_clean_branch_still_lands(failures: list) -> None:
                           "wt_merged", carrying, failures)
 
 
+def test_prune_tree_with_the_issue_arguments(failures: list) -> None:
+    """The landing path run by hand: `--prune --tree NAME PATH` (#292).
+
+    This is the manual cleanup a lane needs when its own finish could
+    not prune, and it has to work as it stands, with the options and
+    the worktree the issue named.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        fake = make_fakebin(tmp)
+        r = run_prune(project, fake, "--prune", "--tree", "wt_landed",
+                      env_extra={"BUILDER_LANES": ""})
+        if r.returncode != 0:
+            fail(failures, "issue-arguments exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        assert_in("issue-arguments prunes", "rm -rf $HOME/bench/wt_landed",
+                  r.stdout, failures)
+        assert_in("issue-arguments prunes the prove copy",
+                  "rm -rf $HOME/bench/wt_landed_prove", r.stdout, failures)
+        assert_in("issue-arguments finishes", "==> done", r.stdout, failures)
+
+
+def test_option_shaped_argument_is_refused(failures: list) -> None:
+    """An unknown option is refused with its name (#292)."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        fake = make_fakebin(tmp)
+        r = run_prune(project, fake, "--prune", "--tree", "wt_landed",
+                      "--bogus", env_extra={"BUILDER_LANES": ""})
+        if r.returncode == 0:
+            fail(failures, "unknown option was accepted", r.stdout)
+        assert_in("unknown option is named", "unknown option: --bogus",
+                  r.stderr, failures)
+        assert_not_in("no cd error leaks through", "cd: --", r.stderr,
+                      failures)
+
+
+def test_dash_dash_precedes_a_dash_leading_path(failures: list) -> None:
+    """`--` ends the options, so a worktree named `-proj` is a path.
+
+    repo_root's `cd` reads `--` before its directory; without it the
+    path reads as an option cluster and the run dies before it prunes.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        dash = tmp / "-proj"
+        project.rename(dash)
+        fake = make_fakebin(tmp)
+        r = run_prune(dash, fake, "--prune", "--tree", "proj", "--",
+                      "-proj", env_extra={"BUILDER_LANES": ""}, cwd=tmp)
+        if r.returncode != 0:
+            fail(failures, "dash-leading path exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        assert_in("dash-leading path prunes", "rm -rf $HOME/bench/proj",
+                  r.stdout, failures)
+
+
 def main() -> int:
     failures: list = []
     test_dry_run_partitions_bench(failures)
@@ -688,6 +750,9 @@ def main() -> int:
     test_fresh_branch_clean_and_settled_keeps_bench(failures)
     test_fresh_branch_dirty_and_new_bench_keeps_bench(failures)
     test_merged_clean_branch_still_lands(failures)
+    test_prune_tree_with_the_issue_arguments(failures)
+    test_option_shaped_argument_is_refused(failures)
+    test_dash_dash_precedes_a_dash_leading_path(failures)
 
     if failures:
         print("FAIL:")
