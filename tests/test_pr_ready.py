@@ -1497,6 +1497,121 @@ def main() -> int:
                         f"with checks: {api_calls!r}"
                     )
 
+            # Scenarios 25-29: which workflows count. A pull_request
+            # workflow runs from the PR's merge result, and there the fork
+            # point, the head and the live base tip are three commits, each
+            # scenario naming the ones that carry the file and the paths the
+            # repository has registered.
+            def rev(*args) -> str:
+                return subprocess.run(["git", "-C", str(worktree), *args],
+                                      check=True, capture_output=True,
+                                      text=True).stdout.strip()
+
+            def commit(message: str) -> str:
+                """Commit what the worktree holds; return the new head."""
+                subprocess.run(["git", "-C", str(worktree), "add", "-A"],
+                               check=True)
+                subprocess.run(["git", "-C", str(worktree), "commit", "-q",
+                                "-m", message], check=True)
+                return rev("rev-parse", "HEAD")
+
+            def merge_case(name: str, paths: tuple[str, ...], build):
+                """Ask pr-ready about one head in one base state. ``build``
+                leaves the worktree at the head to read and returns
+                (head, base tip); afterwards the worktree goes back to the
+                fork point.
+                """
+                data = tmp / f"data_merge_{name}"
+                data.mkdir()
+                head_oid, base_tip = build()
+                install_fixtures(data, "no_checks", head_oid, branch,
+                                 base_oid=base_tip)
+                (data / "base_ref_tip").write_text(base_tip + "\n")
+                (data / "workflow_paths").write_text(
+                    "".join(p + "\n" for p in paths))
+                r = run_pr_ready(worktree, bin_dir, data)
+                rev("reset", "-q", "--hard", oid)
+                return data, r
+
+            def base_deletes():
+                (worktree / ".github/workflows/ci.yml").unlink()
+                tip = commit("base deletes ci.yml")
+                rev("reset", "-q", "--hard", oid)
+                return oid, tip
+
+            def head_adds():
+                (worktree / ".github/workflows/pr-added.yml").write_text(
+                    "pr\n")
+                return commit("PR adds a workflow"), oid
+
+            def head_deletes():
+                (worktree / ".github/workflows/lint.yml").unlink()
+                return commit("PR deletes lint.yml"), oid
+
+            def head_renames():
+                (worktree / ".github/workflows/ci.yml").rename(
+                    worktree / ".github/workflows/renamed.yml")
+                return commit("PR renames ci.yml"), oid
+
+            def base_moves_on():
+                (worktree / "README").write_text("test\nbase work\n")
+                tip = commit("base touches README")
+                rev("reset", "-q", "--hard", oid)
+                return oid, tip
+
+            def promoted_no_ci(data: Path, r, label: str) -> None:
+                if r.returncode != 0:
+                    failures.append(
+                        f"{label} should promote: rc={r.returncode} "
+                        f"stderr={r.stderr.strip()!r}")
+                elif not (data / "ready_called").exists():
+                    failures.append(f"{label} did not call `gh pr ready`")
+                elif "note: this repository has no workflows; no CI applies" not in r.stderr:
+                    failures.append(
+                        f"{label} did not say that no CI applies: "
+                        f"{r.stderr!r}")
+
+            def refused_no_checks(data: Path, r, label: str) -> None:
+                if r.returncode == 0:
+                    failures.append(
+                        f"{label} should refuse: {r.stderr.strip()!r}")
+                elif "no CI checks reported" not in r.stderr:
+                    failures.append(
+                        f"{label} did not name the missing checks: "
+                        f"{r.stderr!r}")
+                elif (data / "ready_called").exists():
+                    failures.append(f"{label} promoted after refusing")
+
+            # 25: the base deleted the file after the fork and the PR never
+            # touched it, so no merge result carries it and no CI applies.
+            data, r = merge_case("base_deletes",
+                                 (".github/workflows/ci.yml",), base_deletes)
+            promoted_no_ci(data, r, "merge result (base deletes)")
+
+            # 26: the PR added the file and GitHub has not registered it
+            # yet, so it counts from the PR's own changes and a head
+            # reporting no checks is still waiting on its CI.
+            data, r = merge_case("head_adds", (), head_adds)
+            refused_no_checks(data, r, "merge result (PR adds)")
+
+            # 27: the PR deleted a file the base tip still carries, so the
+            # merge result has neither side of it.
+            data, r = merge_case("head_deletes",
+                                 (".github/workflows/lint.yml",), head_deletes)
+            promoted_no_ci(data, r, "merge result (PR deletes)")
+
+            # 28: at the live tip and untouched, where a check does run.
+            data, r = merge_case("base_moves_on",
+                                 (".github/workflows/ci.yml",), base_moves_on)
+            refused_no_checks(data, r, "merge result (base keeps)")
+
+            # 29: the PR renamed the file, so only the old path is
+            # registered. The new one reaches the merge result and the
+            # deletion of the old one must not cancel it out.
+            data, r = merge_case("head_renames",
+                                 (".github/workflows/ci.yml",), head_renames)
+            refused_no_checks(data, r, "merge result (PR renames)")
+
         except AssertionError as e:
             failures.append(f"unexpected assertion error: {e}")
 
