@@ -1665,6 +1665,26 @@ def pi_settle() -> float:
         return DEFAULT_PI_SETTLE
 
 
+def post_state(client: KeeperClient, lease: dict, state: str,
+               opened_at: float | None = None, pr: int | None = None,
+               pr_state: str | None = None,
+               stats: dict | None = None) -> None:
+    """Record one lease's state.
+
+    Another session can release the lease between the read of it and
+    the post, so only a refusal naming this lease is let go; a keeper
+    that is down still fails the caller.
+    """
+    released = f"lease {lease['id']} is released"
+    try:
+        client.state(lease["id"], state, opened_at=opened_at, pr=pr,
+                     pr_state=pr_state, stats=stats)
+    except Refusal as exc:
+        if exc.key == "lease" and exc.detail == released:
+            return
+        raise
+
+
 def reconcile(client: KeeperClient, agent: Agent) -> None:
     """Mark a lease whose window is gone as stopped.
 
@@ -1676,8 +1696,8 @@ def reconcile(client: KeeperClient, agent: Agent) -> None:
         if not lease["window_opened_at"]:
             continue
         if not window_exists(agent, lease):
-            client.state(lease["id"], STOPPED,
-                         opened_at=lease["window_opened_at"])
+            post_state(client, lease, STOPPED,
+                       opened_at=lease["window_opened_at"])
 
 
 def read_states(client: KeeperClient, agent: Agent,
@@ -1709,7 +1729,7 @@ def read_states(client: KeeperClient, agent: Agent,
             captures.append(capture_pane(agent, lease))
         state = pane_state(lease["harness"], lease["profile"],
                            lease["model"], captures)
-        client.state(lease["id"], state)
+        post_state(client, lease, state)
 
 
 def all_leases(client: KeeperClient) -> list[dict]:
@@ -3247,10 +3267,10 @@ def cmd_report(args: argparse.Namespace) -> int:
                                        pr.number if pr else None, time.time())
             except Exception:
                 stats = None
-            client.state(lease["id"], state,
-                         pr=pr.number if pr else None,
-                         pr_state=pr.state if pr else None,
-                         stats=stats)
+            post_state(client, lease, state,
+                       pr=pr.number if pr else None,
+                       pr_state=pr.state if pr else None,
+                       stats=stats)
         except (Refusal, StepFailure) as exc:
             failures += 1
             print(f"ERR lease {lease['id']}: {exc.detail}", file=sys.stderr)

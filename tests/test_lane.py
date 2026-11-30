@@ -4742,8 +4742,189 @@ def test_batch_carries_on_after_the_recovery(env: Env) -> list[str]:
     return failures
 
 
+def captures_read(env: Env) -> int:
+    """How many panes the stub tmux has been asked for."""
+    return env.log("tmux.log").count("capture-pane")
+
+
+def test_a_lease_released_during_the_settle(env: Env) -> list[str]:
+    """A lease another session ends during the settle is passed over.
+
+    `read_states` captures every live pane, waits a settle so a pi
+    spinner between frames can be told from an idle lane, and only then
+    posts the states. The other session releases its lease inside that
+    wait, and the reader's own `lane list` still succeeds and still
+    records the lane that kept running.
+    """
+    cfg = env.default_config()
+    cfg["pools"]["minimax"] = 4
+    env.write_config(cfg)
+    if env.spawn(5, harness="pi", session="coord-b").returncode != 0:
+        return ["settle release: the pi spawn failed"]
+    if env.spawn(6, harness="hermes", session="coord-a").returncode != 0:
+        return ["settle release: the hermes spawn failed"]
+    env.set_pane("tooling-5", PI_IDLE)
+    env.set_pane("tooling-6", HERMES_IDLE)
+    live = len(keeper_now(env))
+    before = captures_read(env)
+    listing = subprocess.Popen(
+        [str(env.lane), "list", "--json"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=env.env({"LANE_PI_SETTLE": "5"}))
+    deadline = time.time() + 30
+    while (time.time() < deadline
+           and captures_read(env) < before + live):
+        time.sleep(0.05)
+    status, answer = keeper_status(env, "/api/lease/1/release", {})
+    if status != 200:
+        listing.kill()
+        return [f"settle release: the release failed: {answer!r}"]
+    out, err = listing.communicate(timeout=120)
+    failures = []
+    if listing.returncode != 0:
+        failures.append(f"settle release: the list failed: {err.strip()!r}")
+    if lease_row(env, 1).get("state") != "released":
+        failures.append("settle release: the ended lease reads "
+                        f"{lease_row(env, 1).get('state')!r} rather than "
+                        "'released'")
+    if lease_row(env, 2).get("state") != "idle":
+        failures.append("settle release: the live lease reads "
+                        f"{lease_row(env, 2).get('state')!r} rather than "
+                        "'idle'")
+    return failures
+
+
+def test_a_lease_released_during_the_look(env: Env) -> list[str]:
+    """A spawn goes through when the recovery passes over an ended lease.
+
+    `reconcile` reads the live leases, asks tmux about each window, and
+    posts the stop. The read of the windows is held, and the lease is
+    released inside it.
+    """
+    cfg = env.default_config()
+    cfg["pools"]["minimax"] = 4
+    env.write_config(cfg)
+    if env.spawn(5, session="coord-b").returncode != 0:
+        return ["look release: the spawn failed"]
+    env.remove_window("tooling-5")
+    (env.data / "hold_list_windows").write_text("")
+    spawned = subprocess.Popen(
+        [str(env.lane), "spawn", "--repo", REPO, "--issue", "6", "--harness",
+         "hermes", "--profile", "minimax", "--session", "coord-a"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=env.env())
+    deadline = time.time() + 30
+    while time.time() < deadline and (env.data / "hold_list_windows").exists():
+        time.sleep(0.05)
+    status, answer = keeper_status(env, "/api/lease/1/release", {})
+    if status != 200:
+        (env.data / "release_list_windows").write_text("")
+        spawned.kill()
+        return [f"look release: the release failed: {answer!r}"]
+    (env.data / "release_list_windows").write_text("")
+    out, err = spawned.communicate(timeout=120)
+    failures = []
+    if spawned.returncode != 0:
+        failures.append(f"look release: the spawn failed: {err.strip()!r}")
+    if lease_row(env, 1).get("state") != "released":
+        failures.append("look release: the ended lease reads "
+                        f"{lease_row(env, 1).get('state')!r} rather than "
+                        "'released'")
+    return failures
+
+
+def test_a_lease_released_during_the_report(env: Env) -> list[str]:
+    """The reporter passes over a lease that ended while it read.
+
+    `cmd_report` reads the live leases, looks at each window, and posts
+    what it saw. The window read is held, and the lease is released
+    inside it; the report of the lane that kept running still lands.
+    """
+    cfg = env.default_config()
+    cfg["pools"]["minimax"] = 4
+    env.write_config(cfg)
+    if env.spawn(5, session="coord-b").returncode != 0:
+        return ["report release: the spawn failed"]
+    if env.spawn(6, session="coord-a").returncode != 0:
+        return ["report release: the second spawn failed"]
+    env.set_pane("tooling-6", HERMES_IDLE)
+    (env.data / "hold_list_windows").write_text("")
+    reported = subprocess.Popen(
+        [str(env.lane), "report"], stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, env=env.env())
+    deadline = time.time() + 30
+    while (time.time() < deadline
+           and (env.data / "hold_list_windows").exists()):
+        time.sleep(0.05)
+    status, answer = keeper_status(env, "/api/lease/1/release", {})
+    if status != 200:
+        (env.data / "release_list_windows").write_text("")
+        reported.kill()
+        return [f"report release: the release failed: {answer!r}"]
+    (env.data / "release_list_windows").write_text("")
+    out, err = reported.communicate(timeout=120)
+    failures = []
+    if reported.returncode != 0:
+        failures.append(f"report release: the report failed: {err.strip()!r}")
+    elif "ERR lease" in err:
+        failures.append(f"report release: the report named a lease: "
+                        f"{err.strip()!r}")
+    if lease_row(env, 2).get("state") != "idle":
+        failures.append("report release: the live lease reads "
+                        f"{lease_row(env, 2).get('state')!r} rather than "
+                        "'idle'")
+    return failures
+
+
+def test_a_report_post_the_role_forbids(env: Env) -> list[str]:
+    """A report the keeper refuses for a reason of its own still fails.
+
+    A reader's token reads the record and posts nothing, so the state
+    post of every lane is refused and counted.
+    """
+    failures = []
+    if env.spawn(5).returncode != 0:
+        return ["report role: the spawn failed"]
+    env.token = TOKENS["reader"]
+    env.write_config(env.cfg)
+    reported = env.run("report")
+    if reported.returncode == 0:
+        failures.append("report role: the report succeeded on a token that "
+                        "may post no state")
+    elif "role" not in reported.stderr:
+        failures.append(f"report role: the failure did not name the role: "
+                        f"{reported.stderr.strip()!r}")
+    return failures
+
+
+def test_a_state_post_the_role_forbids(env: Env) -> list[str]:
+    """A state post refused for a reason of its own fails the command.
+
+    A reader's token reads the record and posts nothing, so the read of
+    the leases succeeds and the post of a state is refused.
+    """
+    failures = []
+    if env.spawn(5).returncode != 0:
+        return ["role post: the spawn failed"]
+    env.token = TOKENS["reader"]
+    env.write_config(env.cfg)
+    listing = env.run("list")
+    if listing.returncode == 0:
+        failures.append("role post: the list succeeded on a token that may "
+                        "post no state")
+    elif "ERR role" not in listing.stderr:
+        failures.append(f"role post: the refusal did not name the role: "
+                        f"{listing.stderr.strip()!r}")
+    return failures
+
+
 CASES = [
     ("race", test_race),
+    ("lease-released-in-the-settle", test_a_lease_released_during_the_settle),
+    ("lease-released-in-the-look", test_a_lease_released_during_the_look),
+    ("lease-released-in-the-report", test_a_lease_released_during_the_report),
+    ("report-post-the-role-forbids", test_a_report_post_the_role_forbids),
+    ("state-post-the-role-forbids", test_a_state_post_the_role_forbids),
     ("read-under-a-write-lock", test_read_under_a_write_lock),
     ("pool-sum", test_pool_sum),
     ("pool-across-harnesses", test_pool_across_harnesses),
