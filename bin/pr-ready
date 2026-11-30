@@ -144,9 +144,9 @@ PENDING=$(jq -r '[.[] | select(.bucket=="pending")] | length' <<<"$CHECKS")
 TOTAL=$(jq -r 'length' <<<"$CHECKS")
 
 # A workflow registered by an earlier head stays registered after its
-# file is deleted; count only paths at the PR's head, merge base, or
-# base tip. A failed listing refuses, since empty would promote a PR
-# before its CI reports.
+# file is deleted; count only the paths the PR's merge result carries,
+# which is what a `pull_request` run executes. A failed listing refuses,
+# since empty would promote a PR before its CI reports.
 if [ "$TOTAL" -eq 0 ]; then
 	WF_ERR=$(mktemp -t pr-ready-workflows-err-XXXXXX)
 	WF_FAILED=0
@@ -171,16 +171,50 @@ if [ "$TOTAL" -eq 0 ]; then
 			refuse "could not read the PR's base branch $BASE_NAME (${BASE_TIP:-no ref})"
 		else
 			MERGE_BASE=$(git merge-base HEAD "$BASE_TIP" 2>/dev/null || true)
+			PR_DELETED=""
+			PR_CHANGED=""
+			PR_DIFF_READ=0
+			if [ -n "$MERGE_BASE" ]; then
+				PR_DIFF_ERR=$(mktemp -t pr-ready-changes-err-XXXXXX)
+				# --no-renames so a rename reads as one path removed and
+				# another added, which is what the merge result does with it.
+				if PR_DIFF=$(git diff --no-renames --name-status \
+					"$MERGE_BASE" HEAD 2>"$PR_DIFF_ERR"); then
+					PR_DIFF_READ=1
+					PR_DELETED=$(sed -n 's/^D\t//p' <<<"$PR_DIFF")
+					PR_CHANGED=$(sed '/^D\t/d; s/^[A-Z]\t//' <<<"$PR_DIFF")
+				else
+					DETAIL=$(cat "$PR_DIFF_ERR")
+					refuse "could not read the PR's changes against $MERGE_BASE: ${DETAIL:-git diff exited non-zero}"
+				fi
+				rm -f "$PR_DIFF_ERR"
+			fi
+			if [ "$PR_DIFF_READ" -eq 0 ]; then
+				# Unrelated histories or a diff git would not read: nothing
+				# tells us what the PR changed, so count whatever the head
+				# carries.
+				PR_CHANGED=$(git ls-tree -r --name-only "$HEAD_OID")
+			fi
+			# GitHub registers a workflow only once it has seen the file, so
+			# one the PR added or renamed into place is a candidate before it
+			# is registered at all.
+			WF_CANDIDATES=$(
+				{
+					printf '%s\n' "$WF_PATHS"
+					grep -E '^\.github/workflows/[^/]+\.ya?ml$' <<<"$PR_CHANGED" || true
+				} | sort -u
+			)
 			WORKFLOWS=0
 			while IFS= read -r WF_PATH; do
 				[ -n "$WF_PATH" ] || continue
-				if git cat-file -e "${HEAD_OID}:${WF_PATH}" 2>/dev/null \
-					|| { [ -n "$MERGE_BASE" ] \
-						&& git cat-file -e "${MERGE_BASE}:${WF_PATH}" 2>/dev/null; } \
-					|| git cat-file -e "${BASE_TIP}:${WF_PATH}" 2>/dev/null; then
+				# The merge result carries a path the base still has and the
+				# PR left alone, plus whatever the PR added or changed.
+				if { git cat-file -e "${BASE_TIP}:${WF_PATH}" 2>/dev/null &&
+					! grep -qFx -- "$WF_PATH" <<<"$PR_DELETED"; } ||
+					grep -qFx -- "$WF_PATH" <<<"$PR_CHANGED"; then
 					WORKFLOWS=$((WORKFLOWS + 1))
 				fi
-			done <<<"$WF_PATHS"
+			done <<<"$WF_CANDIDATES"
 			if [ "$WORKFLOWS" -eq 0 ]; then
 				echo "note: this repository has no workflows; no CI applies" >&2
 			else
