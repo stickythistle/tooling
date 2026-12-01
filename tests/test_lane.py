@@ -33,6 +33,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -449,6 +450,236 @@ def write_stub_harness(bin_dir: Path, name: str) -> None:
     path.chmod(0o755)
 
 
+# The plan keys the cases hold. Each is a phrase nothing else on the host
+# says, so a leak into a snapshot, a log line or a keeper request reads
+# as the failure it is.
+ZAI_KEY = "test-key-zai-plan-window"
+MINIMAX_KEY = "test-key-minimax-plan-window"
+
+
+class StubProvider:
+    """A provider that answers what the case wrote down.
+
+    The fetch reads its endpoints from the environment, so the real ones
+    are never asked and what comes back is the case's own shape. Every
+    call is kept with the header it arrived with: a test says both that
+    the key was used and that it went no further than here.
+    """
+
+    def __init__(self):
+        self.calls: list[tuple[str, str]] = []
+        self.answers: dict[str, tuple[int, object]] = {}
+        # Paths answered with a 302, and the target each one names.
+        self.locations: dict[str, str] = {}
+        # Paths answered with these bytes as they stand, for a body that
+        # is no shape at all.
+        self.raws: dict[str, str] = {}
+        # Seconds to hold a request before answering, for the case that
+        # asks what a provider too slow to answer costs.
+        self.delay = 0.0
+        # Paths whose answer stops short of the length it promises.
+        self.short: set[str] = set()
+        # Paths answered one byte every 0.2 s, for the case that asks
+        # what a provider that never finishes costs.
+        self.dripping: set[str] = set()
+        # Called with each path as it arrives, for the case that asks
+        # what the record looked like at the moment of the asking.
+        self.on_call = None
+        outer = self
+
+        class Serve(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a: object, **_k: object) -> None:
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802 -- http.server contract
+                outer.calls.append(
+                    (self.path,
+                     self.headers.get("Authorization") or ""))
+                if outer.on_call is not None:
+                    try:
+                        outer.on_call(self.path)
+                    except Exception:  # noqa: BLE001 -- a probe never bites
+                        pass
+                if outer.delay:
+                    time.sleep(outer.delay)
+                if self.path in outer.dripping:
+                    outer.drip_answer(self)
+                    return
+                location = outer.locations.get(self.path)
+                if location is not None:
+                    self.send_response(302)
+                    self.send_header("Location", location)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                written = outer.raws.get(self.path)
+                if written is not None:
+                    status, raw = 200, written.encode("utf-8")
+                else:
+                    status, body = outer.answers.get(
+                        self.path,
+                        (404, {"detail": "the case named no path"}))
+                    raw = json.dumps(body).encode("utf-8")
+                short = self.path in outer.short
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length",
+                                     str(len(raw) + (400 if short else 0)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except OSError:
+                    pass  # the case that timed out has gone to read it
+                if short:
+                    # The answer stops short of what it promised.
+                    try:
+                        self.connection.close()
+                    except OSError:
+                        pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Serve)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def answer(self, path: str, body: object, status: int = 200) -> None:
+        """What one endpoint answers."""
+        self.answers[path] = (status, body)
+
+    def redirect(self, path: str, location: str) -> None:
+        """A 302 for one path, naming where it points."""
+        self.locations[path] = location
+
+    def raw(self, path: str, text: str) -> None:
+        """An answer sent as written, with no shape to it."""
+        self.raws[path] = text
+
+    def truncate(self, path: str) -> None:
+        """An answer that stops short of the length it promises."""
+        self.short.add(path)
+
+    def drip(self, path: str) -> None:
+        """An answer that arrives a byte every 0.2 s, and never ends."""
+        self.dripping.add(path)
+
+    def drip_answer(self, handler: BaseHTTPRequestHandler) -> None:
+        raw = json.dumps({"data": {"limits": []}}).encode("utf-8")
+        try:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(raw) * 40))
+            handler.end_headers()
+            for byte in raw:
+                handler.wfile.write(bytes([byte]))
+                handler.wfile.flush()
+                time.sleep(0.2)
+        except OSError:
+            pass  # the reader gave up on the deadline, as it should
+
+    def headers(self) -> list[tuple[str, str]]:
+        """The (path, authorization) of every call made."""
+        return list(self.calls)
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class RecordingKeeper:
+    """A keeper that keeps what it was posted and nothing else.
+
+    Whether a plan key leaves the agent host is answered by reading what
+    the reporter sent, and the real record is the wrong place to look
+    for a key that should never have reached it.
+
+    With `refuse`, one path gets the 404 an older keeper gives it. With
+    `forward`, every other request is relayed to the real keeper, so the
+    leases the run posts land in the record while the quota route stays
+    the one the reporter has to live with.
+    """
+
+    def __init__(self, refuse: str | None = None,
+                 forward: str | None = None):
+        self.bodies: list[str] = []
+        self.refuse, self.forward = refuse, forward
+        outer = self
+
+        class Serve(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a: object, **_k: object) -> None:
+                pass
+
+            def _answer(self, status: int, payload) -> None:
+                raw = (payload if isinstance(payload, bytes)
+                       else json.dumps(payload).encode("utf-8"))
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
+
+            def _relay(self, method: str, body: bytes | None) -> None:
+                """The request again, against the keeper the case named."""
+                request = urllib.request.Request(
+                    f"{outer.forward}{self.path}", data=body, method=method)
+                for name, value in self.headers.items():
+                    if name.lower() not in ("host", "content-length",
+                                            "connection"):
+                        request.add_header(name, value)
+                try:
+                    with urllib.request.urlopen(request, timeout=30) as got:
+                        self._answer(got.status, got.read())
+                except urllib.error.HTTPError as exc:
+                    self._answer(exc.code, exc.read())
+
+            def do_GET(self) -> None:  # noqa: N802 -- http.server contract
+                if outer.forward is not None:
+                    self._relay("GET", None)
+                elif self.path == "/api/now":
+                    self._answer(200, {"now": time.time(), "leases": [],
+                                       "pools": [], "queue": [],
+                                       "failed": [], "quotas": []})
+                else:
+                    self._answer(404, {"key": "path",
+                                       "detail": "no such endpoint"})
+
+            def do_POST(self) -> None:  # noqa: N802 -- http.server contract
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                outer.bodies.append(raw.decode("utf-8"))
+                if outer.refuse is not None and self.path == outer.refuse:
+                    self._answer(404, {"key": "path",
+                                       "detail": f"{self.path} is not an "
+                                       "endpoint"})
+                elif outer.forward is not None:
+                    self._relay("POST", raw or None)
+                else:
+                    self._answer(200, {"rows": len(outer.bodies)})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Serve)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
 def config_text(cfg: dict, keeper_url: str, token_file: str) -> str:
     """The settings file, as TOML."""
     lines = [f'tmux_session = "{cfg["tmux_session"]}"',
@@ -456,9 +687,11 @@ def config_text(cfg: dict, keeper_url: str, token_file: str) -> str:
              f'ready_seconds = {cfg["ready_seconds"]}',
              f'queue_percent = {cfg.get("queue_percent", 100)}',
              ""]
+    # Pool names are quoted: a case that means to try an empty name or a
+    # name past the bound needs the file to say what it means.
     lines.append("[pools]")
     for name, size in cfg["pools"].items():
-        lines.append(f"{name} = {size}")
+        lines.append(f'"{name}" = {size}')
     lines.append("")
     for name, body in cfg["profiles"].items():
         lines.append(f"[profiles.{name}]")
@@ -475,6 +708,11 @@ def config_text(cfg: dict, keeper_url: str, token_file: str) -> str:
         lines.append("")
     for name, body in cfg["repos"].items():
         lines.append(f'[repos."{name}"]')
+        for key, value in body.items():
+            lines.append(f'{key} = "{value}"')
+        lines.append("")
+    for name, body in cfg.get("quotas", {}).items():
+        lines.append(f'[quota."{name}"]')
         for key, value in body.items():
             lines.append(f'{key} = "{value}"')
         lines.append("")
@@ -500,7 +738,7 @@ def keeper_config_text(db: Path, cfg: dict) -> str:
              "[listen]", "host = \"127.0.0.1\"", "port = 0", "",
              "[pools]"]
     for name, size in cfg["pools"].items():
-        lines.append(f"{name} = {size}")
+        lines.append(f'"{name}" = {size}')
     lines.append("")
     for name, body in cfg["profiles"].items():
         lines.append(f"[profiles.{name}]")
@@ -546,6 +784,7 @@ class Env:
         self.token = TOKENS["writer"]
         self.keeper = None
         self.keeper_url = ""
+        self._provider = None
         write_stub_tmux(self.bin)
         write_stub_gh(self.bin)
         write_stub_ssh(self.bin)
@@ -614,13 +853,57 @@ class Env:
         self.thread.start()
         self.write_config(self.cfg)
 
+    @property
+    def quota_provider(self) -> StubProvider:
+        """The provider this case's quota fetch talks to."""
+        if self._provider is None:
+            self._provider = StubProvider()
+        return self._provider
+
     def stop_keeper(self) -> None:
-        """Stop the keeper."""
+        """Stop the keeper, and any provider this case was served by."""
+        if self._provider is not None:
+            self._provider.close()
+            self._provider = None
         if self.server is None:
             return
         self.server.shutdown()
         self.server.server_close()
         self.server = None
+
+    def quota_env(self) -> dict:
+        """The environment that points the quota fetch at a stub.
+
+        Both endpoints, the timeout, and the state directory the fetch's
+        own last-asked time lives in: a case that never names them asks
+        no provider and writes nothing outside its own directory.
+        """
+        provider = self.quota_provider
+        return {
+            "LANE_QUOTA_ZAI_URL": f"{provider.url}/limit",
+            "LANE_QUOTA_MINIMAX_URL": f"{provider.url}/remains",
+            "LANE_QUOTA_TIMEOUT": "2",
+            "XDG_STATE_HOME": str(self.tmp / "state"),
+        }
+
+    def quota_expire(self) -> None:
+        """Age the fetch time, so the next report asks the providers again.
+
+        A case that runs the fetch more than once needs each run to be a
+        real one: the throttle is otherwise what the second run reads.
+        """
+        path = (self.tmp / "state" / "agent-tools" / "lane-report"
+                / "quota.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"fetched_at": time.time() - 600}))
+
+    def quota_rows(self) -> list[dict]:
+        """The quota rows the keeper holds, as it answers them."""
+        request = urllib.request.Request(f"{self.keeper_url}/api/now")
+        request.add_header("Authorization", f"Bearer {TOKENS['reader']}")
+        with urllib.request.urlopen(request, timeout=30) as answer:
+            payload = json.loads(answer.read().decode("utf-8"))
+            return list(payload.get("quotas") or [])
 
     def sibling(self, name: str) -> "Env":
         """Another world, for a case that needs a second one."""
@@ -3396,6 +3679,876 @@ def test_report_progress_missing(env: Env) -> list[str]:
     return failures
 
 
+# The two providers' answers, copied from live calls with made-up
+# numbers. z.AI names a window by its `(unit, number)` pair -- (3, 5) is
+# the 5-hour one, (6, 1) the week -- and MiniMax reports what is left of
+# the text models' quota under `general`.
+ZAI_SHAPE = {
+    "code": 0,
+    "message": "Success",
+    "data": {
+        "level": "Pro",
+        "limits": [
+            {"type": "CREDIT_LIMIT", "unit": 3, "number": 5,
+             "usage": 100000, "currentValue": 78000, "remaining": 22000,
+             "percentage": 78.0, "nextResetTime": 1_770_000_000_000},
+            {"type": "CREDIT_LIMIT", "unit": 6, "number": 1,
+             "usage": 500000, "currentValue": 487500, "remaining": 12500,
+             "percentage": 97.5, "nextResetTime": 1_770_600_000_000},
+        ],
+    },
+}
+
+MINIMAX_SHAPE = {
+    "base_resp": {"status_code": 0, "status_msg": "succeeded"},
+    "model_remains": [
+        {"model_name": "general",
+         "current_interval_total_count": 500,
+         "current_interval_used_count": 295,
+         "current_interval_remaining_percent": 41,
+         "end_time": 1_770_000_000_000,
+         "current_weekly_total_count": 5000,
+         "current_weekly_used_count": 4400,
+         "current_weekly_remaining_percent": 12,
+         "weekly_end_time": 1_770_600_000_000},
+        {"model_name": "video-01",
+         "current_interval_remaining_percent": 99,
+         "end_time": 1_770_000_000_000,
+         "current_weekly_remaining_percent": 99,
+         "weekly_end_time": 1_770_600_000_000},
+    ],
+}
+
+
+def key_file(env: Env, name: str, var: str, key: str) -> Path:
+    """An env file holding one plan key, as the proxies read it."""
+    path = env.tmp / f"{name}.env"
+    path.write_text(f"# the plan key\nexport {var}=\"{key}\"\n")
+    return path
+
+
+def quota_settings(env: Env, pools: dict[str, tuple[str, Path, str]]) -> None:
+    """The `[quota.<pool>]` tables, and the pools they belong to."""
+    cfg = env.cfg
+    cfg["quotas"] = {}
+    for pool, (provider, env_file, key_var) in pools.items():
+        cfg["pools"].setdefault(pool, 2)
+        cfg["quotas"][pool] = {"provider": provider,
+                               "env_file": str(env_file),
+                               "key_var": key_var}
+    env.write_config(cfg)
+
+
+def hosted_pools(env: Env) -> None:
+    """Both providers configured, each reading its own key file."""
+    quota_settings(env, {
+        "glm": ("zai", key_file(env, "zai", "ZAI_PLAN_API_KEY", ZAI_KEY),
+                "ZAI_PLAN_API_KEY"),
+        "minimax": ("minimax",
+                    key_file(env, "minimax", "MINIMAX_API_KEY", MINIMAX_KEY),
+                    "MINIMAX_API_KEY"),
+    })
+
+
+def quota_row(rows: list[dict], pool: str, window: str) -> dict | None:
+    """The row one pool's window came back as."""
+    return next((row for row in rows
+                 if row.get("pool") == pool and row.get("window") == window),
+                None)
+
+
+def error_row(rows: list[dict], pool: str) -> dict | None:
+    """The row one pool's failed fetch came back as."""
+    return next((row for row in rows
+                 if row.get("pool") == pool and row.get("error")), None)
+
+
+def reported_quotas(env: Env,
+                    extra: dict | None = None) -> tuple[list, str, int, list]:
+    """One report run: the rows the keeper holds, what the run said,
+    its exit status, and the leases it reported."""
+    result = env.run("report", extra=extra if extra is not None
+                     else env.quota_env())
+    return (env.quota_rows(), result.stderr, result.returncode,
+            keeper_now(env))
+
+
+def test_report_quota_windows(env: Env) -> list[str]:
+    """Both providers' shapes come to the same rows.
+
+    A hosted pool carries a cap besides its own size, and the two plans
+    name their windows nothing alike: z.AI gives a used percent under an
+    opaque `(unit, number)` pair, MiniMax a remaining percent under
+    `general`. The keeper is given one row either way.
+    """
+    failures = []
+    hosted_pools(env)
+    if env.spawn(5).returncode != 0:
+        return ["quota windows: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    provider = env.quota_provider
+    provider.answer("/limit", ZAI_SHAPE)
+    provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, err, code, live = reported_quotas(env)
+    if code != 0:
+        return [f"quota windows: the report failed: {err.strip()!r}"]
+    for pool, window, used in (("glm", "5h", 78.0), ("glm", "week", 97.5),
+                               ("minimax", "5h", 59.0),
+                               ("minimax", "week", 88.0)):
+        row = quota_row(rows, pool, window)
+        if row is None:
+            failures.append(f"quota windows: no {window} row for {pool}: "
+                            f"{rows!r}")
+        elif row.get("used_percent") != used:
+            failures.append(f"quota windows: {pool} {window} reads "
+                            f"{row.get('used_percent')!r} used rather than "
+                            f"{used!r}")
+        if not row or not row.get("resets_at") or not row.get("fetched_at"):
+            failures.append(f"quota windows: {pool} {window} names no time: "
+                            f"{row!r}")
+    if len(rows) != 4:
+        failures.append(f"quota windows: {len(rows)} rows rather than four: "
+                        f"{rows!r}")
+    # MiniMax's own total is the `general` entry. A per-model entry rides
+    # beside it, and would read 1.0 here.
+    if any(row.get("used_percent") == 1.0 for row in rows):
+        failures.append("quota windows: a per-model MiniMax entry was read "
+                        "for the plan")
+    asked = dict(provider.headers())
+    if asked.get("/limit") != ZAI_KEY:
+        failures.append(f"quota windows: z.AI was asked with "
+                        f"{asked.get('/limit')!r}")
+    if asked.get("/remains") != f"Bearer {MINIMAX_KEY}":
+        failures.append(f"quota windows: MiniMax was asked with "
+                        f"{asked.get('/remains')!r}")
+    if not live or live[0].get("state") != "idle":
+        failures.append(f"quota windows: the lane was not reported: {live!r}")
+    return failures
+
+
+def test_report_quota_unknown_window(env: Env) -> list[str]:
+    """A z.AI window nobody mapped is named, never guessed.
+
+    The endpoint is undocumented, so a pair off the table is an unknown
+    window. `nextResetTime` says when a window rolls over and never how
+    long it is: guessing from it puts a weekly number under a 5-hour
+    label the first time a plan adds a pair.
+    """
+    shape = json.loads(json.dumps(ZAI_SHAPE))
+    shape["data"]["limits"].append(
+        {"type": "CREDIT_LIMIT", "unit": 9, "number": 2, "percentage": 50.0,
+         "nextResetTime": 1_770_100_000_000})
+    failures = []
+    hosted_pools(env)
+    provider = env.quota_provider
+    provider.answer("/limit", shape)
+    provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, err, code, _live = reported_quotas(env)
+    if code != 0:
+        return [f"unknown window: the report failed: {err.strip()!r}"]
+    row = error_row(rows, "glm")
+    if not row or row.get("error") != "unknown_window":
+        failures.append(f"unknown window: glm reads {row!r} rather than a "
+                        "row naming an unknown window")
+    for window in ("5h", "week"):
+        if quota_row(rows, "glm", window) is None:
+            failures.append(f"unknown window: a pair nobody mapped cost the "
+                            f"{window} row")
+    if quota_row(rows, "minimax", "5h") is None:
+        failures.append("unknown window: the other provider went unreported")
+    return failures
+
+
+def test_report_quota_bad_shape(env: Env) -> list[str]:
+    """An answer off the documented shape says so.
+
+    A provider that changed its response failed the fetch: a bar at zero
+    would tell a waiting lane the plan was spent, and the answer said
+    nothing of the kind.
+    """
+    failures = []
+    hosted_pools(env)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    for name, body in (("no data", {"code": 0}),
+                       ("limits that is not a list",
+                        {"data": {"limits": "none"}}),
+                       ("a percent that is a string",
+                        {"data": {"limits": [{"unit": 3, "number": 5,
+                                               "percentage": "most",
+                                               "nextResetTime": 1}]}}),
+                       ("a reset time that is not one",
+                        {"data": {"limits": [{"unit": 6, "number": 1,
+                                               "percentage": 12.0,
+                                               "nextResetTime": "soon"}]}}),
+                       ("a negative percent",
+                        {"data": {"limits": [{"unit": 3, "number": 5,
+                                               "percentage": -4.0,
+                                               "nextResetTime":
+                                               1_770_000_000_000}]}})):
+        env.quota_provider.answer("/limit", body)
+        asked = len(env.quota_provider.headers())
+        env.quota_expire()
+        rows, _err, code, _live = reported_quotas(env)
+        if code != 0:
+            failures.append(f"bad shape ({name}): the report failed")
+            continue
+        if len(env.quota_provider.headers()) == asked:
+            failures.append(f"bad shape ({name}): the providers were not "
+                            "asked, so the row is the last run's")
+        row = error_row(rows, "glm")
+        if not row or row.get("error") != "bad_response":
+            failures.append(f"bad shape ({name}): glm reads {row!r} rather "
+                            "than a row naming a bad response")
+        if quota_row(rows, "glm", "5h") or quota_row(rows, "glm", "week"):
+            failures.append(f"bad shape ({name}): glm still has a number "
+                            f"from an answer that had none: {rows!r}")
+    return failures
+
+
+def test_report_quota_http_error(env: Env) -> list[str]:
+    """A refused key costs its own row, and names its status.
+
+    The status is all of what the provider's answer is kept for: the
+    body may name the account the key buys, so it goes no further than
+    the socket it arrived on.
+    """
+    failures = []
+    hosted_pools(env)
+    if env.spawn(5).returncode != 0:
+        return ["quota http: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    env.quota_provider.answer(
+        "/limit", {"detail": "invalid api key for this plan"}, status=401)
+    env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, err, code, live = reported_quotas(env)
+    if code != 0:
+        return [f"quota http: the report failed: {err.strip()!r}"]
+    row = error_row(rows, "glm")
+    if not row or row.get("error") != "http_401":
+        failures.append(f"quota http: glm reads {row!r} rather than a row "
+                        "naming status 401")
+    if quota_row(rows, "minimax", "week") is None:
+        failures.append("quota http: the provider that answered went "
+                        "unreported")
+    if "invalid api key" in err or "invalid api key" in str(rows):
+        failures.append("quota http: the provider's body was kept")
+    if not live or live[0].get("state") != "idle":
+        failures.append(f"quota http: the lane was not reported: {live!r}")
+    return failures
+
+
+def test_report_quota_timeout(env: Env) -> list[str]:
+    """A provider too slow to answer costs a row, and the report goes on.
+
+    The fetch keeps its own clock, and the leases are the run's own work.
+    """
+    failures = []
+    hosted_pools(env)
+    if env.spawn(5).returncode != 0:
+        return ["quota timeout: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    env.quota_provider.delay = 1.0
+    env.quota_provider.answer("/limit", ZAI_SHAPE)
+    env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, _err, code, live = reported_quotas(
+        env, {**env.quota_env(), "LANE_QUOTA_TIMEOUT": "0.2"})
+    if code != 0:
+        return [f"quota timeout: the report failed with {code}"]
+    if len(rows) != 2:
+        failures.append(f"quota timeout: {len(rows)} rows rather than one "
+                        f"per pool: {rows!r}")
+    for row in rows:
+        if row.get("error") != "timeout":
+            failures.append(f"quota timeout: {row.get('pool')} reads "
+                            f"{row!r} rather than a row naming a timeout")
+    if not live or live[0].get("state") != "idle":
+        failures.append(f"quota timeout: the lane was not reported: {live!r}")
+    return failures
+
+
+def test_report_quota_missing_key(env: Env) -> list[str]:
+    """A key that is missing is a row saying so, asked of nobody.
+
+    Two ways to be missing: the file gone, or the file holding no such
+    name. Each costs the request as well as the number, since a provider
+    with nothing to offer would only refuse the call.
+    """
+    failures = []
+    quota_settings(env, {
+        "glm": ("zai", env.tmp / "no-such-plan.env", "ZAI_PLAN_API_KEY"),
+        "minimax": ("minimax",
+                    key_file(env, "other", "SOMETHING_ELSE", "not-a-key"),
+                    "MINIMAX_API_KEY"),
+    })
+    if env.spawn(5).returncode != 0:
+        return ["quota key: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, _err, code, live = reported_quotas(env)
+    if code != 0:
+        return [f"quota key: the report failed with {code}"]
+    for pool, key in (("glm", "no_env_file"), ("minimax", "no_key")):
+        row = error_row(rows, pool)
+        if not row or row.get("error") != key:
+            failures.append(f"quota key: {pool} reads {row!r} rather than a "
+                            f"row naming {key!r}")
+    if env.quota_provider.headers():
+        failures.append(f"quota key: a provider was asked without a key: "
+                        f"{env.quota_provider.headers()!r}")
+    if not live or live[0].get("state") != "idle":
+        failures.append(f"quota key: the lane was not reported: {live!r}")
+    return failures
+
+
+def test_report_quota_throttled(env: Env) -> list[str]:
+    """The providers are asked on the minutes the answer changes.
+
+    The report runs every minute and a plan's windows are hours wide: a
+    provider asked once a minute is a fetch that costs the report its
+    time for nothing, and the number it gives is the one it gave before.
+    """
+    failures = []
+    hosted_pools(env)
+    provider = env.quota_provider
+    provider.answer("/limit", ZAI_SHAPE)
+    provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    state = env.tmp / "state" / "agent-tools" / "lane-report" / "quota.json"
+    for run in (1, 2):
+        _rows, _err, code, _live = reported_quotas(env)
+        if code != 0:
+            failures.append(f"quota throttle: report {run} failed")
+        if len(provider.headers()) != 2:
+            failures.append(f"quota throttle: report {run} asked "
+                            f"{len(provider.headers())} times within five "
+                            "minutes of the first")
+    if not state.is_file():
+        return failures + ["quota throttle: the run left no time to age"]
+    # The five minutes pass, and the providers are asked again.
+    state.write_text(json.dumps(
+        {"fetched_at": time.time() - lane.QUOTA_FETCH_SECONDS - 1}))
+    _rows, _err, code, _live = reported_quotas(env)
+    if code != 0:
+        failures.append("quota throttle: the report after the window failed")
+    if len(provider.headers()) != 4:
+        failures.append(f"quota throttle: {len(provider.headers())} calls "
+                        "after the window passed, not four")
+    return failures
+
+
+def test_report_quota_unconfigured(env: Env) -> list[str]:
+    """A pool with no `[quota]` table asks nothing and shows no row."""
+    failures = []
+    if env.spawn(5).returncode != 0:
+        return ["quota unconfigured: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, _err, code, live = reported_quotas(env)
+    if code != 0:
+        failures.append("quota unconfigured: the report failed")
+    if rows:
+        failures.append(f"quota unconfigured: the keeper holds {rows!r}")
+    if env.quota_provider.headers():
+        failures.append("quota unconfigured: a provider was asked")
+    state = env.tmp / "state" / "agent-tools" / "lane-report" / "quota.json"
+    if state.exists():
+        failures.append("quota unconfigured: the run wrote a fetch time")
+    if not live or live[0].get("state") != "idle":
+        failures.append(f"quota unconfigured: the lane was not reported: "
+                        f"{live!r}")
+    return failures
+
+
+def test_report_quota_key_stays_home(env: Env) -> list[str]:
+    """No plan key leaves the agent host.
+
+    The keeper is given numbers, and the reporter's own output is a line
+    or two of its own. The case records every byte the reporter posts and
+    looks for the key in it, in the run's output, and in the state the
+    run leaves behind.
+    """
+    failures = []
+    hosted_pools(env)
+    recorder = RecordingKeeper()
+    try:
+        env.quota_provider.answer("/limit", ZAI_SHAPE)
+        env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+        env.keeper_url = recorder.url
+        env.token = TOKENS["reporter"]
+        env.write_config(env.cfg)
+        _rows, err, code, _live = reported_quotas(env)
+        if code != 0:
+            failures.append(f"quota key home: the report failed: {err!r}")
+        posted = "\n".join(recorder.bodies)
+        if "snapshots" not in posted:
+            failures.append(f"quota key home: nothing was posted: "
+                            f"{recorder.bodies!r}")
+        left = "\n".join(path.read_text(errors="replace")
+                         for path in (env.tmp / "state").rglob("*")
+                         if path.is_file())
+        for name, key in (("z.AI", ZAI_KEY), ("MiniMax", MINIMAX_KEY)):
+            for where, text in (("the keeper request", posted),
+                                ("the run's output", err),
+                                ("the state left behind", left)):
+                if key in text:
+                    failures.append(f"quota key home: the {name} key is in "
+                                    f"{where}")
+        asked = dict(env.quota_provider.headers())
+        if asked.get("/limit") != ZAI_KEY \
+                or asked.get("/remains") != f"Bearer {MINIMAX_KEY}":
+            failures.append("quota key home: the providers were not given "
+                            f"their keys: {asked!r}")
+    finally:
+        recorder.close()
+    return failures
+
+
+def test_report_quota_never_stops_the_report(env: Env) -> list[str]:
+    """A fetch that dies outright leaves the report running.
+
+    An endpoint the fetch cannot use is an answer that never came, and it
+    costs that pool. The other pool posts, the lanes post, and the window
+    the run spent is spent whether the asking worked or not.
+    """
+    failures = []
+    hosted_pools(env)
+    if env.spawn(5).returncode != 0:
+        return ["quota escape: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    env.quota_provider.answer("/limit", ZAI_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    broken = {**env.quota_env(), "LANE_QUOTA_MINIMAX_URL": "not-a-url"}
+    rows, err, code, live = reported_quotas(env, broken)
+    if code != 0:
+        failures.append(f"quota escape: the report failed with {code}: "
+                        f"{err.strip()!r}")
+    if "Traceback" in err:
+        failures.append(f"quota escape: the fetch escaped: {err.strip()!r}")
+    if quota_row(rows, "glm", "5h") is None:
+        failures.append(f"quota escape: the pool that answered did not "
+                        f"post: {rows!r}")
+    row = error_row(rows, "minimax")
+    if not row or row.get("error") != "bad_response":
+        failures.append(f"quota escape: minimax reads {row!r} rather than a "
+                        "row naming an unreadable answer")
+    if not live or live[0].get("state") != "idle":
+        failures.append(f"quota escape: the lane was not reported: {live!r}")
+    _rows, _err, code, _live = reported_quotas(env, broken)
+    if code != 0:
+        failures.append("quota escape: the second report failed")
+    if len(env.quota_provider.headers()) != 1:
+        failures.append(f"quota escape: {len(env.quota_provider.headers())} "
+                        "asks within five minutes of the first")
+    return failures
+
+
+def test_report_quota_redirect(env: Env) -> list[str]:
+    """A redirect costs a row, and the key goes no further.
+
+    The default opener follows a 30x with the caller's headers copied,
+    the plan key among them, to any host and onto plain http. The fetch
+    declines the redirect, so the target never hears from this process
+    and the row reads the status that pointed at it.
+    """
+    failures = []
+    hosted_pools(env)
+    away = StubProvider()
+    try:
+        env.quota_provider.redirect("/limit", f"{away.url}/drained")
+        env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+        env.token = TOKENS["reporter"]
+        env.write_config(env.cfg)
+        rows, _err, code, _live = reported_quotas(env)
+        if code != 0:
+            return [f"quota redirect: the report failed with {code}"]
+        row = error_row(rows, "glm")
+        if not row or row.get("error") != "http_302":
+            failures.append(f"quota redirect: glm reads {row!r} rather than "
+                            "a row naming status 302")
+        if away.headers():
+            failures.append("quota redirect: the redirect target was asked: "
+                            f"{away.headers()!r}")
+        if quota_row(rows, "minimax", "week") is None:
+            failures.append("quota redirect: the provider that answered went "
+                            "unreported")
+    finally:
+        away.close()
+    return failures
+
+
+def test_report_quota_short_body(env: Env) -> list[str]:
+    """A provider that stops mid-answer costs its own pool's rows.
+
+    A short body is no `OSError`, so read as a socket it escapes to the
+    broad guard and takes the other pool's numbers with it. Read as an
+    answer that said nothing usable, it stays this pool's row.
+    """
+    failures = []
+    hosted_pools(env)
+    env.quota_provider.truncate("/limit")
+    env.quota_provider.answer("/limit", ZAI_SHAPE)
+    env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, _err, code, _live = reported_quotas(env)
+    if code != 0:
+        return [f"quota short: the report failed with {code}"]
+    row = error_row(rows, "glm")
+    if not row or row.get("error") != "bad_response":
+        failures.append(f"quota short: glm reads {row!r} rather than a row "
+                        "naming an unreadable answer")
+    for window, used in (("5h", 59.0), ("week", 88.0)):
+        got = quota_row(rows, "minimax", window)
+        if not got or got.get("used_percent") != used:
+            failures.append(f"quota short: minimax {window} reads {got!r} "
+                            f"rather than {used}")
+    return failures
+
+
+def test_report_quota_keeper_without_the_route(env: Env) -> list[str]:
+    """A keeper with no quota route still costs one fetch.
+
+    The throttle counts the asking. Refusing the post is the keeper's
+    own, and a report that fetched again a minute later, and again, is
+    the plan key out of the process twelve times an hour for as long as
+    the fault lasts.
+    """
+    failures = []
+    hosted_pools(env)
+    if env.spawn(5).returncode != 0:
+        return ["quota route: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    provider = env.quota_provider
+    provider.answer("/limit", ZAI_SHAPE)
+    provider.answer("/remains", MINIMAX_SHAPE)
+    proxy = RecordingKeeper(refuse="/api/quota", forward=env.keeper_url)
+    try:
+        env.keeper_url = proxy.url
+        env.token = TOKENS["reporter"]
+        env.write_config(env.cfg)
+        for run in (1, 2):
+            _rows, err, code, _live = reported_quotas(env)
+            if code != 0:
+                failures.append(f"quota route: report {run} failed: "
+                                f"{err.strip()!r}")
+            if len(provider.headers()) != 2:
+                failures.append(f"quota route: report {run} asked "
+                                f"{len(provider.headers())} times after a "
+                                "keeper that refuses the post")
+            if run == 1 and "ERR quota" not in err:
+                failures.append(f"quota route: the refusal went unmentioned: "
+                                f"{err.strip()!r}")
+    finally:
+        proxy.close()
+        env.keeper_url = proxy.forward
+    live = keeper_now(env)
+    if not live or live[0].get("state") != "idle":
+        failures.append(f"quota route: the lane was not reported: {live!r}")
+    return failures
+
+
+def test_report_quota_over_cap(env: Env) -> list[str]:
+    """A plan past its cap reads as full.
+
+    Nothing says either provider stops its number at exactly 100, and a
+    plan that has spent more than it has is the one state the bar exists
+    to show.
+    """
+    failures = []
+    hosted_pools(env)
+    over = json.loads(json.dumps(ZAI_SHAPE))
+    over["data"]["limits"][0]["percentage"] = 101.0
+    under = json.loads(json.dumps(MINIMAX_SHAPE))
+    under["model_remains"][0]["current_weekly_remaining_percent"] = -1
+    env.quota_provider.answer("/limit", over)
+    env.quota_provider.answer("/remains", under)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, _err, code, _live = reported_quotas(env)
+    if code != 0:
+        return [f"quota over cap: the report failed with {code}"]
+    for pool, window in (("glm", "5h"), ("minimax", "week")):
+        row = quota_row(rows, pool, window)
+        if not row or row.get("used_percent") != 100.0:
+            failures.append(f"quota over cap: {pool} {window} reads {row!r} "
+                            "rather than a plan at 100 used")
+    if len(rows) != 4:
+        failures.append(f"quota over cap: {rows!r} rather than four rows")
+    return failures
+
+
+def test_report_quota_unusable_numbers(env: Env) -> list[str]:
+    """A number with no finite value says so, and posts no bar.
+
+    `json.loads` reads `Infinity` and `NaN` the way the provider wrote
+    them, and `min(100.0, nan)` answers 100.0: read as a number either
+    one becomes a full bar or a row the page cannot render.
+    """
+    failures = []
+    hosted_pools(env)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    for name, path, field, value in (
+            ("a reset time of Infinity", "/limit", "nextResetTime",
+             float("inf")),
+            ("a reset time that is NaN", "/limit", "nextResetTime",
+             float("nan")),
+            ("a percent that is NaN", "/limit", "percentage", float("nan")),
+            ("a percent of Infinity", "/limit", "percentage", float("inf")),
+            ("a remaining percent that is NaN", "/remains",
+             "current_interval_remaining_percent", float("nan"))):
+        pool = "glm" if path == "/limit" else "minimax"
+        shape = json.loads(json.dumps(ZAI_SHAPE if path == "/limit"
+                                      else MINIMAX_SHAPE))
+        entry = (shape["data"]["limits"][0] if path == "/limit"
+                 else shape["model_remains"][0])
+        entry[field] = value
+        env.quota_provider.answer(path, shape)
+        asked = len(env.quota_provider.headers())
+        env.quota_expire()
+        rows, _err, code, _live = reported_quotas(env)
+        if code != 0:
+            failures.append(f"unusable number ({name}): the report failed")
+            continue
+        if len(env.quota_provider.headers()) == asked:
+            failures.append(f"unusable number ({name}): the providers were "
+                            "not asked, so the row is the last run's")
+        row = error_row(rows, pool)
+        if not row or row.get("error") != "bad_response":
+            failures.append(f"unusable number ({name}): {pool} reads "
+                            f"{row!r} rather than a row naming an "
+                            "unreadable answer")
+        # Every case breaks the entry of the 5-hour window.
+        if quota_row(rows, pool, "5h"):
+            failures.append(f"unusable number ({name}): {pool} still draws "
+                            "a bar for the window that had no number")
+    return failures
+
+
+def test_report_quota_unpaired_unit(env: Env) -> list[str]:
+    """A `unit` that is a list names no window, and costs one pool.
+
+    The pair is looked up only when both halves are whole numbers: an
+    unhashable pair raises out of the lookup, and a raise in one pool's
+    shape leaves the next pool unasked and the throttle unwritten.
+    """
+    failures = []
+    hosted_pools(env)
+    shape = json.loads(json.dumps(ZAI_SHAPE))
+    shape["data"]["limits"][1]["unit"] = []
+    env.quota_provider.answer("/limit", shape)
+    env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, _err, code, _live = reported_quotas(env)
+    if code != 0:
+        return [f"unpaired unit: the report failed with {code}"]
+    row = error_row(rows, "glm")
+    if not row or row.get("error") != "unknown_window":
+        failures.append(f"unpaired unit: glm reads {row!r} rather than a row "
+                        "naming an unknown window")
+    asked = dict(env.quota_provider.headers())
+    if "/remains" not in asked:
+        failures.append(f"unpaired unit: MiniMax was not asked: {asked!r}")
+    if quota_row(rows, "minimax", "week") is None:
+        failures.append(f"unpaired unit: the other pool went unposted: "
+                        f"{rows!r}")
+    _rows, _err, code, _live = reported_quotas(env)
+    if code != 0:
+        failures.append("unpaired unit: the second report failed")
+    if len(env.quota_provider.headers()) != 2:
+        failures.append(f"unpaired unit: {len(env.quota_provider.headers())} "
+                        "asks within five minutes of the first")
+    return failures
+
+
+def test_report_quota_drip(env: Env) -> list[str]:
+    """An answer that drips is a timeout, on the run's own clock.
+
+    A timeout set on the socket covers one operation, so a byte every
+    0.2 s never trips a one-second limit; the deadline is taken once, at
+    the start of the request, and the read loop wakes to it.
+    """
+    failures = []
+    hosted_pools(env)
+    env.quota_provider.drip("/limit")
+    env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    started = time.time()
+    rows, _err, code, _live = reported_quotas(
+        env, {**env.quota_env(), "LANE_QUOTA_TIMEOUT": "1"})
+    taken = time.time() - started
+    if code != 0:
+        return [f"quota drip: the report failed with {code}"]
+    if taken > 3.0:
+        failures.append(f"quota drip: the run took {taken:.1f}s under a "
+                        "one-second deadline")
+    row = error_row(rows, "glm")
+    if not row or row.get("error") != "timeout":
+        failures.append(f"quota drip: glm reads {row!r} rather than a row "
+                        "naming a timeout")
+    return failures
+
+
+def test_report_quota_too_much(env: Env) -> list[str]:
+    """An answer past the cap is an unreadable one, read no further.
+
+    The real answers are a few hundred bytes. The cap is what stops a
+    provider sending 64 MiB into a report that runs every minute.
+    """
+    failures = []
+    hosted_pools(env)
+    fat = json.loads(json.dumps(ZAI_SHAPE))
+    fat["data"]["pad"] = "x" * (2 * 1024 * 1024)
+    env.quota_provider.answer("/limit", fat)
+    env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, _err, code, _live = reported_quotas(env)
+    if code != 0:
+        return [f"quota cap: the report failed with {code}"]
+    row = error_row(rows, "glm")
+    if not row or row.get("error") != "bad_response":
+        failures.append(f"quota cap: glm reads {row!r} rather than a row "
+                        "naming an unreadable answer")
+    if quota_row(rows, "minimax", "5h") is None:
+        failures.append("quota cap: the other pool went unreported")
+    return failures
+
+
+def test_report_quota_reports_the_lanes_first(env: Env) -> list[str]:
+    """The providers are asked after every lane has been reported.
+
+    The case asks the record what it says at the moment a provider is
+    asked: the fetch runs after the lease loop, so the state posted is
+    already the one this run read.
+    """
+    failures = []
+    hosted_pools(env)
+    if env.spawn(5).returncode != 0:
+        return ["quota order: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    seen: list = []
+
+    def asked(_path: str) -> None:
+        live = keeper_now(env)
+        seen.append(live[0].get("state") if live else None)
+
+    env.quota_provider.on_call = asked
+    env.quota_provider.answer("/limit", ZAI_SHAPE)
+    env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, _err, code, _live = reported_quotas(env)
+    if code != 0:
+        return [f"quota order: the report failed with {code}"]
+    if not seen:
+        return ["quota order: no provider was asked"]
+    if any(state != "idle" for state in seen):
+        failures.append(f"quota order: at the asking the lease read "
+                        f"{seen!r}, so the providers came first")
+    if quota_row(rows, "glm", "5h") is None:
+        failures.append("quota order: the quota was not posted")
+    return failures
+
+
+def test_report_quota_brackets(env: Env) -> list[str]:
+    """A body that raises on the way in costs one pool, not the run.
+
+    `json.loads` answers a hundred kilobytes of brackets with
+    `RecursionError`, which is no `ValueError`, and a read or a parse
+    that raises is the same bad answer as one that arrived unreadably.
+    """
+    failures = []
+    hosted_pools(env)
+    env.quota_provider.raw("/limit", "[" * 100000)
+    env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, _err, code, _live = reported_quotas(env)
+    if code != 0:
+        return [f"quota brackets: the report failed with {code}"]
+    row = error_row(rows, "glm")
+    if not row or row.get("error") != "bad_response":
+        failures.append(f"quota brackets: glm reads {row!r} rather than a "
+                        "row naming an unreadable answer")
+    asked = dict(env.quota_provider.headers())
+    if "/remains" not in asked:
+        failures.append(f"quota brackets: MiniMax was not asked: {asked!r}")
+    for window in ("5h", "week"):
+        if quota_row(rows, "minimax", window) is None:
+            failures.append(f"quota brackets: minimax {window} did not "
+                            "post beside the pool that failed")
+    return failures
+
+
+def test_config_quota_pool_name(env: Env) -> list[str]:
+    """A pool name past the keeper's bound is refused at load.
+
+    The keeper refuses a post naming it, and a refused post costs every
+    other pool the numbers it came with, so the bound is checked where
+    the operator wrote it.
+    """
+    failures = []
+    long_name = "p" * 65
+    cfg = env.default_config()
+    cfg["pools"][long_name] = 2
+    cfg["quotas"] = {long_name: {
+        "provider": "zai",
+        "env_file": str(key_file(env, "long", "ZAI_PLAN_API_KEY", ZAI_KEY)),
+        "key_var": "ZAI_PLAN_API_KEY"}}
+    env.write_config(cfg)
+    listing = env.run("list")
+    if listing.returncode == 0:
+        failures.append("quota name: a pool of 65 characters was accepted")
+    elif "quota" not in listing.stderr:
+        failures.append(f"quota name: the refusal did not name the setting: "
+                        f"{listing.stderr.strip()!r}")
+    elif "64" not in listing.stderr:
+        failures.append(f"quota name: the refusal did not name the bound: "
+                        f"{listing.stderr.strip()!r}")
+    blank = env.default_config()
+    blank["pools"][""] = 2
+    blank["quotas"] = {"": {
+        "provider": "zai",
+        "env_file": str(key_file(env, "blank", "ZAI_PLAN_API_KEY", ZAI_KEY)),
+        "key_var": "ZAI_PLAN_API_KEY"}}
+    env.write_config(blank)
+    empty = env.run("list")
+    if empty.returncode == 0:
+        failures.append("quota name: a `[quota.\"\"]` table was accepted")
+    elif "quota" not in empty.stderr or "0 characters" not in empty.stderr:
+        failures.append(f"quota name: the empty name was refused without "
+                        f"naming it: {empty.stderr.strip()!r}")
+
+    short = env.default_config()
+    short["pools"]["p" * 64] = 2
+    short["quotas"] = {"p" * 64: {
+        "provider": "zai",
+        "env_file": str(key_file(env, "short", "ZAI_PLAN_API_KEY", ZAI_KEY)),
+        "key_var": "ZAI_PLAN_API_KEY"}}
+    env.write_config(short)
+    exact = env.run("list")
+    if exact.returncode != 0:
+        failures.append(f"quota name: a pool of 64 characters was refused: "
+                        f"{exact.stderr.strip()!r}")
+    return failures
+
+
 def test_ssh_argv(env: Env) -> list[str]:
     """A path with a space reaches the agent host as one argument.
 
@@ -4996,6 +6149,27 @@ CASES = [
     ("report-progress", test_report_progress),
     ("report-log-cursor", test_report_log_cursor),
     ("report-progress-missing", test_report_progress_missing),
+    ("report-quota-windows", test_report_quota_windows),
+    ("report-quota-unknown", test_report_quota_unknown_window),
+    ("report-quota-shape", test_report_quota_bad_shape),
+    ("report-quota-http", test_report_quota_http_error),
+    ("report-quota-timeout", test_report_quota_timeout),
+    ("report-quota-key", test_report_quota_missing_key),
+    ("report-quota-throttled", test_report_quota_throttled),
+    ("report-quota-unconfigured", test_report_quota_unconfigured),
+    ("report-quota-home", test_report_quota_key_stays_home),
+    ("report-quota-escape", test_report_quota_never_stops_the_report),
+    ("report-quota-redirect", test_report_quota_redirect),
+    ("report-quota-short", test_report_quota_short_body),
+    ("report-quota-route", test_report_quota_keeper_without_the_route),
+    ("report-quota-cap", test_report_quota_over_cap),
+    ("report-quota-nan", test_report_quota_unusable_numbers),
+    ("report-quota-unpaired", test_report_quota_unpaired_unit),
+    ("report-quota-drip", test_report_quota_drip),
+    ("report-quota-much", test_report_quota_too_much),
+    ("report-quota-order", test_report_quota_reports_the_lanes_first),
+    ("report-quota-brackets", test_report_quota_brackets),
+    ("config-quota-name", test_config_quota_pool_name),
     ("ssh-argv", test_ssh_argv),
     ("remote-command", test_remote_command_carries_the_socket_dir),
     ("remote-tmux", test_remote_tmux_finds_the_server),

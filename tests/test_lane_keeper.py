@@ -15,6 +15,7 @@ talks to it over loopback with urllib.
 """
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import ssl
@@ -26,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1314,6 +1316,428 @@ def test_fail_after_resume(world: World) -> list[str]:
     return failures
 
 
+# ----- the provider quota ---------------------------------------------------
+
+# What the reporter posts: two windows of one pool, and the row a failed
+# fetch leaves in place of a number.
+QUOTA_ROWS = [
+    {"pool": "minimax", "window": "5h", "used_percent": 41.0,
+     "resets_at": NOW + 3600, "fetched_at": NOW},
+    {"pool": "minimax", "window": "week", "used_percent": 97.5,
+     "resets_at": NOW + 6 * 86400, "fetched_at": NOW},
+]
+
+QUOTA_ERROR = {"pool": "minimax", "error": "http_401", "fetched_at": NOW}
+
+# `json.loads` reads both, and the page cannot render either: the
+# reporter's `json.loads` on a provider answer writes them as easily as
+# a number, and a reporter token may post them directly.
+INF = float("inf")
+NAN = float("nan")
+
+
+def post_quota(world: World, snapshots: list,
+               token: str | None = None) -> tuple[int, str]:
+    """What the reporter posts, and the answer."""
+    return world.call("/api/quota", token=token or TOKENS["reporter"],
+                      method="POST", body={"snapshots": snapshots})
+
+
+def quota_of(world: World) -> list[dict]:
+    """The rows the keeper answers with."""
+    status, answer = world.call("/api/now", token=TOKENS["reader"])
+    if status != 200:
+        return []
+    return list(json.loads(answer).get("quotas") or [])
+
+
+class OneAnswer:
+    """A provider that answers every request with one body.
+
+    The case that runs the reporter's own fetch needs a socket to answer,
+    and the real endpoint is never asked.
+    """
+
+    def __init__(self, body: object):
+        class Serve(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a: object, **_k: object) -> None:
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802 -- http.server contract
+                raw = json.dumps(body).encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Serve)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def reporter_rows(tmp: Path, answer: object) -> list[dict]:
+    """The rows the reporter's own fetch posts for one z.AI answer.
+
+    The reporter's normalization and the keeper's validator are two files
+    no other case puts together, and a disagreement between them costs
+    every pool in the post.
+    """
+    plan = tmp / "plan.env"
+    plan.write_text('ZAI_PLAN_API_KEY="test-key-zai-plan-window"\n')
+    provider = OneAnswer(answer)
+    saved = os.environ.get("LANE_QUOTA_ZAI_URL")
+    os.environ["LANE_QUOTA_ZAI_URL"] = f"{provider.url}/limit"
+    try:
+        return lane.fetch_quota(
+            lane.Quota("glm", "zai", plan, "ZAI_PLAN_API_KEY"), time.time())
+    finally:
+        if saved is None:
+            os.environ.pop("LANE_QUOTA_ZAI_URL", None)
+        else:
+            os.environ["LANE_QUOTA_ZAI_URL"] = saved
+        provider.close()
+
+
+def test_quota_reporter_round_trip(world: World) -> list[str]:
+    """The rows the reporter really posts pass the keeper's validator.
+
+    A z.AI answer with one pair off the table and one malformed entry
+    normalizes to two error rows for one pool, which is one more than the
+    table keys: the keeper's 400 then costs the other pool its numbers.
+    """
+    failures = []
+    body = {"code": 0, "data": {"level": "Pro", "limits": [
+        {"type": "CREDIT_LIMIT", "unit": 3, "number": 5, "percentage": 78.0,
+         "nextResetTime": 1_770_000_000_000},
+        {"type": "CREDIT_LIMIT", "unit": 9, "number": 2, "percentage": 50.0,
+         "nextResetTime": 1_770_100_000_000},
+        {"type": "CREDIT_LIMIT", "unit": 6, "number": 1,
+         "percentage": "most", "nextResetTime": 1_770_200_000_000}]}}
+    rows = reporter_rows(world.tmp, body)
+    if len(rows) != 2:
+        failures.append(f"round trip: the reporter posts {rows!r} rather "
+                        "than a window row and one error row")
+    status, answer = post_quota(world, rows + [
+        {"pool": "minimax", "window": "week", "used_percent": 10.0,
+         "resets_at": NOW + 86400, "fetched_at": NOW}])
+    if status != 200:
+        return [f"round trip: the post answered {status}: {answer[:160]!r}"]
+    kept = quota_of(world)
+    errors = [row for row in kept if row.get("error")]
+    if len(errors) != 1 or errors[0].get("pool") != "glm":
+        failures.append(f"round trip: {errors!r} rather than one error row "
+                        "for glm")
+    if len(kept) != 3:
+        failures.append(f"round trip: the keeper holds {kept!r} rather than "
+                        "the 5h row, one error row and the other pool")
+    if not any(row.get("pool") == "glm" and row.get("window") == "5h"
+               for row in kept):
+        failures.append(f"round trip: no 5h row beside the error: {kept!r}")
+    return failures
+
+
+def test_keeper_file_layout(world: World) -> list[str]:
+    """The keeper's two library files import with nothing else on the path.
+
+    The installer ships `lane_keeper.py` and `lane.py` as a pair, and a
+    module-level import of a third file under `lib/` is a
+    `ModuleNotFoundError` on the keeper's first start.
+    """
+    failures = []
+    layout = world.tmp / "layout"
+    layout.mkdir()
+    for name in ("lane.py", "lane_keeper.py"):
+        shutil.copy(REPO_ROOT / "lib" / name, layout / name)
+    probe = ("import lane, lane_keeper;"
+             " print('imported', lane.read_env.__name__,"
+             " lane_keeper.REPORTER)")
+    answer = subprocess.run([sys.executable, "-E", "-c", probe],
+                            cwd=str(layout), capture_output=True, text=True,
+                            env={"PATH": "/usr/bin:/bin",
+                                 "HOME": str(world.tmp)})
+    if answer.returncode != 0:
+        failures.append(f"keeper layout: the pair did not import on its "
+                        f"own: {answer.stderr.strip()[:300]!r}")
+    if "imported read_env reporter" not in answer.stdout:
+        failures.append(f"keeper layout: the probe said {answer.stdout!r}")
+    return failures
+
+
+def test_quota_snapshot(world: World) -> list[str]:
+    """The keeper holds the latest snapshot per pool.
+
+    A pool's rows are replaced together, so a failed fetch costs the
+    numbers it could not read: an error row and last hour's number, side
+    by side, would read as two plans.
+    """
+    failures = []
+    status, answer = post_quota(world, QUOTA_ROWS)
+    if status != 200:
+        failures.append(f"quota: a valid snapshot answered {status}: "
+                        f"{answer[:160]!r}")
+    rows = quota_of(world)
+    if len(rows) != 2:
+        failures.append(f"quota: the keeper holds {rows!r}, not two rows")
+    for want in QUOTA_ROWS:
+        got = next((row for row in rows
+                    if row.get("window") == want["window"]), None)
+        if got != want:
+            failures.append(f"quota: {want['window']} reads {got!r}, not "
+                            f"{want!r}")
+
+    # A second fetch naming another pool leaves the first alone.
+    status, answer = post_quota(world, [{"pool": "glm", "window": "week",
+                                           "used_percent": 10.0,
+                                           "resets_at": NOW + 86400,
+                                           "fetched_at": NOW}])
+    if status != 200:
+        failures.append(f"quota: the second snapshot answered {status}")
+    rows = quota_of(world)
+    if len(rows) != 3:
+        failures.append(f"quota: a pool the post did not name was replaced: "
+                        f"{rows!r}")
+
+    # An error row replaces its pool's numbers, whole.
+    status, answer = post_quota(world, [QUOTA_ERROR])
+    if status != 200:
+        failures.append(f"quota: the error row answered {status}: "
+                        f"{answer[:160]!r}")
+    kept = [row for row in quota_of(world) if row.get("pool") == "minimax"]
+    if kept != [QUOTA_ERROR]:
+        failures.append(f"quota: minimax reads {kept!r} rather than the "
+                        "error row alone")
+
+    # An empty post names no pool, so it replaces nothing.
+    status, answer = post_quota(world, [])
+    if status != 200 or len(quota_of(world)) != 2:
+        failures.append(f"quota: an empty post answered {status} and left "
+                        f"{quota_of(world)!r}")
+    return failures
+
+
+def test_quota_refusal(world: World) -> list[str]:
+    """A snapshot the keeper cannot read is refused, and says which field.
+
+    The page draws a bar from `used_percent` and ages a row by
+    `fetched_at`, so a value of another type is a bar nobody can be
+    trusted to read.
+    """
+    failures = []
+    good = dict(QUOTA_ROWS[0])
+    for name, snapshot in (
+            ("no pool", {k: v for k, v in good.items() if k != "pool"}),
+            ("a pool that is not a name",
+             {**good, "pool": 7}),
+            ("a pool too long", {**good, "pool": "p" * 65}),
+            ("no fetched_at", {k: v for k, v in good.items()
+                               if k != "fetched_at"}),
+            ("a fetched_at that is a string",
+             {**good, "fetched_at": "five minutes ago"}),
+            ("a negative fetched_at", {**good, "fetched_at": -1}),
+            ("no window and no error",
+             {k: v for k, v in good.items() if k != "window"}),
+            ("a window nobody mapped", {**good, "window": "monthly"}),
+            ("no used_percent", {k: v for k, v in good.items()
+                                 if k != "used_percent"}),
+            ("a percent above 100", {**good, "used_percent": 100.5}),
+            ("a percent below zero", {**good, "used_percent": -0.5}),
+            ("a percent that is a string", {**good, "used_percent": "41"}),
+            ("no resets_at", {k: v for k, v in good.items()
+                              if k != "resets_at"}),
+            ("a reset time of Infinity", {**good, "resets_at": INF}),
+            ("a reset time that is NaN", {**good, "resets_at": NAN}),
+            ("a reset time past the calendar",
+             {**good, "resets_at": 1e18}),
+            ("a fetched_at of Infinity", {**good, "fetched_at": INF}),
+            ("a fetched_at that is NaN", {**good, "fetched_at": NAN}),
+            ("a fetched_at past the calendar", {**good, "fetched_at": 1e18}),
+            ("a percent that is NaN", {**good, "used_percent": NAN}),
+            # A whole number this large converts to no float: both
+            # `math.isfinite` and `float` raise, and 500 is the answer.
+            ("a reset time of four hundred digits",
+             {**good, "resets_at": 10 ** 400}),
+            ("an error with a window",
+             {"pool": "glm", "error": "timeout", "window": "5h",
+              "fetched_at": NOW}),
+            ("an error that is a sentence",
+             {"pool": "glm", "error": "the key was refused",
+              "fetched_at": NOW}),
+            ("a snapshot that is not an object", "minimax 41%")):
+        status, answer = post_quota(world, [snapshot])
+        if status != 400:
+            failures.append(f"quota refusal ({name}): answered {status}, not "
+                            f"400: {answer[:120]!r}")
+        elif "quota" not in answer:
+            failures.append(f"quota refusal ({name}): refused without naming "
+                            f"the field: {answer[:120]!r}")
+        # The page renders what the record holds, and an unrenderable
+        # time that reached it would take the dashboard down for every
+        # reader, not just the one that posted it.
+        rendered, _body = world.call("/", token=TOKENS["reader"])
+        if rendered != 200:
+            failures.append(f"quota refusal ({name}): GET / answered "
+                            f"{rendered} after the refused post")
+    for name, body in (("snapshots that is not a list",
+                        {"snapshots": {"pool": "minimax"}}),
+                       ("no snapshots at all", {})):
+        status, answer = world.call("/api/quota", token=TOKENS["reporter"],
+                                    method="POST", body=body)
+        if status != 400:
+            failures.append(f"quota refusal ({name}): answered {status}, not "
+                            "400")
+    # A window named twice is two rows for one bar, and the page has
+    # nothing to say about which one to read.
+    status, answer = post_quota(world, [good, dict(good)])
+    if status != 400:
+        failures.append(f"quota refusal (a window named twice): answered "
+                        f"{status}, not 400")
+    if quota_of(world):
+        failures.append("quota refusal: a refused snapshot reached the record")
+    return failures
+
+
+def test_quota_role(world: World) -> list[str]:
+    """A reporter may post the quota, and nothing else new.
+
+    The quota is the second thing only the agent host can read, so it is
+    the second thing a reporter is allowed to write. Every path near it --
+    a lease by its id, a quota by a pool -- stays shut.
+    """
+    failures = []
+    status, answer = post_quota(world, QUOTA_ROWS)
+    if status != 200:
+        failures.append(f"quota role: the reporter's post answered {status}: "
+                        f"{answer[:120]!r}")
+    for path in ("/api/lease/1", "/api/lease/1/release", "/api/quota/minimax",
+                 "/api/quota/1/state", "/api/claim", "/api/promote"):
+        status, answer = world.call(path, token=TOKENS["reporter"],
+                                    method="POST", body={"snapshots": []})
+        if status != 403:
+            failures.append(f"quota role: POST {path} answered {status}, not "
+                            f"403: {answer[:120]!r}")
+    status, answer = post_quota(world, QUOTA_ROWS, token=TOKENS["reader"])
+    if status != 403:
+        failures.append(f"quota role: a reader's post answered {status}, not "
+                        "403")
+    status, answer = world.call("/api/quota", token=None, method="POST",
+                                body={"snapshots": []})
+    if status != 401:
+        failures.append(f"quota role: an untokened post answered {status}, "
+                        "not 401")
+    return failures
+
+
+def test_quota_dashboard(world: World) -> list[str]:
+    """The page shows each pool's windows, and what it cannot show.
+
+    A fresh row is a bar of the pool bar's own colours, a stale row says
+    when it stopped being read, and a failed fetch says its key. A pool
+    with no rows is a pool nobody configured, and it shows none.
+    """
+    failures = []
+    # Two more pools: one with a window and a failed fetch, one with a
+    # stale row. The pool the case names nothing for keeps its bar and
+    # draws no row under it.
+    world.keeper.settings = replace(
+        world.settings,
+        pools={**world.settings.pools, "glm": 2, "logan": 2, "deep": 2})
+    world.now = NOW
+    row_class = 'class="pool quota"'
+    fresh = {"pool": "minimax", "window": "5h", "used_percent": 41.0,
+             "resets_at": NOW + 3600, "fetched_at": NOW}
+    high = {"pool": "minimax", "window": "week", "used_percent": 97.5,
+            "resets_at": NOW + 6 * 86400, "fetched_at": NOW}
+    full = {"pool": "glm", "window": "week", "used_percent": 100.0,
+            "resets_at": NOW + 60, "fetched_at": NOW}
+    failed = {"pool": "glm", "error": "no_key", "fetched_at": NOW}
+    stale = {"pool": "logan", "window": "5h", "used_percent": 20.0,
+             "resets_at": NOW + 3600, "fetched_at": NOW - 901}
+    # A pool whose only row is an error from twenty minutes ago: a
+    # reporter that died leaves its last failure behind, and an error row
+    # is a snapshot like any other.
+    old_error = {"pool": "deep", "error": "timeout", "fetched_at": NOW - 1200}
+    # A window that rounded up to 100 would be called full by a plan that
+    # still has a tenth of itself left.
+    near = {"pool": "logan", "window": "week", "used_percent": 99.7,
+            "resets_at": NOW + 6 * 86400, "fetched_at": NOW}
+    status, answer = post_quota(world, [fresh, high, full, failed, stale,
+                                          near, old_error])
+    if status != 200:
+        return [f"quota page: the post answered {status}: {answer[:160]!r}"]
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"quota page: GET / answered {status}"]
+    now = now_of(page)
+    if row_class not in now:
+        return [f"quota page: the page draws no quota row: {now[:200]!r}"]
+    reset = time.strftime("%a %H:%M", time.localtime(fresh["resets_at"]))
+    if f"41% resets {reset}" not in now:
+        failures.append("quota page: the fresh row names neither its percent "
+                        f"nor its reset: {now[:400]!r}")
+    if 'width:41%' not in now or 'class="fill"' not in now:
+        failures.append("quota page: the fresh row draws no bar of its own")
+    if 'fill-high' not in now:
+        failures.append("quota page: a 97.5% window wears no high colour")
+    if 'fill-full' not in now:
+        failures.append("quota page: a 100% window wears no full colour")
+    since = time.strftime("%H:%M", time.localtime(stale["fetched_at"]))
+    if f"stale since {since}" not in now:
+        failures.append(f"quota page: a row {NOW - stale['fetched_at']:,.0f}s "
+                        "old is drawn as a fresh one")
+    if "no_key" not in now:
+        failures.append("quota page: a failed fetch shows no key")
+    aged = time.strftime("%H:%M", time.localtime(old_error["fetched_at"]))
+    if f"stale since {aged} timeout" not in now:
+        failures.append("quota page: an error row from twenty minutes ago "
+                        "reads as current")
+    for line in now.split("<div " + row_class + ">")[1:]:
+        line = line.split("</div>")[0]
+        if ("stale since" in line or "no_key" in line) \
+                and 'class="bar"' in line:
+            failures.append(f"quota page: a row with no number draws a bar "
+                            f"anyway: {line[:160]!r}")
+    if "99%" not in now or "100% resets" not in now:
+        failures.append(f"quota page: a window at 99.7 is not floored to 99 "
+                        "while the one at 100 still reads 100")
+    drawn = now.count(row_class)
+    if drawn != 7:
+        failures.append(f"quota page: {drawn} quota rows drawn, not seven")
+    # The pool the settings define and no fetch named is a pool with no
+    # quota, not a pool with an empty one.
+    if "glm" not in now or "minimax" not in now:
+        failures.append("quota page: a pool bar is gone")
+    return failures
+
+
+def test_quota_dashboard_unconfigured(world: World) -> list[str]:
+    """A pool with no quota rows draws no row."""
+    failures = []
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"quota unconfigured: GET / answered {status}"]
+    if 'class="pool quota"' in page:
+        failures.append("quota unconfigured: the page draws a quota row for "
+                        "nothing")
+    if "minimax" not in page:
+        failures.append("quota unconfigured: the pool bar is gone")
+    return failures
+
+
 CASES = [
     ("no-token", test_no_token, 1),
     ("reader", test_reader, 1),
@@ -1341,6 +1765,13 @@ CASES = [
     ("impossible-request", test_impossible_request, 2),
     ("fail-with-lease", test_fail_takes_the_lease_with_it, 1),
     ("fail-after-resume", test_fail_after_resume, 1),
+    ("quota-snapshot", test_quota_snapshot, 1),
+    ("quota-round-trip", test_quota_reporter_round_trip, 1),
+    ("keeper-layout", test_keeper_file_layout, 1),
+    ("quota-refusal", test_quota_refusal, 1),
+    ("quota-role", test_quota_role, 1),
+    ("quota-dashboard", test_quota_dashboard, 1),
+    ("quota-unconfigured", test_quota_dashboard_unconfigured, 1),
 ]
 
 

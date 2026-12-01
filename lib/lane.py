@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
+import math
 import os
 import re
 import shlex
@@ -396,6 +398,14 @@ class KeeperClient:
         """Take a request out of the queue."""
         return self._call("POST", f"/api/queue/{request_id}/dequeue", {})
 
+    def quota(self, snapshots: list[dict]) -> dict:
+        """Say what the providers' quota windows show.
+
+        The snapshot is the normalized number and nothing else: the
+        keeper holds no plan key and is never given one to hold.
+        """
+        return self._call("POST", "/api/quota", {"snapshots": snapshots})
+
 
 # ----- the side effects ----------------------------------------------------
 
@@ -504,6 +514,29 @@ class Local:
         return run(argv)
 
 
+# ----- the env file --------------------------------------------------------
+
+def read_env(path: Path) -> dict:
+    """Parse an env file: last assignment wins, comments are absent. A
+    missing file reads as an empty one.
+
+    The keeper ships two library files, so the shared reader lives in
+    this one; `bin/bakeoff-proxy` imports it.
+    """
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw in path.read_text(errors="replace").split("\n"):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$",
+                         line)
+        if match:
+            values[match.group(1)] = match.group(2).strip().strip("'\"")
+    return values
+
+
 # ----- settings ------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -535,6 +568,16 @@ class Repo:
 
 
 @dataclass(frozen=True)
+class Quota:
+    """Where one pool's provider quota is read from, and how."""
+
+    pool: str
+    provider: str
+    env_file: Path
+    key_var: str
+
+
+@dataclass(frozen=True)
 class Config:
     """The operator's settings, read once and refused on anything missing."""
 
@@ -547,6 +590,7 @@ class Config:
     profiles: dict[str, Profile]
     harnesses: dict[str, Harness]
     repos: dict[str, Repo]
+    quotas: dict[str, Quota]
     keeper_url: str
     keeper_token: str
     agent_host: str | None
@@ -684,6 +728,7 @@ def load_config(path: Path | None = None) -> Config:
 
     pools = parse_pools(raw, path)
     profiles = parse_profiles(raw, path, pools)
+    quotas = parse_quotas(raw, path, pools)
 
     harnesses = {}
     for name, body in section(raw, "harnesses", path).items():
@@ -737,6 +782,7 @@ def load_config(path: Path | None = None) -> Config:
         profiles=profiles,
         harnesses=harnesses,
         repos=repos,
+        quotas=quotas,
         keeper_url=url,
         keeper_token=token,
         agent_host=host,
@@ -801,6 +847,58 @@ def parse_profiles(raw: dict, path: Path,
         profiles[name] = Profile(name, pool, cost, model, window)
     return profiles
 
+
+# The providers whose quota the reporter knows how to read. Each one
+# names a shape to normalize, so the settings are read against a table.
+QUOTA_PROVIDERS = ("zai", "minimax")
+
+# A pool name has to be non-empty and at most this long. The keeper holds
+# the same bound in `lib/lane_keeper.py`: it refuses a post naming a pool
+# outside it, and that costs every other pool.
+QUOTA_POOL_CHARS = 64
+
+# What an environment variable may be called: the name goes to the env
+# file's reader, so anything else is a name nothing would have written.
+QUOTA_KEY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def parse_quotas(raw: dict, path: Path,
+                 pools: dict[str, int]) -> dict[str, Quota]:
+    """The `[quota.<pool>]` tables: what caps each pool's provider.
+
+    Only a pool with a table is metered. The key is read from the env file
+    named here, on this host: the keeper is given the numbers.
+    """
+    quotas = {}
+    for name, body in section(raw, "quota", path).items():
+        if not isinstance(body, dict):
+            raise Refusal("quota", f"quota for pool {name} is not a table")
+        provider = body.get("provider")
+        if provider not in QUOTA_PROVIDERS:
+            raise Refusal("quota",
+                          f"[quota.{name}] provider {provider!r} is none of "
+                          f"{', '.join(QUOTA_PROVIDERS)}")
+        if name not in pools:
+            raise Refusal("quota",
+                          f"[quota.{name}] names no pool {path} defines")
+        if not name or len(name) > QUOTA_POOL_CHARS:
+            raise Refusal("quota",
+                          f"[quota.{name}] names a pool of {len(name)} "
+                          f"characters, and the keeper takes 1 to "
+                          f"{QUOTA_POOL_CHARS}")
+        env_file = body.get("env_file")
+        if not isinstance(env_file, str) or not env_file:
+            raise Refusal("quota", f"[quota.{name}] names no env_file")
+        key_var = body.get("key_var")
+        if not isinstance(key_var, str) \
+                or not QUOTA_KEY_NAME.fullmatch(key_var):
+            raise Refusal("quota",
+                          f"[quota.{name}] key_var {key_var!r} is not an "
+                          "environment variable name")
+        quotas[name] = Quota(name, provider, Path(env_file).expanduser(),
+                             key_var)
+    return quotas
+
 # ----- the database --------------------------------------------------------
 
 SCHEMA = """
@@ -856,6 +954,19 @@ CREATE TABLE IF NOT EXISTS queue (
     updated_at REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS queue_by_pool ON queue(pool, state, id);
+
+-- What the reporter read from each provider's quota windows, the latest
+-- snapshot per pool and window. An error row carries no window: the
+-- fetch that failed knows the pool and why, which is all the page has.
+CREATE TABLE IF NOT EXISTS quota (
+    pool TEXT NOT NULL,
+    window TEXT NOT NULL,
+    used_percent REAL,
+    resets_at REAL,
+    fetched_at REAL NOT NULL,
+    error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (pool, window)
+);
 """
 
 
@@ -3009,6 +3120,13 @@ def _epoch(stamp: object) -> float | None:
         return None
 
 
+def report_state_dir() -> Path:
+    """Where the reporter keeps what only it knows between runs."""
+    base = os.path.expanduser(os.environ.get("XDG_STATE_HOME")
+                              or "~/.local/state")
+    return Path(base).expanduser() / "agent-tools" / "lane-report"
+
+
 def _cursor_path(log: Path) -> Path:
     """The file that holds the reporter's place in one session log.
 
@@ -3016,10 +3134,7 @@ def _cursor_path(log: Path) -> Path:
     never share a cursor, and a path cannot be a file name.
     """
     digest = hashlib.sha256(str(log).encode("utf-8")).hexdigest()[:16]
-    base = os.path.expanduser(os.environ.get("XDG_STATE_HOME")
-                              or "~/.local/state")
-    return Path(base).expanduser() / "agent-tools" / "lane-report" / (
-        f"{digest}.json")
+    return report_state_dir() / f"{digest}.json"
 
 
 def _read_cursor(path: Path) -> dict:
@@ -3243,11 +3358,396 @@ def lease_progress(runner: Local, lease: dict, cfg: Config,
     return stats
 
 
+# ----- the quota a provider puts on a pool ---------------------------------
+
+# A hosted pool has a second cap besides its own size: the provider's
+# plan. When a plan window runs out every lane on that provider fails
+# mid-round, and a bar reading "2 of 4" says nothing about it.
+
+# How often the reporter asks. The windows run for hours, and a plan
+# that ran out stays out.
+QUOTA_FETCH_SECONDS = 300.0
+
+# How long a provider has to answer, the whole request counted: a
+# per-operation timeout lets a drip of a byte every nine seconds run on.
+QUOTA_TIMEOUT = 10.0
+
+# How much of an answer is read. The real answers are a few hundred
+# bytes, and a provider that sends 64 MiB of them is answering something
+# else.
+QUOTA_MAX_BYTES = 1024 * 1024
+
+# The latest reset the keeper takes, in the milliseconds the providers
+# count in. Checked here too: a row the keeper refuses costs every other
+# pool in the post, and a wild time is one pool's bad answer.
+QUOTA_TIME_MAX_MS = 4_102_444_800_000.0
+
+# The bytes taken per read of an answer.
+QUOTA_READ_BYTES = 65536
+
+# The endpoints, each with the environment's override beside it, so a
+# test can serve the shape itself.
+QUOTA_URLS = {
+    "zai": ("https://api.z.ai/api/monitor/usage/quota/limit",
+            "LANE_QUOTA_ZAI_URL"),
+    "minimax": ("https://api.minimax.io/v1/token_plan/remains",
+                "LANE_QUOTA_MINIMAX_URL"),
+}
+
+# The windows a plan is measured over.
+WINDOW_SHORT = "5h"
+WINDOW_WEEK = "week"
+
+# z.AI names its windows by a `(unit, number)` pair and documents
+# neither. A pair off this table is an unknown window: `nextResetTime`
+# marks when a window rolls over, and only the pair says how long it is.
+ZAI_WINDOWS = {(3, 5): WINDOW_SHORT, (6, 1): WINDOW_WEEK}
+
+# The MiniMax entry the text models' quota is reported under: the plan's
+# own total. The per-model entries ride beside it.
+MINIMAX_GENERAL = "general"
+
+# What a row carries when the fetch gave no number. Each key names what
+# to change: the row goes to the keeper and onto a page, so it stays a
+# key.
+QUOTA_NO_ENV_FILE = "no_env_file"
+QUOTA_NO_KEY = "no_key"
+QUOTA_NO_GENERAL = "no_general_entry"
+QUOTA_TIMED_OUT = "timeout"
+QUOTA_UNREACHABLE = "unreachable"
+QUOTA_BAD_RESPONSE = "bad_response"
+QUOTA_UNKNOWN_WINDOW = "unknown_window"
+
+
+def quota_timeout() -> float:
+    """How long a provider has to answer."""
+    raw = os.environ.get("LANE_QUOTA_TIMEOUT")
+    if raw is None:
+        return QUOTA_TIMEOUT
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return QUOTA_TIMEOUT
+
+
+def quota_key(quota: Quota) -> str:
+    """The plan key, or a refusal naming what is missing.
+
+    The key never reaches the refusal's detail: a refusal is printed.
+    """
+    if not quota.env_file.is_file():
+        raise Refusal(QUOTA_NO_ENV_FILE, f"{quota.env_file} does not exist")
+    try:
+        values = read_env(quota.env_file)
+    except OSError as exc:
+        raise Refusal(QUOTA_NO_ENV_FILE, f"{quota.env_file}: {exc}") from exc
+    key = values.get(quota.key_var, "").strip()
+    if not key:
+        raise Refusal(QUOTA_NO_KEY,
+                      f"{quota.env_file} sets no {quota.key_var}")
+    return key
+
+
+def quota_authorization(provider: str, key: str) -> str:
+    """The header value the provider expects the key in."""
+    return key if provider == "zai" else f"Bearer {key}"
+
+
+# `redirect_request` copies the caller's headers, `Authorization`
+# included, to whatever host the redirect names, onto `http://` from
+# `https://` as readily as to a peer.
+class _DecliningRedirects(urllib.request.HTTPRedirectHandler):
+    """An opener that reads a 3xx as the answer, so the plan key makes
+    one trip and the row reads `http_302`.
+    """
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+QUOTA_OPENER = urllib.request.build_opener(_DecliningRedirects)
+
+
+def _promised(answer) -> int:
+    """How many bytes the answer says it has, or 0 for no promise."""
+    headers = getattr(answer, "headers", None)
+    raw = headers.get("Content-Length") if headers is not None else None
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _read_answer(answer, deadline: float) -> tuple[str | None, str | None]:
+    """The body of an answer, read in chunks, or the error key.
+
+    The deadline covers the whole read: one read is one socket operation,
+    and a drip of a byte never trips it.
+    """
+    # `read1` returns what has arrived; `read(n)` waits for n bytes, and
+    # a drip would keep this loop asleep between the arrivals.
+    take = getattr(answer, "read1", None) or answer.read
+    chunks: list[bytes] = []
+    promised = _promised(answer)
+    size = 0
+    while True:
+        if time.monotonic() >= deadline:
+            return None, QUOTA_TIMED_OUT
+        try:
+            part = take(QUOTA_READ_BYTES)
+        except TimeoutError:
+            return None, QUOTA_TIMED_OUT
+        if not part:
+            if size < promised:
+                return None, QUOTA_BAD_RESPONSE
+            break
+        size += len(part)
+        if size > QUOTA_MAX_BYTES:
+            return None, QUOTA_BAD_RESPONSE
+        chunks.append(part)
+    return b"".join(chunks).decode("utf-8", "replace"), None
+
+
+def _quota_answer(url: str, authorization: str,
+                  timeout: float) -> tuple[object, str | None]:
+    """The provider's JSON, or the error key for why it is missing.
+
+    Only the status of an HTTP error is kept, and the answer is closed
+    unread: a body may name the account the key buys.
+    """
+    request = urllib.request.Request(url)
+    request.add_header("Authorization", authorization)
+    deadline = time.monotonic() + timeout
+    try:
+        with QUOTA_OPENER.open(request, timeout=timeout) as answer:
+            raw, error = _read_answer(answer, deadline)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return None, f"http_{exc.code}"
+    except http.client.HTTPException:
+        # A short body or a broken status line: the answer arrived and
+        # said nothing usable, and only this pool loses the row.
+        return None, QUOTA_BAD_RESPONSE
+    except urllib.error.URLError as exc:
+        return None, (QUOTA_TIMED_OUT
+                      if isinstance(exc.reason, TimeoutError)
+                      else QUOTA_UNREACHABLE)
+    except TimeoutError:
+        return None, QUOTA_TIMED_OUT
+    except OSError:
+        return None, QUOTA_UNREACHABLE
+    if error:
+        return None, error
+    try:
+        return json.loads(raw), None
+    except ValueError:
+        return None, QUOTA_BAD_RESPONSE
+
+
+def _quota_row(pool: str, window: str, used_percent: float,
+               resets_at: float, moment: float) -> dict:
+    """One window, as the keeper takes it."""
+    return {"pool": pool, "window": window, "used_percent": used_percent,
+            "resets_at": resets_at, "fetched_at": moment}
+
+
+def _quota_failure(pool: str, error: str, moment: float) -> dict:
+    """One pool whose fetch gave no number."""
+    return {"pool": pool, "error": error, "fetched_at": moment}
+
+
+def _used_percent(value: object) -> float | None:
+    """A percent the page may draw.
+
+    A plan past its cap clamps to 100. A negative value or a non-number
+    gives nothing to draw, and `min` answers 100.0 for a NaN.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not isinstance(value, int) and not math.isfinite(value):
+        return None
+    if value < 0:
+        return None
+    if value >= 100:
+        # Whole numbers are compared as they are: `float()` raises past
+        # the largest float, and a plan that far past its cap is full.
+        return 100.0
+    return float(value)
+
+
+def _epoch_seconds(value: object) -> float | None:
+    """A timestamp both providers send in milliseconds.
+
+    Not finite is no timestamp: `json.loads` reads `Infinity` and `NaN`,
+    and a row carrying either is one the page cannot render.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not isinstance(value, int) and not math.isfinite(value):
+        return None
+    if not 0 <= value <= QUOTA_TIME_MAX_MS:
+        return None
+    return float(value) / 1000.0
+
+
+def _zai_pair(entry: object) -> tuple[object, object] | None:
+    """The `(unit, number)` pair of one entry, when both halves are whole.
+
+    An unhashable pair would raise out of the lookup, and either way the
+    entry names no window.
+    """
+    if not isinstance(entry, dict):
+        return None
+    unit, number = entry.get("unit"), entry.get("number")
+    if isinstance(unit, bool) or isinstance(number, bool):
+        return None
+    if not isinstance(unit, int) or not isinstance(number, int):
+        return None
+    return (unit, number)
+
+
+def zai_windows(payload: object, pool: str, moment: float) -> list[dict]:
+    """The windows z.AI names, normalized."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    limits = data.get("limits") if isinstance(data, dict) else None
+    if not isinstance(limits, list):
+        return [_quota_failure(pool, QUOTA_BAD_RESPONSE, moment)]
+    rows = []
+    for entry in limits:
+        pair = _zai_pair(entry)
+        window = ZAI_WINDOWS.get(pair)
+        if window is None:
+            rows.append(_quota_failure(pool, QUOTA_UNKNOWN_WINDOW, moment))
+            continue
+        used = _used_percent(entry.get("percentage"))
+        resets = _epoch_seconds(entry.get("nextResetTime"))
+        if used is None or resets is None:
+            rows.append(_quota_failure(pool, QUOTA_BAD_RESPONSE, moment))
+            continue
+        rows.append(_quota_row(pool, window, used, resets, moment))
+    return rows
+
+
+def minimax_windows(payload: object, pool: str,
+                    moment: float) -> list[dict]:
+    """The plan's two windows, from MiniMax's `general` entry.
+
+    MiniMax reports what is left; the bar shows what is used.
+    """
+    entries = payload.get("model_remains") if isinstance(payload, dict) \
+        else None
+    if not isinstance(entries, list):
+        return [_quota_failure(pool, QUOTA_BAD_RESPONSE, moment)]
+    entry = next((row for row in entries
+                  if isinstance(row, dict)
+                  and row.get("model_name") == MINIMAX_GENERAL), None)
+    if entry is None:
+        return [_quota_failure(pool, QUOTA_NO_GENERAL, moment)]
+    rows = []
+    for window, remaining_key, end_key in (
+            (WINDOW_SHORT, "current_interval_remaining_percent", "end_time"),
+            (WINDOW_WEEK, "current_weekly_remaining_percent",
+             "weekly_end_time")):
+        remaining = entry.get(remaining_key)
+        used = None
+        if not isinstance(remaining, bool) \
+                and isinstance(remaining, (int, float)):
+            used = _used_percent(100.0 - float(remaining))
+        resets = _epoch_seconds(entry.get(end_key))
+        if used is None or resets is None:
+            rows.append(_quota_failure(pool, QUOTA_BAD_RESPONSE, moment))
+            continue
+        rows.append(_quota_row(pool, window, used, resets, moment))
+    return rows
+
+
+def _one_row_per_window(rows: list[dict]) -> list[dict]:
+    """The rows, each window named once and one error row per pool.
+
+    A second error row for one pool would make the keeper refuse the post
+    and cost every other pool its numbers.
+    """
+    kept, seen = [], set()
+    for row in rows:
+        mark = row.get("window") or "error"
+        if mark in seen:
+            continue
+        seen.add(mark)
+        kept.append(row)
+    return kept
+
+
+def fetch_quota(quota: Quota, moment: float) -> list[dict]:
+    """One pool's quota rows. Whatever the provider does, a row comes
+    back.
+    """
+    try:
+        key = quota_key(quota)
+    except Refusal as exc:
+        return [_quota_failure(quota.pool, exc.key, moment)]
+    url, override = QUOTA_URLS[quota.provider]
+    # The asking and the reading of it are under one catch: a body that
+    # raises on the way in -- `json.loads` reaches RecursionError on a
+    # hundred kilobytes of brackets -- is this pool's bad answer.
+    try:
+        payload, error = _quota_answer(os.environ.get(override) or url,
+                                       quota_authorization(quota.provider,
+                                                           key),
+                                       quota_timeout())
+        if error:
+            return [_quota_failure(quota.pool, error, moment)]
+        windows = (zai_windows(payload, quota.pool, moment)
+                   if quota.provider == "zai"
+                   else minimax_windows(payload, quota.pool, moment))
+        return _one_row_per_window(windows)
+    except Exception:  # noqa: BLE001 -- one pool's answer costs one pool
+        return [_quota_failure(quota.pool, QUOTA_BAD_RESPONSE, moment)]
+
+
+def quota_state_path() -> Path:
+    """The file that says when the providers were last asked."""
+    return report_state_dir() / "quota.json"
+
+
+def quota_fetch_due(moment: float) -> bool:
+    """Whether the providers are due to be asked.
+
+    The report runs every minute and a plan's windows are hours wide.
+    """
+    last = _read_cursor(quota_state_path()).get("fetched_at")
+    if isinstance(last, bool) or not isinstance(last, (int, float)):
+        return True
+    return moment - last >= QUOTA_FETCH_SECONDS
+
+
+def report_quotas(client: KeeperClient, cfg: Config, moment: float) -> None:
+    """Ask the providers what their windows show, and tell the keeper.
+
+    The leases are the report's own work: a fetch keeps its failures to
+    itself, as a row naming the shape or a line on the error stream.
+    """
+    if not cfg.quotas or not quota_fetch_due(moment):
+        return
+    # The asking is what the throttle counts, and the asking starts now:
+    # a cursor written at the end has the providers asked again a minute
+    # later for as long as a fault lasts.
+    _write_cursor(quota_state_path(), {"fetched_at": moment})
+    try:
+        snapshots = [row for quota in cfg.quotas.values()
+                     for row in fetch_quota(quota, moment)]
+        if snapshots:
+            client.quota(snapshots)
+    except Exception as exc:  # noqa: BLE001 -- a quota never fails a report
+        print(f"ERR quota: {type(exc).__name__}", file=sys.stderr)
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     """Say what the lanes' panes show, and which pull requests they carry.
 
     The reporter runs on the agent host, where the windows are. Only it
     can see a lane's pull request: the keeper cannot reach the forge.
+    The plan keys are on this host too, and the keeper is given the
+    numbers, never the keys.
     """
     cfg = load_config()
     client = cfg.client()
@@ -3274,6 +3774,9 @@ def cmd_report(args: argparse.Namespace) -> int:
         except (Refusal, StepFailure) as exc:
             failures += 1
             print(f"ERR lease {lease['id']}: {exc.detail}", file=sys.stderr)
+    # The quota is asked last: a provider that takes its time holds the
+    # lanes' own states behind nothing.
+    report_quotas(client, cfg, time.time())
     return 1 if failures else 0
 
 

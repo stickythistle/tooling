@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import html
 import json
+import math
 import os
 import re
 import sqlite3
@@ -25,6 +26,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import lane
+
+# What a reporter may post: a lane's state, and the provider quota read
+# beside it. Each rule is the whole path, so a near miss is refused.
+REPORTER_POSTS = (r"/api/lease/\d+/state", r"/api/quota")
 
 # The roles a token can carry, from the strongest to the weakest.
 WRITER = "writer"
@@ -58,6 +63,29 @@ DAY_SECONDS = 86400
 # imported without a finishing time counts as finished at the epoch, so
 # this bound reaches it too.
 ALL_TIME = 0.0
+
+# The windows a provider's quota is measured over. A row names one, and
+# draws that window's bar, so an unmapped name is refused.
+QUOTA_WINDOWS = ("5h", "week")
+
+# The latest time a quota row may name. `time.localtime` raises on a year
+# past any calendar and on the `Infinity` `json.loads` reads, and an
+# unrenderable stored value is a 500 for every reader. The bound is 2100.
+QUOTA_TIME_MAX = 4_102_444_800.0
+
+# A quota row this old says the fetch stopped, not that the plan is as
+# it was: the reporter asks every five minutes, so a quarter of an hour
+# is several missed runs and nothing else.
+QUOTA_STALE_SECONDS = 900.0
+
+# A pool name has to be non-empty and at most this long, the same bound
+# `parse_quotas` holds in `lib/lane.py`, so the settings reader refuses
+# what this service would refuse later at a cost.
+QUOTA_POOL_CHARS = 64
+
+# What an error key looks like: it is the whole of what a failed fetch
+# says, so it stays a key.
+QUOTA_ERROR_KEY = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
 
 class BadRequest(Exception):
@@ -252,8 +280,8 @@ class Keeper:
         return self.clock()
 
     def now(self) -> dict:
-        """The lanes that are live, the requests waiting, and what each
-        pool has taken."""
+        """The lanes that are live, the requests waiting, what each pool
+        has taken, and what the providers' windows showed."""
         conn = self.store.connection()
         moment = self.moment()
         leases = [lane.lease_record(row, moment, None)
@@ -271,7 +299,27 @@ class Keeper:
         failed = [lane.queue_record(row, None, moment)
                   for row in lane.failed_requests(conn)]
         return {"now": moment, "leases": leases, "pools": pools,
-                "queue": waiting, "failed": failed}
+                "queue": waiting, "failed": failed,
+                "quotas": self.quotas()}
+
+    def quotas(self) -> list[dict]:
+        """What the providers' windows showed when the reporter last read
+        them. A pool the reporter left unnamed draws no bar.
+        """
+        conn = self.store.connection()
+        rows = conn.execute("SELECT * FROM quota "
+                            "ORDER BY pool, window").fetchall()
+        quotas = []
+        for row in rows:
+            quota = {"pool": row["pool"], "fetched_at": row["fetched_at"]}
+            if row["error"]:
+                quota["error"] = row["error"]
+            else:
+                quota["window"] = row["window"]
+                quota["used_percent"] = row["used_percent"]
+                quota["resets_at"] = row["resets_at"]
+            quotas.append(quota)
+        return quotas
 
     def history(self, limit: int, since: float) -> list[dict]:
         """The lanes that have ended, the newest first.
@@ -422,8 +470,56 @@ def pull_link(settings: Settings, repo: str, number: int | None,
     return link
 
 
-def pool_bars(settings: Settings, pools: list[dict]) -> str:
-    """One bar per pool: how much of it is taken."""
+def reset_time(timestamp: float | None) -> str:
+    """The day and the hour a window rolls over, in the page's own time."""
+    if not timestamp:
+        return ""
+    return time.strftime("%a %H:%M", time.localtime(timestamp))
+
+
+def quota_rows(quotas: list[dict], moment: float) -> str:
+    """One row per provider window, under the pool bar it caps, in the
+    pool bar's colours. A stale row says when it was last read; a failed
+    fetch says its key.
+    """
+    rows = []
+    for quota in quotas:
+        window = html.escape(str(quota.get("window") or "quota"))
+        error = quota.get("error")
+        fetched = float(quota.get("fetched_at") or 0.0)
+        if moment - fetched > QUOTA_STALE_SECONDS:
+            # An error row ages too: a reporter that stopped would
+            # otherwise leave its last failure reading as this minute's.
+            detail = html.escape(f"stale since {clock(fetched)}"
+                                 + (f" {error}" if error else ""))
+            bar = ""
+        elif error:
+            detail = html.escape(str(error))
+            bar = ""
+        else:
+            # Floored like the pool bar, so only a plan that says 100
+            # draws the red one.
+            used = float(quota.get("used_percent") or 0.0)
+            percent = max(0, min(100, int(used)))
+            fill = (" fill-full" if used >= 100
+                    else " fill-high" if used >= 75 else "")
+            bar = (f"<span class=\"bar\"><span class=\"fill{fill}\" "
+                   f"style=\"width:{percent}%\"></span></span>")
+            resets = reset_time(quota.get("resets_at"))
+            detail = html.escape(f"{percent}%"
+                                 + (f" resets {resets}" if resets else ""))
+        rows.append(f"<div class=\"pool quota\"><span class=\"name\">{window}"
+                    f"</span>{bar}<span class=\"muted\">{detail}</span></div>")
+    return "".join(rows)
+
+
+def pool_bars(settings: Settings, pools: list[dict],
+              quotas: list[dict], moment: float) -> str:
+    """One bar per pool: how much of it is taken, and what its provider
+    caps it at."""
+    by_pool: dict[str, list[dict]] = {}
+    for quota in quotas:
+        by_pool.setdefault(str(quota.get("pool")), []).append(quota)
     bars = []
     for pool in pools:
         size = int(pool["size"])
@@ -441,6 +537,7 @@ def pool_bars(settings: Settings, pools: list[dict]) -> str:
             f"style=\"width:{percent}%\"></span></span>"
             f"<span class=\"muted\">{used} of {size}</span>"
             "</div>")
+        bars.append(quota_rows(by_pool.get(str(pool["pool"]), []), moment))
     return "".join(bars)
 
 
@@ -571,7 +668,8 @@ def final_cell(lease: dict) -> str:
 
 
 def now_section(settings: Settings, leases: list[dict], pools: list[dict],
-                queue: list[dict], failed: list[dict]) -> str:
+                queue: list[dict], failed: list[dict],
+                quotas: list[dict], moment: float) -> str:
     """The lanes that are live."""
     rows = []
     for lease in leases:
@@ -596,7 +694,7 @@ def now_section(settings: Settings, leases: list[dict], pools: list[dict],
     return (
         "<section id=\"now\">"
         "<h2>Now</h2>"
-        f"<div class=\"pools\">{pool_bars(settings, pools)}</div>"
+        f"<div class=\"pools\">{pool_bars(settings, pools, quotas, moment)}</div>"
         f"{queue_rows(settings, queue, failed)}"
         "<table><thead><tr><th>ID</th><th>REPO#ISSUE</th><th>WINDOW</th>"
         "<th>HARNESS</th><th>STATE</th><th>PR</th><th>PROGRESS</th></tr></thead>"
@@ -673,6 +771,10 @@ a:hover { text-decoration: underline; }
 .pool .fill-high { background: #d99a1e; }
 .pool .fill-full { background: #c92a2a; }
 .pool .muted { margin-left: 0; width: 6rem; }
+.pool.quota { margin-bottom: 0.15rem; font-size: 0.9em; }
+.pool.quota .name { width: 8rem; padding-left: 1.1rem; color: #5a6070; }
+.pool.quota .bar { height: 0.4rem; }
+.pool.quota .muted { width: auto; min-width: 11rem; }
 @media (prefers-color-scheme: dark) {
   body { background: #14161b; color: #e6e8ec; }
   th, td { border-color: #2a2e37; }
@@ -691,6 +793,7 @@ a:hover { text-decoration: underline; }
   .pool .fill { background: #3d9e57; }
   .pool .fill-high { background: #d99a1e; }
   .pool .fill-full { background: #c92a2a; }
+  .pool.quota .name { color: #9aa1ae; }
 }
 """
 
@@ -723,7 +826,7 @@ def dashboard(keeper: Keeper, limit: int, days: int) -> str:
         "<p class=\"muted\">The lane record, as it is now. This page "
         "refreshes itself every 30 seconds, and it changes nothing.</p>"
         "</header>\n"
-        f"{now_section(keeper.settings, moment['leases'], moment['pools'], moment['queue'], moment['failed'])}\n"
+        f"{now_section(keeper.settings, moment['leases'], moment['pools'], moment['queue'], moment['failed'], moment['quotas'], moment['now'])}\n"
         f"{history_section(keeper.settings, keeper.history(limit, since), days)}\n"
         "</body>\n"
         "</html>\n")
@@ -781,6 +884,54 @@ def _stats_refusal(stats: object) -> str | None:
                     or value < 0:
                 return (f"stats.checks.{key}: {value!r} is not a "
                         "non-negative count")
+    return None
+
+
+def _quota_time(value: object) -> bool:
+    """Whether the value is a time the page can age and render.
+
+    A float has to be finite: `json.loads` reads `Infinity` and `NaN`,
+    and `time.localtime` raises on both. Whole numbers compare exactly.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        return 0 <= value <= QUOTA_TIME_MAX
+    return math.isfinite(value) and 0.0 <= value <= QUOTA_TIME_MAX
+
+
+def _quota_refusal(snapshot: object) -> str | None:
+    """The field that refuses the snapshot, or None when it holds.
+
+    A window row is a percent and two times; an error row is a key and
+    one time.
+    """
+    if not isinstance(snapshot, dict):
+        return "quota: a snapshot is not an object"
+    pool = snapshot.get("pool")
+    if not isinstance(pool, str) or not pool or len(pool) > QUOTA_POOL_CHARS:
+        return f"quota.pool: {pool!r} is not a pool name"
+    if not _quota_time(snapshot.get("fetched_at")):
+        return (f"quota.fetched_at: {snapshot.get('fetched_at')!r} is not "
+                "a time")
+    error = snapshot.get("error")
+    if error is not None:
+        if not isinstance(error, str) or not QUOTA_ERROR_KEY.fullmatch(error):
+            return f"quota.error: {error!r} is not an error key"
+        if snapshot.get("window") is not None:
+            return f"quota.{pool}: a row that names an error names no window"
+        return None
+    window = snapshot.get("window")
+    if window not in QUOTA_WINDOWS:
+        return (f"quota.window: {window!r} is none of "
+                f"{', '.join(QUOTA_WINDOWS)}")
+    used = snapshot.get("used_percent")
+    if isinstance(used, bool) or not isinstance(used, (int, float)) \
+            or not 0 <= used <= 100:
+        return (f"quota.used_percent: {used!r} is not a percent between "
+                "0 and 100")
+    if not _quota_time(snapshot.get("resets_at")):
+        return f"quota.resets_at: {snapshot.get('resets_at')!r} is not a time"
     return None
 
 
@@ -860,15 +1011,16 @@ class Handler(BaseHTTPRequestHandler):
     def _allowed(self, role: str, method: str, path: str) -> bool:
         """Whether the role may make this request.
 
-        Every role may read. A reporter says what a lane's pane shows
-        and changes nothing else. A writer may do anything.
+        Every role may read. A reporter says what a lane's pane shows,
+        what the providers' windows show, and changes nothing else. A
+        writer may do anything.
         """
         if method == "GET":
             return True
         if role == WRITER:
             return True
         if role == REPORTER:
-            return bool(re.fullmatch(r"/api/lease/\d+/state", path))
+            return any(re.fullmatch(rule, path) for rule in REPORTER_POSTS)
         return False
 
     def _body(self) -> dict:
@@ -952,6 +1104,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/promote":
             self._promote()
+            return
+        if path == "/api/quota":
+            self._quota(body)
             return
         match = re.fullmatch(r"/api/lease/(\d+)/([a-z]+)", path)
         if match is not None:
@@ -1155,6 +1310,42 @@ class Handler(BaseHTTPRequestHandler):
                          time.time(), lease["queue_id"], lane.STARTING))
                 stopped = True
         self._json(200, {"lease": lease_id, "stopped": stopped})
+
+    def _quota(self, body: dict) -> None:
+        """Keep what the providers' windows showed.
+
+        A pool's rows are replaced together, error included: the page
+        shows this minute's reading of the plan, or the reason there is
+        none to show.
+        """
+        snapshots = body.get("snapshots")
+        if not isinstance(snapshots, list):
+            raise BadRequest("snapshots: it is not a list")
+        rows: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for snapshot in snapshots:
+            bad = _quota_refusal(snapshot)
+            if bad:
+                raise BadRequest(bad)
+            mark = (snapshot["pool"], snapshot.get("window") or "")
+            if mark in seen:
+                raise BadRequest(f"quota.{mark[0]}: {mark[1] or 'the error'} "
+                                 "is named twice")
+            seen.add(mark)
+            rows.append(snapshot)
+        conn = self.keeper.store.connection()
+        pools = sorted({row["pool"] for row in rows})
+        with lane.transaction(conn):
+            for pool in pools:
+                conn.execute("DELETE FROM quota WHERE pool = ?", (pool,))
+            for row in rows:
+                conn.execute(
+                    "INSERT INTO quota (pool, window, used_percent, "
+                    "resets_at, fetched_at, error) VALUES (?, ?, ?, ?, ?, ?)",
+                    (row["pool"], row.get("window") or "",
+                     row.get("used_percent"), row.get("resets_at"),
+                     row["fetched_at"], row.get("error") or ""))
+        self._json(200, {"pools": pools, "rows": len(rows)})
 
     def _state(self, lease_id: int, body: dict) -> None:
         """Record what a lane's pane says about it.
