@@ -34,7 +34,8 @@ context_window = 512000
 
 # The roles:
 #   writer    everything: claim, state, release, resume, finish, undo
-#   reporter  only what a lane's pane says: POST /api/lease/<id>/state
+#   reporter  what only the agent host can read: POST
+#             /api/lease/<id>/state and POST /api/quota
 #   reader    only the reads: the dashboard and GET /api/...
 
 # A digest listed twice is one credential, and it takes the stronger role.

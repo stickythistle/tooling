@@ -12,7 +12,6 @@ import argparse
 import http.client
 import json
 import os
-import re
 import ssl
 import sys
 import threading
@@ -21,6 +20,10 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+from lane import read_env  # noqa: E402
 
 # The endpoint styles a harness may speak, told apart by path.
 OPENAI_PATH = "/v1/chat/completions"
@@ -59,25 +62,6 @@ class ConfigError(Exception):
 
 class UpstreamError(Exception):
     """The provider could not be reached, or answered in a way we cannot use."""
-
-
-def read_env(path: Path) -> dict:
-    """Parse an env file: last assignment wins, comments are absent.
-
-    The same shape `bin/main-watch-run` reads its own env file with, so an
-    operator writes one file in one way.
-    """
-    values: dict[str, str] = {}
-    if not path.is_file():
-        return values
-    for raw in path.read_text(errors="replace").split("\n"):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = re.match(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
-        if match:
-            values[match.group(1)] = match.group(2).strip().strip("'\"")
-    return values
 
 
 def load_key(key_var: str) -> str:
