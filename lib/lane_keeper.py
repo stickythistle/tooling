@@ -68,6 +68,9 @@ ALL_TIME = 0.0
 # draws that window's bar, so an unmapped name is refused.
 QUOTA_WINDOWS = ("5h", "week")
 
+# The seconds in each quota window, for the elapsed tick.
+WINDOW_LENGTHS = {"5h": 5 * 3600, "week": 7 * 86400}
+
 # The latest time a quota row may name. `time.localtime` raises on a year
 # past any calendar and on the `Infinity` `json.loads` reads, and an
 # unrenderable stored value is a 500 for every reader. The bound is 2100.
@@ -518,10 +521,48 @@ def reset_time(timestamp: float | None) -> str:
     return time.strftime("%a %H:%M", time.localtime(timestamp))
 
 
+def _usage_status(used_percent: float) -> str:
+    """The status word for a usage percent.
+
+    Below 70 is ok, 70 up is warning, 90 up is critical.
+    """
+    if used_percent >= 90:
+        return "critical"
+    if used_percent >= 70:
+        return "warning"
+    return "ok"
+
+
+def _usage_bar(used_percent: float, quota: dict, moment: float) -> str:
+    """A thin usage meter with an optional elapsed tick.
+
+    The track is a light step of the fill's hue; the bar carries the
+    percent and the status word.
+    """
+    status = _usage_status(used_percent)
+    percent = max(0, min(100, int(used_percent)))
+    # The tick is at the fraction of the window already elapsed.
+    tick = ""
+    resets_at = quota.get("resets_at")
+    window = quota.get("window")
+    if resets_at is not None and window in WINDOW_LENGTHS:
+        length = WINDOW_LENGTHS[window]
+        fraction = 1 - (resets_at - moment) / length
+        fraction = max(0.0, min(1.0, fraction))
+        tick = (f'<span class="tick" style="left:{fraction * 100}%"'
+                f' title="{round(fraction * 100)}% of the window elapsed"></span>')
+    return (f'<span class="usage-bar" role="meter"'
+            f' aria-valuemin="0" aria-valuemax="100"'
+            f' aria-valuenow="{percent}">'
+            f'<span class="usage-fill status-{status}"'
+            f' style="width:{percent}%"></span>'
+            f'{tick}</span>')
+
+
 def quota_rows(quotas: list[dict], moment: float) -> str:
-    """One row per provider window, under the pool bar it caps, in the
-    pool bar's colours. A stale row says when it was last read; a failed
-    fetch says its key.
+    """One row per provider window, under the pool bar it caps. A fresh
+    row draws a usage meter with its status and an elapsed tick; a stale
+    row or a failed fetch draws no bar.
     """
     rows = []
     for quota in quotas:
@@ -538,45 +579,58 @@ def quota_rows(quotas: list[dict], moment: float) -> str:
             detail = html.escape(str(error))
             bar = ""
         else:
-            # Floored like the pool bar, so only a plan that says 100
-            # draws the red one.
             used = float(quota.get("used_percent") or 0.0)
-            percent = max(0, min(100, int(used)))
-            fill = (" fill-full" if used >= 100
-                    else " fill-high" if used >= 75 else "")
-            bar = (f"<span class=\"bar\"><span class=\"fill{fill}\" "
-                   f"style=\"width:{percent}%\"></span></span>")
+            status = _usage_status(used)
+            bar = _usage_bar(used, quota, moment)
             resets = reset_time(quota.get("resets_at"))
-            detail = html.escape(f"{percent}%"
-                                 + (f" resets {resets}" if resets else ""))
-        rows.append(f"<div class=\"pool quota\"><span class=\"name\">{window}"
-                    f"</span>{bar}<span class=\"muted\">{detail}</span></div>")
+            percent = max(0, min(100, int(used)))
+            detail = html.escape(f"{percent}% {status}"
+                                 + (f" · resets {resets}" if resets else ""))
+        rows.append(f"<div class=\"pool quota\"><span class=\"name\">usage "
+                    f"{window}</span>{bar}"
+                    f"<span class=\"muted\">{detail}</span></div>")
     return "".join(rows)
 
 
 def pool_bars(settings: Settings, pools: list[dict],
-              quotas: list[dict], moment: float) -> str:
-    """One bar per pool: how much of it is taken, and what its provider
-    caps it at."""
+              quotas: list[dict], queue: list[dict],
+              moment: float) -> str:
+    """One slot row per pool: filled squares for used units, outlined for
+    free. A waiting count in amber when requests sit in the queue for this
+    pool. Under each pool, the usage meters for its provider windows.
+    """
     by_pool: dict[str, list[dict]] = {}
     for quota in quotas:
         by_pool.setdefault(str(quota.get("pool")), []).append(quota)
+    # Count queued requests per pool.
+    waiting_by_pool: dict[str, int] = {}
+    for req in queue:
+        p = str(req.get("pool"))
+        waiting_by_pool[p] = waiting_by_pool.get(p, 0) + 1
     bars = []
     for pool in pools:
         size = int(pool["size"])
         used = int(pool["used"])
-        percent = int(used * 100 / size) if size else 0
-        percent = max(0, min(100, percent))
-        # The colour warns before the number does: a full pool refuses
-        # spawns, so it is the one state that reads red.
-        fill = (" fill-full" if percent >= 100
-                else " fill-high" if percent >= 75 else "")
+        name = html.escape(str(pool["pool"]))
+        # Draw one square per unit of size.
+        squares = ""
+        for i in range(size):
+            if i < used:
+                squares += '<span class="slot slot-filled"></span>'
+            else:
+                squares += '<span class="slot"></span>'
+        # Waiting count: only when the queue holds requests for this pool.
+        wait = waiting_by_pool.get(str(pool["pool"]), 0)
+        wait_html = ""
+        if wait > 0:
+            wait_html = f'<span class="waiting">+{wait} waiting</span>'
+        aria_label = f"{pool['pool']}: {used} of {size} units taken, {wait} waiting"
         bars.append(
-            "<div class=\"pool\">"
-            f"<span class=\"name\">{html.escape(str(pool['pool']))}</span>"
-            f"<span class=\"bar\"><span class=\"fill{fill}\" "
-            f"style=\"width:{percent}%\"></span></span>"
-            f"<span class=\"muted\">{used} of {size}</span>"
+            f'<div class="pool" role="img" aria-label="{html.escape(aria_label)}">'
+            f'<span class="name">{name}</span>'
+            f'<span class="slots">{squares}</span>'
+            f'<span class="muted">{used} / {size}</span>'
+            f'{wait_html}'
             "</div>")
         bars.append(quota_rows(by_pool.get(str(pool["pool"]), []), moment))
     return "".join(bars)
@@ -735,7 +789,7 @@ def now_section(settings: Settings, leases: list[dict], pools: list[dict],
     return (
         "<section id=\"now\">"
         "<h2>Now</h2>"
-        f"<div class=\"pools\">{pool_bars(settings, pools, quotas, moment)}</div>"
+        f"<div class=\"pools\">{pool_bars(settings, pools, quotas, queue, moment)}</div>"
         f"{queue_rows(settings, queue, failed)}"
         "<table><thead><tr><th>ID</th><th>REPO#ISSUE</th><th>WINDOW</th>"
         "<th>HARNESS</th><th>STATE</th><th>PR</th><th>PROGRESS</th></tr></thead>"
@@ -806,15 +860,25 @@ a:hover { text-decoration: underline; }
 .pools { margin-bottom: 0.8rem; }
 .pool { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.3rem; }
 .pool .name { width: 9rem; }
-.pool .bar { flex: 1; height: 0.55rem; background: #e3e6ec; border-radius: 0.3rem;
-             overflow: hidden; }
-.pool .fill { display: block; height: 100%; background: #3d9e57; }
-.pool .fill-high { background: #d99a1e; }
-.pool .fill-full { background: #c92a2a; }
+.pool .slots { display: flex; gap: 2px; align-items: center; }
+.pool .slot { display: inline-block; width: 8px; height: 8px; border: 1px solid #2b5fd9; }
+.pool .slot-filled { background: #2b5fd9; }
+.pool .waiting { font-size: 0.85em; white-space: nowrap; }
+.pool .waiting::before {
+  content: ""; display: inline-block; width: 4px; height: 4px;
+  border-radius: 50%; background: #d99a1e; margin-right: 3px; vertical-align: middle;
+}
 .pool .muted { margin-left: 0; width: 6rem; }
 .pool.quota { margin-bottom: 0.15rem; font-size: 0.9em; }
 .pool.quota .name { width: 8rem; padding-left: 1.1rem; color: #5a6070; }
-.pool.quota .bar { height: 0.4rem; }
+.pool.quota .usage-bar { display: inline-block; height: 4px; width: 8rem;
+                          background: #e3e6ec; border-radius: 2px; position: relative; }
+.pool.quota .usage-fill { display: block; height: 100%; border-radius: 2px; }
+.pool.quota .status-ok { background: #0aac23; }
+.pool.quota .status-warning { background: #fbb315; }
+.pool.quota .status-critical { background: #dc3c3d; }
+.pool.quota .tick { position: absolute; top: -2px; bottom: -2px; width: 1px;
+                    background: #16181d; opacity: 0.4; }
 .pool.quota .muted { width: auto; min-width: 11rem; }
 @media (prefers-color-scheme: dark) {
   body { background: #14161b; color: #e6e8ec; }
@@ -830,10 +894,14 @@ a:hover { text-decoration: underline; }
   .o-merged { background: #1d5c33; color: #a5e8bd; }
   .o-closed, .o-abandoned { background: #3a4030; color: #c4d8b0; }
   .p-open { background: #1c3f8f; color: #a8c4ff; }
-  .pool .bar { background: #262a33; }
-  .pool .fill { background: #3d9e57; }
-  .pool .fill-high { background: #d99a1e; }
-  .pool .fill-full { background: #c92a2a; }
+  .pool .slot { border-color: #7ea6ff; }
+  .pool .slot-filled { background: #7ea6ff; }
+  .pool .waiting::before { background: #d99a1e; }
+  .pool.quota .usage-bar { background: #262a33; }
+  .pool.quota .tick { background: #e6e8ec; }
+  .pool.quota .status-ok { background: #0aac23; }
+  .pool.quota .status-warning { background: #fbb315; }
+  .pool.quota .status-critical { background: #dc3c3d; }
   .pool.quota .name { color: #9aa1ae; }
 }
 """
