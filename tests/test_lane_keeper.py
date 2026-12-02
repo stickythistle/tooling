@@ -11,12 +11,17 @@ the last unit of a pool still get one winner, and a claim for an issue
 that is already leased is refused and names the holder.
 
 Every case starts the service on 127.0.0.1 with port 0, in a thread, and
-talks to it over loopback with urllib.
+talks to it over loopback with urllib. The event stream cases hold a
+plain socket instead: a stream runs until one side ends it, and a case
+reads what has arrived up to that moment.
 """
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -151,6 +156,150 @@ class World:
         """A claim, as the writer makes it."""
         return self.call("/api/claim", token=TOKENS["writer"], method="POST",
                          body=self.claim_body(issue, **extra))
+
+
+class Stream:
+    """One open `/api/events` read, held open on a plain socket.
+
+    A stream runs until the keeper or the case ends it, so a case reads
+    what has come and waits for the rest. urllib hands back a buffered
+    file that a timeout strands mid-read, so the splitting happens here,
+    off a byte buffer that survives the wait.
+    """
+
+    def __init__(self, world: World, token: str | None = None):
+        self.sock = socket.create_connection(("127.0.0.1", world.port),
+                                             timeout=10)
+        request = (f"GET /api/events HTTP/1.1\r\n"
+                   f"Host: 127.0.0.1:{world.port}\r\n"
+                   # A case ends by closing the socket, which a keeper
+                   # still waiting for the next request logs as a reset.
+                   # This says there won't be one to wait for.
+                   "Connection: close\r\n")
+        if token:
+            request += f"Authorization: Bearer {token}\r\n"
+        self.sock.sendall((request + "\r\n").encode())
+        self.buf = b""
+        self.eof = False
+        while b"\r\n\r\n" not in self.buf:
+            self._recv(10)
+        head, _, self.buf = self.buf.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        self.status = int(lines[0].split()[1])
+        self.headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            self.headers[name.strip().lower()] = value.strip().lower()
+
+    def _recv(self, timeout: float) -> bool:
+        """One read off the socket, False when nothing came in time."""
+        self.sock.settimeout(timeout)
+        try:
+            chunk = self.sock.recv(4096)
+        except OSError:
+            return False
+        if not chunk:
+            self.eof = True
+            return False
+        self.buf += chunk
+        return True
+
+    def message(self, timeout: float) -> str | None:
+        """The next event or comment, None if none came within `timeout`."""
+        deadline = time.monotonic() + timeout
+        while b"\n\n" not in self.buf:
+            left = deadline - time.monotonic()
+            if self.eof or not self._recv(max(0.01, left)):
+                return None
+        head, _, self.buf = self.buf.partition(b"\n\n")
+        return head.decode("latin-1")
+
+    def change(self, timeout: float, above: int = -1) -> int | None:
+        """The version of the next change event past `above`.
+
+        A tick event repeats the version already sent, so waiting for one
+        past a number is how a case tells a write from the tick.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            message = self.message(left)
+            if message is None:
+                return None
+            if "event: change" in message:
+                version = int(message.split("data:", 1)[1].split("\n")[0])
+                if version > above:
+                    return version
+
+    def kinds(self, timeout: float) -> list[str]:
+        """What came down the stream, in the order it came."""
+        seen = []
+        deadline = time.monotonic() + timeout
+        while deadline > time.monotonic():
+            message = self.message(max(0.01, deadline - time.monotonic()))
+            if message is None:
+                break
+            seen.append("change" if "event: change" in message else "comment")
+        return seen
+
+    def text(self, timeout: float = 2.0) -> str:
+        """What came after the headers, up to the length they promised."""
+        deadline = time.monotonic() + timeout
+        length = int(self.headers.get("content-length") or 0)
+        while len(self.buf) < length and not self.eof:
+            left = deadline - time.monotonic()
+            if left <= 0 or not self._recv(left):
+                break
+        return self.buf.decode("utf-8", "replace")
+
+    def wait_eof(self, timeout: float) -> bool:
+        """Whether the keeper closed the stream within `timeout`."""
+        deadline = time.monotonic() + timeout
+        while not self.eof and deadline > time.monotonic():
+            self.message(max(0.01, deadline - time.monotonic()))
+        return self.eof
+
+    def close(self) -> None:
+        """Hang up, as a closed tab does."""
+        self.sock.close()
+
+
+@contextlib.contextmanager
+def stream_limits(tick: float = 0.3, keepalive: float = 0.1,
+                  lifetime: float = 2.0, cap: int = 2):
+    """The stream's timings, shrunk to what a case may wait for.
+
+    The slots are rebuilt from the cap: they were filled once, at import,
+    from the number the module shipped with.
+    """
+    names = ("STREAM_TICK_SECONDS", "STREAM_KEEPALIVE_SECONDS",
+             "STREAM_LIFETIME_SECONDS", "MAX_STREAMS")
+    saved = {name: getattr(lane_keeper, name) for name in names}
+    saved["STREAM_SLOTS"] = lane_keeper.STREAM_SLOTS
+    for name, value in zip(names, (tick, keepalive, lifetime, cap)):
+        setattr(lane_keeper, name, value)
+    lane_keeper.STREAM_SLOTS = threading.BoundedSemaphore(cap)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(lane_keeper, name, value)
+
+
+@contextlib.contextmanager
+def error_stream():
+    """What the service wrote to the error stream while the block ran.
+
+    The service answers on its own threads and prints to `sys.stderr`,
+    which it looks up as it prints, so the swap catches them.
+    """
+    saved, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        yield sys.stderr
+    finally:
+        sys.stderr = saved
 
 
 # ----- the cases ------------------------------------------------------------
@@ -498,8 +647,9 @@ def test_dashboard(world: World) -> list[str]:
     if "class=\"pill s-busy\"" not in page:
         failures.append("dashboard: a busy lease wears no state class")
     # A single response, no external resource: anything the page pulls in
-    # is a request the stdlib server never made.
-    for tag in ("src=\"http", "stylesheet", "<script"):
+    # is a request the stdlib server never made. The page's own script is
+    # inline, so only one asking for a file of its own counts.
+    for tag in ("src=\"http", "stylesheet", "<script src"):
         if tag in page:
             failures.append(f"dashboard: the page asks for {tag!r}")
     # The page changes nothing: a write on it is refused.
@@ -508,6 +658,35 @@ def test_dashboard(world: World) -> list[str]:
     if status != 405:
         failures.append(f"dashboard: POST / answered {status}, not 405: "
                         f"{answer[:120]!r}")
+    return failures
+
+
+def test_dashboard_live(world: World) -> list[str]:
+    """The page follows the stream, and a browser with scripting off
+    keeps reloading the whole page.
+
+    Swapping the two sections in place keeps the scroll position and any
+    open `<details>`, which a whole reload loses.
+    """
+    failures = []
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"live page: GET / answered {status}: {page[:120]!r}"]
+    if ("<p class=\"muted\">The current lane record. Display only.</p>"
+            not in page):
+        failures.append(f"live page: the page opens with {page[:200]!r}")
+    where = page.find("http-equiv=\"refresh\"")
+    start = page.find("<noscript>")
+    stop = page.find("</noscript>")
+    if page.count("http-equiv=\"refresh\"") != 1 or not start < where < stop:
+        failures.append("live page: the refresh is not the one inside "
+                        "`<noscript>`, for a browser with no script")
+    for wanted in ('new EventSource("api/events")',
+                   'location.pathname + location.search',
+                   'cache: "no-store"', "DOMParser",
+                   'id="now"', 'id="history"'):
+        if wanted not in page:
+            failures.append(f"live page: the page holds no {wanted}")
     return failures
 
 
@@ -1738,6 +1917,230 @@ def test_quota_dashboard_unconfigured(world: World) -> list[str]:
     return failures
 
 
+# ----- the live stream -------------------------------------------------------
+
+def test_events_roles(world: World) -> list[str]:
+    """Every role may watch the record; a request naming no token may not."""
+    failures = []
+    # Room for the streams a closed page leaves behind until the keeper
+    # next writes to them.
+    with stream_limits(cap=6):
+        for role in ("writer", "reporter", "reader"):
+            stream = Stream(world, token=TOKENS[role])
+            if stream.status != 200:
+                failures.append(f"events role: a {role} stream answered "
+                                f"{stream.status}, not 200")
+            for header, want in (("content-type", "text/event-stream"),
+                                 ("cache-control", "no-store"),
+                                 ("x-accel-buffering", "no"),
+                                 ("connection", "close")):
+                if stream.headers.get(header) != want:
+                    said = stream.headers.get(header)
+                    failures.append(f"events role: the {role} stream says "
+                                    f"{header}: {said!r}, not {want!r}")
+            if "content-length" in stream.headers:
+                failures.append("events role: the stream answers with a "
+                                "length, so nothing reaches the page before "
+                                "the end")
+            stream.close()
+        silent = Stream(world)
+        if silent.status != 401:
+            failures.append(f"events role: a stream with no token answered "
+                            f"{silent.status}, not 401")
+        silent.close()
+    return failures
+
+
+def test_events_change(world: World) -> list[str]:
+    """A write that lands reaches an open page before the tick."""
+    failures = []
+    status, answer = world.claim(issue=5)
+    if status != 200:
+        return [f"events change: the claim failed: {answer!r}"]
+    lease = json.loads(answer)["lease"]
+    with stream_limits():
+        before = world.keeper.version
+        stream = Stream(world, token=TOKENS["reader"])
+        status, answer = world.call(f"/api/lease/{lease}/state",
+                                    token=TOKENS["reporter"], method="POST",
+                                    body={"state": "idle"})
+        if status != 200:
+            return [f"events change: the state post answered {status}: "
+                    f"{answer[:120]!r}"]
+        version = stream.change(2.0, above=before)
+        if version is None:
+            failures.append(f"events change: no change event past {before} "
+                            "arrived within 2 s of a post that landed")
+        stream.close()
+    return failures
+
+
+def test_events_refused(world: World) -> list[str]:
+    """A write that changed nothing wakes no page.
+
+    The stream stays live through the wait, so the case tells a refused
+    write from a stream nobody is answering: the comments keep coming,
+    and no event does. The tick is set well past the wait for the same
+    reason.
+    """
+    failures = []
+    status, answer = world.claim(issue=5)
+    if status != 200:
+        return [f"events refused: the claim failed: {answer!r}"]
+    ended = json.loads(answer)["lease"]
+    status, answer = world.call(f"/api/lease/{ended}/release",
+                                token=TOKENS["writer"], method="POST",
+                                body={})
+    if status != 200:
+        return [f"events refused: the release answered {status}: "
+                f"{answer[:120]!r}"]
+    status, answer = world.claim(issue=6)
+    if status != 200:
+        return [f"events refused: the second claim failed: {answer!r}"]
+    live = json.loads(answer)["lease"]
+    with stream_limits(tick=30.0):
+        before = world.keeper.version
+        stream = Stream(world, token=TOKENS["reader"])
+        for lease, body, want in ((ended, {"state": "idle"}, 409),
+                                  (live, {"state": "idle",
+                                          "stats": "not a table"}, 400)):
+            status, answer = world.call(f"/api/lease/{lease}/state",
+                                        token=TOKENS["reporter"],
+                                        method="POST", body=body)
+            if status != want:
+                return [f"events refused: {body} on lease {lease} answered "
+                        f"{status}, not {want}: {answer[:120]!r}"]
+        kinds = stream.kinds(1.0)
+        if "change" in kinds:
+            failures.append(f"events refused: a refused write sent "
+                            f"{kinds.count('change')} change events")
+        if "comment" not in kinds:
+            failures.append(f"events refused: the stream said nothing at all, "
+                            f"so the wait proved nothing: {kinds}")
+        if world.keeper.version != before:
+            failures.append(f"events refused: the version moved from "
+                            f"{before} to {world.keeper.version}")
+        stream.close()
+    return failures
+
+
+def test_events_tick(world: World) -> list[str]:
+    """With no writes at all the ages on the page still move.
+
+    The tick is the event; the comments are what holds the connection
+    between them, so the first thing down a quiet stream is a comment.
+    """
+    failures = []
+    with stream_limits():
+        stream = Stream(world, token=TOKENS["reader"])
+        kinds = stream.kinds(1.5)
+        if kinds[:1] != ["comment"]:
+            failures.append(f"events tick: a quiet stream opened with "
+                            f"{kinds[:1]}, not a comment")
+        if kinds.count("change") < 2:
+            failures.append(f"events tick: 1.5 s of a 0.3 s tick gave "
+                            f"{kinds.count('change')} events: {kinds}")
+        stream.close()
+    return failures
+
+
+def test_events_lifetime(world: World) -> list[str]:
+    """A stream ends by itself, so an abandoned tab costs a thread for at
+    most the lifetime and not for as long as the tab is unread.
+    """
+    failures = []
+    with stream_limits(lifetime=1.0):
+        opened = time.monotonic()
+        stream = Stream(world, token=TOKENS["reader"])
+        if stream.status != 200:
+            return [f"events lifetime: the stream answered {stream.status}"]
+        held = stream.wait_eof(5.0)
+        elapsed = time.monotonic() - opened
+        if not held:
+            failures.append("events lifetime: the stream outlived 5 s of a "
+                            "1 s lifetime")
+        elif not 0.5 <= elapsed <= 3.0:
+            failures.append(f"events lifetime: a 1 s lifetime closed after "
+                            f"{elapsed:.2f} s")
+        stream.close()
+    return failures
+
+
+def test_events_capacity(world: World) -> list[str]:
+    """Past the cap a stream is refused, and closing one frees its slot."""
+    failures = []
+    with stream_limits(cap=2):
+        open_streams = [Stream(world, token=TOKENS["reader"])
+                        for _ in range(2)]
+        refused = Stream(world, token=TOKENS["reader"])
+        if refused.status != 503:
+            failures.append(f"events cap: a third stream answered "
+                            f"{refused.status}, not 503")
+        else:
+            try:
+                key = json.loads(refused.text()).get("key")
+            except json.JSONDecodeError:
+                key = None
+            if key != "streams":
+                failures.append(f"events cap: the refusal came with the key "
+                                f"{key!r}, not 'streams'")
+        refused.close()
+        open_streams[0].close()
+        if not _waits_for_slot(world, seconds=3.0):
+            failures.append("events cap: closing a stream did not free its "
+                            "slot")
+        for stream in open_streams:
+            stream.close()
+    return failures
+
+
+def test_events_disconnect(world: World) -> list[str]:
+    """A page that goes away mid-stream ends quietly and gives its slot back.
+
+    Both slots are taken before either page closes, so a slot coming back
+    can only come from a write that found the connection gone.
+    """
+    failures = []
+    with stream_limits(cap=2):
+        streams = [Stream(world, token=TOKENS["reader"]) for _ in range(2)]
+        full = Stream(world, token=TOKENS["reader"])
+        if full.status != 503:
+            failures.append(f"events disconnect: a third stream answered "
+                            f"{full.status}, not 503")
+        full.close()
+        with error_stream() as logged:
+            for stream in streams:
+                stream.close()
+            freed = _waits_for_slot(world, seconds=3.0)
+            written = logged.getvalue()
+        if not freed:
+            failures.append("events disconnect: closing both streams left "
+                            "no slot for a new one")
+        for mark in ("Traceback", "lane-keeper:"):
+            if mark in written:
+                failures.append(f"events disconnect: the log carries "
+                                f"{mark!r}: {written[:300]!r}")
+    return failures
+
+
+def _waits_for_slot(world: World, seconds: float) -> bool:
+    """Whether a stream can be opened before `seconds` pass.
+
+    A closed page gives its slot back when the keeper next writes to it,
+    which is some time before the case can ask.
+    """
+    deadline = time.monotonic() + seconds
+    while True:
+        stream = Stream(world, token=TOKENS["reader"])
+        if stream.status == 200:
+            stream.close()
+            return True
+        stream.close()
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
 CASES = [
     ("no-token", test_no_token, 1),
     ("reader", test_reader, 1),
@@ -1748,6 +2151,7 @@ CASES = [
     ("history", test_history, 1),
     ("history-window", test_history_window, 1),
     ("dashboard", test_dashboard, 1),
+    ("dashboard-live", test_dashboard_live, 1),
     ("progress-cells", test_progress_cells, 2),
     ("stats-refusal", test_stats_refusal, 1),
     ("tls", test_tls, 1),
@@ -1772,6 +2176,13 @@ CASES = [
     ("quota-role", test_quota_role, 1),
     ("quota-dashboard", test_quota_dashboard, 1),
     ("quota-unconfigured", test_quota_dashboard_unconfigured, 1),
+    ("events-role", test_events_roles, 1),
+    ("events-change", test_events_change, 1),
+    ("events-refused", test_events_refused, 1),
+    ("events-tick", test_events_tick, 1),
+    ("events-lifetime", test_events_lifetime, 1),
+    ("events-capacity", test_events_capacity, 1),
+    ("events-disconnect", test_events_disconnect, 1),
 ]
 
 
