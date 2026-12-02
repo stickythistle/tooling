@@ -87,6 +87,26 @@ QUOTA_POOL_CHARS = 64
 # says, so it stays a key.
 QUOTA_ERROR_KEY = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
+# The seconds after which a stream says the record changed when it did
+# not. The ages on the page read off the moment it was rendered, so
+# without this a quiet stretch freezes them.
+STREAM_TICK_SECONDS = 60.0
+
+# The seconds between the comments that keep a quiet stream open
+# through a proxy.
+STREAM_KEEPALIVE_SECONDS = 15.0
+
+# How long one stream stays open. A browser reconnects by itself, so a
+# half-open one costs a thread for at most this long.
+STREAM_LIFETIME_SECONDS = 3600.0
+
+# How many streams are open at once. Each holds a thread of the server
+# for as long as the page that opened it is watching.
+MAX_STREAMS = 8
+
+# The open streams' slots, taken without waiting.
+STREAM_SLOTS = threading.BoundedSemaphore(MAX_STREAMS)
+
 
 class BadRequest(Exception):
     """A request the service cannot read.
@@ -274,6 +294,27 @@ class Keeper:
         # The clock the record is read at. A case that pins the moment
         # passes its own, so the window it reads is the one it set.
         self.clock = clock if clock is not None else time.time
+        # How many times the record has been written. One counter for
+        # every open stream, so a write costs one notify and a stream
+        # reads no database to know when to speak.
+        self.version = 0
+        self.written = threading.Condition()
+
+    def changed(self) -> None:
+        """Mark the record written, and wake every stream waiting on it."""
+        with self.written:
+            self.version += 1
+            self.written.notify_all()
+
+    def wait_change(self, seen: int, timeout: float) -> int:
+        """The version, once it leaves `seen` or `timeout` runs out.
+
+        A version still equal to `seen` is the timeout's own answer.
+        """
+        with self.written:
+            self.written.wait_for(lambda: self.version != seen,
+                                  timeout=timeout)
+            return self.version
 
     def moment(self) -> float:
         """The moment the record is read at."""
@@ -806,6 +847,54 @@ FAVICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' "
            "stroke-linecap='round'/%3E%3C/svg%3E")
 
 
+# The page follows the record. An event says it changed, the fetch that
+# follows carries the new sections, and swapping them in place keeps the
+# scroll position a whole reload loses.
+SCRIPT = """
+(function () {
+  var busy = false, dirty = false;
+  function swap() {
+    fetch(location.pathname + location.search, {cache: "no-store"})
+      .then(function (page) { return page.text(); })
+      .then(function (page) {
+        var doc = new DOMParser().parseFromString(page, "text/html");
+        ["now", "history"].forEach(function (id) {
+          var fresh = doc.getElementById(id);
+          var here = document.getElementById(id);
+          if (fresh && here) { here.replaceWith(fresh); }
+        });
+        if (doc.title) { document.title = doc.title; }
+        finished();
+      })
+      .catch(finished);
+  }
+  function finished() {
+    busy = false;
+    if (dirty) { dirty = false; ping(); }
+  }
+  // One fetch covers a burst: the reporter posts every lease's state as
+  // fast as it can read them, and each event is the same page.
+  function ping() {
+    if (busy) { dirty = true; return; }
+    busy = true;
+    swap();
+  }
+  // An EventSource retries a dropped connection on its own. CLOSED is
+  // the keeper refusing one, and only a wait brings it back.
+  function listen() {
+    var stream = new EventSource("api/events");
+    stream.addEventListener("change", ping);
+    stream.addEventListener("error", function () {
+      if (stream.readyState !== EventSource.CLOSED) { return; }
+      stream.close();
+      setTimeout(listen, 30000);
+    });
+  }
+  listen();
+})();
+"""
+
+
 def dashboard(keeper: Keeper, limit: int, days: int) -> str:
     """The page: what is live now, and what has ended."""
     moment = keeper.now()
@@ -816,18 +905,18 @@ def dashboard(keeper: Keeper, limit: int, days: int) -> str:
         "<head>\n"
         "<meta charset=\"utf-8\">\n"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-        "<meta http-equiv=\"refresh\" content=\"30\">\n"
+        "<noscript><meta http-equiv=\"refresh\" content=\"30\"></noscript>\n"
         f"<title>{len(moment['leases'])} live · lanes</title>\n"
         f"<link rel=\"icon\" href=\"{FAVICON}\">\n"
         f"<style>{STYLE}</style>\n"
         "</head>\n"
         "<body>\n"
         "<header><h1>lane-keeper</h1>"
-        "<p class=\"muted\">The lane record, as it is now. This page "
-        "refreshes itself every 30 seconds, and it changes nothing.</p>"
+        "<p class=\"muted\">The current lane record. Display only.</p>"
         "</header>\n"
         f"{now_section(keeper.settings, moment['leases'], moment['pools'], moment['queue'], moment['failed'], moment['quotas'], moment['now'])}\n"
         f"{history_section(keeper.settings, keeper.history(limit, since), days)}\n"
+        f"<script>{SCRIPT}</script>\n"
         "</body>\n"
         "</html>\n")
 
@@ -946,6 +1035,15 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     keeper: Keeper
 
+    # The status of the answer this request sent, None until it sends
+    # one. A kept-alive connection answers more than once.
+    answered: int | None = None
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        """Answer, and record the status for the change counter."""
+        self.answered = code
+        super().send_response(code, message)
+
     def log_message(self, *_a: object, **_k: object) -> None:
         """The access log stays empty.
 
@@ -975,6 +1073,7 @@ class Handler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         path = parts.path
         query = parse_qs(parts.query)
+        self.answered = None
         try:
             # The body is read before anything else, so a connection kept
             # alive starts the next request at the right byte.
@@ -995,6 +1094,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._get(path, query)
             elif method == "POST":
                 self._post(path, body)
+                # The one place that notices a write landed: 2xx says
+                # the record moved, and `send_response` saw the status
+                # of every answer, so an endpoint written later is
+                # already covered.
+                if self.answered is not None and 200 <= self.answered < 300:
+                    self.keeper.changed()
             else:
                 self._json(405, {"key": "method",
                                  "detail": f"{method} is not something this "
@@ -1044,6 +1149,9 @@ class Handler(BaseHTTPRequestHandler):
             self._html(200, dashboard(self.keeper, self._limit(query),
                                      self._days(query)))
             return
+        if path == "/api/events":
+            self._events()
+            return
         if path == "/api/now":
             self._json(200, self.keeper.now())
             return
@@ -1058,6 +1166,55 @@ class Handler(BaseHTTPRequestHandler):
             self._lease_json(int(match.group(1)))
             return
         self._json(404, {"key": "path", "detail": f"{path} is not an endpoint"})
+
+    def _events(self) -> None:
+        """The stream of record changes an open page listens on.
+
+        An event carries the version; the page refetches and swaps its
+        own sections, so the record keeps one render path. Every role
+        may open a stream, as with every read.
+        """
+        slots = STREAM_SLOTS
+        if not slots.acquire(blocking=False):
+            self._json(503, {"key": "streams",
+                             "detail": f"this service holds {MAX_STREAMS} "
+                                       "streams open at once"})
+            return
+        try:
+            self._event_stream()
+        except OSError:
+            # The page closed. A stream nobody is watching has ended, it
+            # has not failed, and the answer it would need is unwritable.
+            pass
+        finally:
+            slots.release()
+
+    def _event_stream(self) -> None:
+        """Write change events until the lifetime runs out or the page does."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        seen = self.keeper.version
+        opened = time.monotonic()
+        spoke = opened
+        while time.monotonic() - opened < STREAM_LIFETIME_SECONDS:
+            version = self.keeper.wait_change(seen, STREAM_KEEPALIVE_SECONDS)
+            if version == seen and (time.monotonic() - spoke
+                                    < STREAM_TICK_SECONDS):
+                self._say(": keepalive\n\n")
+                continue
+            seen = version
+            spoke = time.monotonic()
+            self._say(f"event: change\ndata: {seen}\n\n")
+
+    def _say(self, text: str) -> None:
+        """One message down the stream, out now."""
+        self.wfile.write(text.encode("utf-8"))
+        self.wfile.flush()
 
     def _lease_json(self, lease_id: int) -> None:
         """One lease, as the record holds it."""
