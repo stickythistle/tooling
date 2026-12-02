@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -1865,15 +1866,33 @@ def test_quota_dashboard(world: World) -> list[str]:
     if row_class not in now:
         return [f"quota page: the page draws no quota row: {now[:200]!r}"]
     reset = time.strftime("%a %H:%M", time.localtime(fresh["resets_at"]))
-    if f"41% resets {reset}" not in now:
+    if f"41% ok · resets {reset}" not in now:
         failures.append("quota page: the fresh row names neither its percent "
                         f"nor its reset: {now[:400]!r}")
-    if 'width:41%' not in now or 'class="fill"' not in now:
+    if 'class="usage-bar"' not in now:
         failures.append("quota page: the fresh row draws no bar of its own")
-    if 'fill-high' not in now:
-        failures.append("quota page: a 97.5% window wears no high colour")
-    if 'fill-full' not in now:
-        failures.append("quota page: a 100% window wears no full colour")
+    if 'role="meter"' not in now:
+        failures.append("quota page: the usage bar carries no meter role")
+    if 'aria-valuenow="41"' not in now:
+        failures.append("quota page: the usage bar carries no aria-valuenow")
+    if 'style="width:41%"' not in now:
+        failures.append("quota page: the usage bar carries no fill width")
+    vals = re.findall(r'aria-valuenow="(\d+)"', now)
+    for v in ("41", "97", "99", "100"):
+        if v not in vals:
+            failures.append(f"quota page: aria-valuenow {v} missing")
+    for row in now.split('<div class="pool quota">')[1:]:
+        row = row.split('</div>')[0]
+        if 'aria-valuenow="97"' in row:
+            if 'status-critical' not in row:
+                failures.append("quota page: 97.5% has no status-critical")
+            if '97% critical' not in row:
+                failures.append("quota page: 97.5% has no '97% critical'")
+        elif 'aria-valuenow="100"' in row:
+            if 'status-critical' not in row:
+                failures.append("quota page: 100% has no status-critical")
+            if '100% critical' not in row:
+                failures.append("quota page: 100% has no '100% critical'")
     since = time.strftime("%H:%M", time.localtime(stale["fetched_at"]))
     if f"stale since {since}" not in now:
         failures.append(f"quota page: a row {NOW - stale['fetched_at']:,.0f}s "
@@ -1887,10 +1906,10 @@ def test_quota_dashboard(world: World) -> list[str]:
     for line in now.split("<div " + row_class + ">")[1:]:
         line = line.split("</div>")[0]
         if ("stale since" in line or "no_key" in line) \
-                and 'class="bar"' in line:
+                and 'class="usage-bar"' in line:
             failures.append(f"quota page: a row with no number draws a bar "
                             f"anyway: {line[:160]!r}")
-    if "99%" not in now or "100% resets" not in now:
+    if "99%" not in now or "100% critical" not in now:
         failures.append(f"quota page: a window at 99.7 is not floored to 99 "
                         "while the one at 100 still reads 100")
     drawn = now.count(row_class)
@@ -2141,6 +2160,429 @@ def _waits_for_slot(world: World, seconds: float) -> bool:
         time.sleep(0.05)
 
 
+# ----- lane slots and usage meters -----------------------------------------
+
+
+def test_slot_squares(world: World) -> list[str]:
+    """Four squares for size 4 with used 3, three of them filled."""
+    failures = []
+    # The minimax pool has size 1 in the default config.
+    # We need a bigger pool to test multiple squares.
+    world.keeper.settings = replace(
+        world.settings, pools={**world.settings.pools, "big": 4})
+    # Write a lease that uses 3 units of big.
+    conn = sqlite3.connect(world.db, isolation_level=None, timeout=30)
+    conn.execute(
+        "INSERT INTO leases (repo, issue, harness, profile, model, pool, "
+        "cost, branch, base, worktree, clone, tmux_session, window, "
+        "session, state, state_since, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (REPO, 999, "hermes", "big", "Big", "big", 3,
+         "lane/999", "origin/main", "/wt/tooling-999", "/clone",
+         "0", "tooling-999", "coord-a", "busy", time.time(), time.time()))
+    conn.close()
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"slot squares: GET / answered {status}"]
+    now = now_of(page)
+    # Count slots in the big pool row only.
+    for line in now.split("<div class=\"pool\""):
+        if '"big"' in line or 'name">big' in line:
+            slots = re.findall(r'class="slot(?: slot-filled)?"', line)
+            if len(slots) != 4:
+                failures.append(f"slot squares: {len(slots)} slots in big, "
+                                f"not 4: {line[:200]!r}")
+            filled = line.count('class="slot slot-filled"')
+            if filled != 3:
+                failures.append(f"slot squares: {filled} filled in big, "
+                                f"not 3: {line[:200]!r}")
+            if "3 / 4" not in line:
+                failures.append(f"slot squares: '3 / 4' not in big row: "
+                                f"{line[:200]!r}")
+            break
+    return failures
+
+
+def test_full_pool_no_warning(world: World) -> list[str]:
+    """A full pool carries no warning, amber, or red class anywhere in its row."""
+    failures = []
+    world.keeper.settings = replace(
+        world.settings,
+        pools={**world.settings.pools, "full": 2, "half": 2})
+    conn = sqlite3.connect(world.db, isolation_level=None, timeout=30)
+    for issue in (801, 802):
+        conn.execute(
+            "INSERT INTO leases (repo, issue, harness, profile, model, pool, "
+            "cost, branch, base, worktree, clone, tmux_session, window, "
+            "session, state, state_since, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (REPO, issue, "hermes", "full", "Full", "full", 1,
+             f"lane/{issue}", "origin/main", f"/wt/tooling-{issue}", "/clone",
+             "0", f"tooling-{issue}", "coord-a", "busy", time.time(),
+             time.time()))
+    conn.execute(
+        "INSERT INTO leases (repo, issue, harness, profile, model, pool, "
+        "cost, branch, base, worktree, clone, tmux_session, window, "
+        "session, state, state_since, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (REPO, 803, "hermes", "half", "Half", "half", 1,
+         "lane/803", "origin/main", "/wt/tooling-803", "/clone",
+         "0", "tooling-803", "coord-a", "busy", time.time(), time.time()))
+    conn.close()
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"full pool: GET / answered {status}"]
+    now = now_of(page)
+    full_classes = None
+    half_classes = None
+    for line in now.split("<div class=\"pool\""):
+        # Only the pool row itself: the quota rows and tables follow it.
+        div_end = line.find("></div>")
+        if div_end < 0:
+            continue
+        div = line[:div_end + 6]
+        if 'style=' in div and ('2 / 2' in div or '1 / 2' in div):
+            failures.append(f"pool row carries an inline style: {div!r}")
+        all_classes = set()
+        for match in re.findall(r'class="([^"]+)"', div):
+            all_classes.update(match.split())
+        if '2 / 2' in div:
+            full_classes = all_classes
+        elif '1 / 2' in div:
+            half_classes = all_classes
+    if full_classes is None or half_classes is None:
+        failures.append("full pool: could not find full and half rows")
+        return failures
+    # A full pool must not add a class of its own for a rule to colour.
+    expected = {"name", "slots", "slot", "slot-filled", "muted"}
+    if full_classes != expected:
+        failures.append(f"full pool: unexpected classes {full_classes}")
+    if half_classes != expected:
+        failures.append(f"half pool: unexpected classes {half_classes}")
+    # A full pool's squares look like any other pool's: every colour a
+    # slot rule sets is the accent, light or dark.
+    accent = re.compile(r'#2b5fd9|#7ea6ff', re.I)
+    not_colour = re.compile(
+        r'(?<![\w#-])\d+(?:\.\d+)?(?:px|em|rem|%)?(?![\w-])'
+        r'|\b(?:solid|dashed|dotted|none)\b', re.I)
+    style = page.split('<style>')[1].split('</style>')[0]
+    for sel, decls in re.findall(r'([^{}]*)\{([^{}]*)\}', style):
+        if 'slot' not in sel:
+            continue
+        for prop, value in re.findall(r'([\w-]+)\s*:\s*([^;]+)', decls):
+            prop = prop.lower()
+            if not (prop.startswith(("background", "border", "outline"))
+                    or prop in ("color", "box-shadow", "fill", "stroke")):
+                continue
+            rest = not_colour.sub("", accent.sub("", value)).strip()
+            if rest:
+                failures.append(f"full pool: {sel.strip()} sets "
+                                f"{prop}: {value.strip()}")
+    return failures
+
+
+def test_waiting_count(world: World) -> list[str]:
+    """The pool with queued requests shows +N waiting; other pools show
+    nothing. The text is normal colour; only the dot is amber."""
+    failures = []
+    world.keeper.settings = replace(
+        world.settings,
+        pools={**world.settings.pools, "wait": 2, "other": 1},
+        profiles={**world.settings.profiles,
+                  "wait": lane.Profile(name="wait", pool="wait",
+                                       cost=1, model="Wait"),
+                  "other": lane.Profile(name="other", pool="other",
+                                        cost=1, model="Other")})
+    # Fill the wait pool with 2 leases.
+    conn = sqlite3.connect(world.db, isolation_level=None, timeout=30)
+    for issue in (810, 811):
+        conn.execute(
+            "INSERT INTO leases (repo, issue, harness, profile, model, pool, "
+            "cost, branch, base, worktree, clone, tmux_session, window, "
+            "session, state, state_since, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (REPO, issue, "hermes", "wait", "Wait", "wait", 1,
+             f"lane/{issue}", "origin/main", f"/wt/tooling-{issue}", "/clone",
+             "0", f"tooling-{issue}", "coord-a", "busy", time.time(),
+             time.time()))
+    # Fill the other pool with 1 lease.
+    conn.execute(
+        "INSERT INTO leases (repo, issue, harness, profile, model, pool, "
+        "cost, branch, base, worktree, clone, tmux_session, window, "
+        "session, state, state_since, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (REPO, 814, "hermes", "other", "Other", "other", 1,
+         "lane/814", "origin/main", "/wt/tooling-814", "/clone",
+         "0", "tooling-814", "coord-a", "busy", time.time(), time.time()))
+    conn.close()
+    # Add two requests for the wait pool and one for the other pool.
+    for issue in (812, 813):
+        body = world.claim_body(issue=issue)
+        body["profile"] = "wait"
+        body["queue_percent"] = 100
+        status, answer = world.call("/api/queue",
+                                    token=TOKENS["writer"], method="POST",
+                                    body=body)
+        if status != 200:
+            failures.append(f"waiting: enqueue {issue} failed: {answer!r}")
+    # Add one request for the other pool.
+    body = world.claim_body(issue=815)
+    body["profile"] = "other"
+    body["queue_percent"] = 100
+    status, answer = world.call("/api/queue",
+                                token=TOKENS["writer"], method="POST",
+                                body=body)
+    if status != 200:
+        failures.append(f"waiting: enqueue 815 failed: {answer!r}")
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"waiting: GET / answered {status}"]
+    now = now_of(page)
+    # The wait pool should show +2 waiting, not +3 (which would include
+    # a hypothetical request for another pool).
+    if "+2 waiting" not in now:
+        failures.append(f"waiting: '+2 waiting' not found: {now[:500]!r}")
+    # The waiting class is what gives the count its amber dot.
+    if 'class="waiting"' not in now:
+        failures.append(f"waiting: no waiting class: {now[:500]!r}")
+    return failures
+
+
+def test_slot_zero_size(world: World) -> list[str]:
+    """size 0 renders as 0 / 0 with no squares."""
+    failures = []
+    world.keeper.settings = replace(
+        world.settings, pools={**world.settings.pools, "empty": 0})
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"zero size: GET / answered {status}"]
+    now = now_of(page)
+    if "0 / 0" not in now:
+        failures.append(f"zero size: '0 / 0' not found: {now[:200]!r}")
+    if 'class="slot"' in now and "empty" in now:
+        # Make sure we're not matching slots from other pools
+        for line in now.split("<div class=\"pool\""):
+            if '"empty"' in line or 'name">empty' in line:
+                if 'class="slot"' in line:
+                    failures.append(f"zero size: empty pool has slots: "
+                                    f"{line[:200]!r}")
+    return failures
+
+
+def test_aria_label(world: World) -> list[str]:
+    """The aria-label text is exact."""
+    failures = []
+    world.keeper.settings = replace(
+        world.settings, pools={**world.settings.pools, "aria": 3})
+    # Use 2 units.
+    conn = sqlite3.connect(world.db, isolation_level=None, timeout=30)
+    for issue in (820, 821):
+        conn.execute(
+            "INSERT INTO leases (repo, issue, harness, profile, model, pool, "
+            "cost, branch, base, worktree, clone, tmux_session, window, "
+            "session, state, state_since, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (REPO, issue, "hermes", "aria", "Aria", "aria", 1,
+             f"lane/{issue}", "origin/main", f"/wt/tooling-{issue}", "/clone",
+             "0", f"tooling-{issue}", "coord-a", "busy", time.time(),
+             time.time()))
+    conn.close()
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"aria label: GET / answered {status}"]
+    now = now_of(page)
+    expected = 'aria-label="aria: 2 of 3 units taken, 0 waiting"'
+    if expected not in now:
+        failures.append(f"aria label: expected {expected!r} not found: "
+                        f"{now[:500]!r}")
+    return failures
+
+
+def test_meter_status(world: World) -> list[str]:
+    """The status at 69.9, 70, 89.9, 90 and 100."""
+    failures = []
+    world.now = NOW
+    # Each pool needs a unique name since window must be unique per pool.
+    pools = {"m69": 1, "m70": 1, "m89": 1, "m90": 1, "m100": 1}
+    world.keeper.settings = replace(
+        world.settings,
+        pools={**world.settings.pools, **pools})
+    quotas = [
+        {"pool": "m69", "window": "5h", "used_percent": 69.9,
+         "resets_at": NOW + 3600, "fetched_at": NOW},
+        {"pool": "m70", "window": "5h", "used_percent": 70.0,
+         "resets_at": NOW + 3600, "fetched_at": NOW},
+        {"pool": "m89", "window": "5h", "used_percent": 89.9,
+         "resets_at": NOW + 3600, "fetched_at": NOW},
+        {"pool": "m90", "window": "5h", "used_percent": 90.0,
+         "resets_at": NOW + 3600, "fetched_at": NOW},
+        {"pool": "m100", "window": "5h", "used_percent": 100.0,
+         "resets_at": NOW + 3600, "fetched_at": NOW},
+    ]
+    status, _ = post_quota(world, quotas)
+    if status != 200:
+        return [f"meter status: post answered {status}"]
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"meter status: GET / answered {status}"]
+    now = now_of(page)
+    vals = re.findall(r'aria-valuenow="(\d+)"', now)
+    for v in ("69", "70", "89", "90", "100"):
+        if v not in vals:
+            failures.append(f"meter status: aria-valuenow {v} missing")
+    for row in now.split('<div class="pool quota">')[1:]:
+        row = row.split('</div>')[0]
+        if 'aria-valuenow="69"' in row:
+            if 'status-ok' not in row:
+                failures.append(f"meter status: 69% has no status-ok")
+            if '69% ok' not in row:
+                failures.append(f"meter status: 69% has no '69% ok'")
+        elif 'aria-valuenow="70"' in row:
+            if 'status-warning' not in row:
+                failures.append(f"meter status: 70% has no status-warning")
+            if '70% warning' not in row:
+                failures.append(f"meter status: 70% has no '70% warning'")
+        elif 'aria-valuenow="89"' in row:
+            if 'status-warning' not in row:
+                failures.append(f"meter status: 89% has no status-warning")
+            if '89% warning' not in row:
+                failures.append(f"meter status: 89% has no '89% warning'")
+        elif 'aria-valuenow="90"' in row:
+            if 'status-critical' not in row:
+                failures.append(f"meter status: 90% has no status-critical")
+            if '90% critical' not in row:
+                failures.append(f"meter status: 90% has no '90% critical'")
+        elif 'aria-valuenow="100"' in row:
+            if 'status-critical' not in row:
+                failures.append(f"meter status: 100% has no status-critical")
+            if '100% critical' not in row:
+                failures.append(f"meter status: 100% has no '100% critical'")
+    return failures
+
+
+def test_meter_tick(world: World) -> list[str]:
+    """The elapsed tick sits at 50 % for both a 5-hour and a week window,
+    clamps to 0 % and 100 % at the boundaries, and is absent when there
+    is no resets_at."""
+    failures = []
+    world.now = NOW
+    pools = {"tick5": 1, "tickw": 1, "tickp": 1, "tickf": 1, "tickn": 1}
+    world.keeper.settings = replace(
+        world.settings,
+        pools={**world.settings.pools, **pools})
+    # Post most quotas through the API; the no-resets_at row must be
+    # written directly because the validator requires resets_at.
+    api_quotas = [
+        {"pool": "tick5", "window": "5h", "used_percent": 50.0,
+         "resets_at": NOW + 2.5 * 3600, "fetched_at": NOW},
+        {"pool": "tickw", "window": "week", "used_percent": 50.0,
+         "resets_at": NOW + 3.5 * 86400, "fetched_at": NOW},
+        {"pool": "tickp", "window": "5h", "used_percent": 30.0,
+         "resets_at": NOW - 3600, "fetched_at": NOW},
+        {"pool": "tickf", "window": "5h", "used_percent": 30.0,
+         "resets_at": NOW + 10 * 3600, "fetched_at": NOW},
+    ]
+    status, _ = post_quota(world, api_quotas)
+    if status != 200:
+        return [f"meter tick: post answered {status}"]
+    # Write the no-resets_at row directly to the database.
+    conn = sqlite3.connect(world.db, isolation_level=None, timeout=30)
+    conn.execute(
+        "INSERT INTO quota (pool, window, used_percent, resets_at, "
+        "fetched_at, error) VALUES (?, ?, ?, ?, ?, ?)",
+        ("tickn", "5h", 30.0, None, NOW, ""))
+    conn.close()
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"meter tick: GET / answered {status}"]
+    now = now_of(page)
+    # Middle of 5h: 50%
+    if 'style="left:50.0%"' not in now:
+        failures.append(f"meter tick: 50% tick not found: {now[:500]!r}")
+    # Middle of week: 50%
+    if now.count('style="left:50.0%"') < 2:
+        failures.append(f"meter tick: expected two 50% ticks: {now[:500]!r}")
+    # Past resets_at: should have 100%
+    if 'style="left:100.0%"' not in now:
+        failures.append(f"meter tick: 100% clamp not found: {now[:500]!r}")
+    # Future past length: should have 0%
+    if 'style="left:0.0%"' not in now:
+        failures.append(f"meter tick: 0% clamp not found: {now[:500]!r}")
+    # No resets_at: no tick at all
+    tick_count = now.count('class="tick"')
+    if tick_count != 4:
+        failures.append(f"meter tick: {tick_count} ticks, expected 4: "
+                        f"{now[:500]!r}")
+    return failures
+
+
+def test_meter_aria_valuenow(world: World) -> list[str]:
+    """aria-valuenow is right for various percents."""
+    failures = []
+    world.now = NOW
+    pools = {"av0": 1, "av50": 1, "av100": 1}
+    world.keeper.settings = replace(
+        world.settings,
+        pools={**world.settings.pools, **pools})
+    quotas = [
+        {"pool": "av0", "window": "5h", "used_percent": 0.0,
+         "resets_at": NOW + 3600, "fetched_at": NOW},
+        {"pool": "av50", "window": "5h", "used_percent": 50.5,
+         "resets_at": NOW + 3600, "fetched_at": NOW},
+        {"pool": "av100", "window": "5h", "used_percent": 100.0,
+         "resets_at": NOW + 3600, "fetched_at": NOW},
+    ]
+    status, _ = post_quota(world, quotas)
+    if status != 200:
+        return [f"meter aria: post answered {status}"]
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"meter aria: GET / answered {status}"]
+    now = now_of(page)
+    if 'aria-valuenow="0"' not in now:
+        failures.append(f"meter aria: 0% not found: {now[:300]!r}")
+    if 'aria-valuenow="50"' not in now:
+        failures.append(f"meter aria: 50% not found: {now[:300]!r}")
+    if 'aria-valuenow="100"' not in now:
+        failures.append(f"meter aria: 100% not found: {now[:300]!r}")
+    return failures
+
+
+def test_meter_no_bar_for_stale(world: World) -> list[str]:
+    """Stale and error rows have no bar."""
+    failures = []
+    world.now = NOW
+    pools = {"ns0": 1, "ns1": 1, "ns2": 1}
+    world.keeper.settings = replace(
+        world.settings,
+        pools={**world.settings.pools, **pools})
+    quotas = [
+        # Fresh row with bar
+        {"pool": "ns0", "window": "5h", "used_percent": 50.0,
+         "resets_at": NOW + 3600, "fetched_at": NOW},
+        # Error row: no bar
+        {"pool": "ns1", "error": "timeout", "fetched_at": NOW},
+        # Stale row: no bar
+        {"pool": "ns2", "window": "5h", "used_percent": 30.0,
+         "resets_at": NOW + 3600, "fetched_at": NOW - 901},
+    ]
+    status, _ = post_quota(world, quotas)
+    if status != 200:
+        return [f"meter stale: post answered {status}"]
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"meter stale: GET / answered {status}"]
+    now = now_of(page)
+    # Error and stale rows should not have usage-bar
+    error_stale = now.split("<div class=\"pool quota\">")
+    for segment in error_stale:
+        if "timeout" in segment or "stale since" in segment:
+            if 'class="usage-bar"' in segment:
+                failures.append(f"meter stale: error/stale row has bar: "
+                                f"{segment[:200]!r}")
+    return failures
+
+
 CASES = [
     ("no-token", test_no_token, 1),
     ("reader", test_reader, 1),
@@ -2176,6 +2618,15 @@ CASES = [
     ("quota-role", test_quota_role, 1),
     ("quota-dashboard", test_quota_dashboard, 1),
     ("quota-unconfigured", test_quota_dashboard_unconfigured, 1),
+    ("slot-squares", test_slot_squares, 1),
+    ("full-pool-no-warning", test_full_pool_no_warning, 1),
+    ("waiting-count", test_waiting_count, 1),
+    ("zero-size", test_slot_zero_size, 1),
+    ("aria-label", test_aria_label, 1),
+    ("meter-status", test_meter_status, 1),
+    ("meter-tick", test_meter_tick, 1),
+    ("meter-aria", test_meter_aria_valuenow, 1),
+    ("meter-no-stale-bar", test_meter_no_bar_for_stale, 1),
     ("events-role", test_events_roles, 1),
     ("events-change", test_events_change, 1),
     ("events-refused", test_events_refused, 1),
