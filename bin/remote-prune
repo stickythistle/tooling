@@ -107,7 +107,8 @@ cherry_landed() {
 	out=$(git -C "$wt" cherry origin/main HEAD 2>/dev/null)
 	rc=$?
 	[ "$rc" -eq 0 ] || return 2
-	printf '%s\n' "$out" | grep -q '^+' && return 1
+	# No pipe and no temp file: either can fail and read as "no + line", which means landed.
+	[[ $'\n'$out == *$'\n+'* ]] && return 1
 	return 0
 }
 
