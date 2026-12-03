@@ -1864,6 +1864,7 @@ class PullRequest:
 # The states a pull request is in.
 MERGED = "MERGED"
 CLOSED = "CLOSED"
+OPEN = "OPEN"
 
 
 def pr_opened_at(record: dict) -> float | None:
@@ -2391,6 +2392,73 @@ def remote_head(agent: Agent, clone: Path, branch: str) -> str:
     return words[0] if words else ""
 
 
+def base_commit(agent: Agent, clone: Path, base: str) -> str:
+    """The commit the lease's base names, resolved in the clone.
+
+    Empty when the clone cannot name it: a base nobody can resolve
+    proves nothing about what the lane holds.
+    """
+    code, out, _ = agent.run(["git", "-C", str(clone), "rev-parse", "--verify",
+                              "--quiet", f"{base}^{{commit}}"])
+    if code != 0:
+        return ""
+    return out.strip()
+
+
+def commits_beyond(agent: Agent, worktree: Path, base: str,
+                   branch: str) -> int | None:
+    """How many commits the base lacks, across the head and the branch.
+
+    The branch counts too: the cleanup deletes it, and a lane can
+    commit on it and leave its head elsewhere. None when either cannot
+    be read.
+    """
+    code, out, _ = agent.run(["git", "-C", str(worktree), "rev-list",
+                               "--count", "HEAD", f"refs/heads/{branch}",
+                               "--not", base])
+    if code != 0:
+        return None
+    try:
+        return int(out.strip())
+    except ValueError:
+        return None
+
+
+def carries_nothing(agent: Agent, lease: dict) -> bool:
+    """Whether the lane holds nothing that can be lost.
+
+    A clean worktree, a head and a branch with no commit the base
+    lacks, and no branch of its own on the remote. Changes in the
+    worktree refuse the finish.
+    """
+    clone = Path(lease["clone"])
+    worktree = Path(lease["worktree"])
+    base = base_commit(agent, clone, lease["base"])
+    if not base:
+        return False
+    beyond = commits_beyond(agent, worktree, base, lease["branch"])
+    if beyond is None or beyond:
+        return False
+    if remote_head(agent, clone, lease["branch"]):
+        return False
+    status = worktree_status(agent, worktree)
+    if status.strip():
+        raise Refusal("worktree", f"{worktree} is dirty:\n{status.strip()}")
+    return True
+
+
+def check_finishable(lease: dict) -> None:
+    """Refuse unless the lane is idle or stopped.
+
+    A lane that is still working is never taken down: it may be about
+    to hold something.
+    """
+    if lease["state"] not in FINISHABLE:
+        raise Refusal("state", f"lease {lease['id']} is {lease['state']}; "
+                                f"only an idle or a stopped lane can be "
+                                f"taken down")
+
+
 def check_finished(agent: Agent, lease: dict, pr: PullRequest,
                    abandon: bool, branch: str) -> Path:
     """Refuse unless the lane can be taken down.
@@ -2407,10 +2475,7 @@ def check_finished(agent: Agent, lease: dict, pr: PullRequest,
                 "--abandon`" if pr.state == CLOSED else "")
         raise Refusal("pr", f"pull request {pr.number} is {pr.state}, not "
                             f"MERGED{hint}")
-    if lease["state"] not in FINISHABLE:
-        raise Refusal("state", f"lease {lease['id']} is {lease['state']}; "
-                                f"only an idle or a stopped lane can be "
-                                f"taken down")
+    check_finishable(lease)
     worktree = Path(lease["worktree"])
     status = worktree_status(agent, worktree)
     if status.strip():
@@ -3023,9 +3088,21 @@ def cmd_finish(args: argparse.Namespace) -> int:
     if lease is None:
         raise Refusal("lease", f"no lease {args.lease}")
     matched = lease_pr(agent, lease)
+    pr, branch = matched if matched else (None, lease["branch"])
+    if not args.abandon and (pr is None or pr.state == OPEN):
+        # A lane that holds nothing comes down whatever it matched; one
+        # that holds something is refused below.
+        check_finishable(lease)
+        if carries_nothing(agent, lease):
+            # The branch that goes is the lane's own, not the one the
+            # pull request hangs off.
+            promoted = take_down(client, agent, lease,
+                                 Path(lease["worktree"]), pr, OUTCOME_RELEASED,
+                                 lease["branch"])
+            dispatch(client, agent, cfg, promoted)
+            return 0
     if matched is None:
         raise Refusal("pr", f"no pull request for branch {lease['branch']}")
-    pr, branch = matched
     worktree = check_finished(agent, lease, pr, args.abandon, branch)
     outcome = OUTCOME_ABANDONED if args.abandon else OUTCOME_MERGED
     promoted = take_down(client, agent, lease, worktree, pr, outcome,

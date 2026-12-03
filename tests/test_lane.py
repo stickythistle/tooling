@@ -1163,6 +1163,32 @@ def spawn_merged(env: Env, issue: int, number: int = 12,
     return head
 
 
+def spawn_review(env: Env, issue: int, number: int,
+                 state: str = "OPEN") -> str:
+    """A review lane: leased on a pull request's number, holding nothing.
+
+    The pull request under review hangs off `review/<number>`, the
+    lane's worktree has that branch checked out at the base, and the
+    lane's own branch is at the base as well.
+
+    The head it cut is returned, or an empty string when the lane could
+    not be set up.
+    """
+    spawn = env.spawn(issue)
+    if spawn.returncode != 0:
+        return ""
+    worktree = lane_worktree(env, issue)
+    head = git_out(worktree, "rev-parse", "HEAD")
+    reviewed = f"review/{number}"
+    subprocess.run(["git", "-C", str(env.clone), "branch", reviewed, head],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(worktree), "checkout", "-q", reviewed],
+                   check=True, capture_output=True)
+    set_pr(env, reviewed, number, state, head)
+    env.set_pane(f"tooling-{issue}", HERMES_IDLE)
+    return head
+
+
 # ----- the cases ------------------------------------------------------------
 
 def test_race(env: Env) -> list[str]:
@@ -2106,6 +2132,9 @@ def test_finish_merged(env: Env) -> list[str]:
     leases = env.leases()
     if not leases or leases[0]["state"] != "released":
         failures.append(f"finish merged: the lease was not released: {leases}")
+    elif leases[0].get("outcome") != "merged":
+        failures.append(f"finish merged: the lane was not recorded as "
+                        f"merged: {leases[0]}")
     if "--remove-label" not in env.log("gh.log"):
         failures.append("finish merged: the label was not taken off")
     return failures
@@ -2197,12 +2226,18 @@ def untouched(env: Env, issue: int, failures: list[str], why: str) -> None:
 
 
 def test_finish_open_pr(env: Env) -> list[str]:
-    """An open pull request leaves the lane alone."""
+    """An open pull request leaves the lane alone.
+
+    The lane pushed the branch the pull request hangs off, so it holds
+    work the remote carries.
+    """
     failures = []
     spawn = env.spawn(5)
     if spawn.returncode != 0:
         return ["finish open pr: the spawn failed"]
     head = git_out(lane_worktree(env, 5), "rev-parse", "HEAD")
+    subprocess.run(["git", "-C", str(env.clone), "push", "-q", "origin",
+                    lease_branch(5, 1)], check=True, capture_output=True)
     set_pr(env, lease_branch(5, 1), 12, "OPEN", head)
     env.set_pane("tooling-5", HERMES_IDLE)
     result = env.run("finish", "1")
@@ -2273,20 +2308,374 @@ def test_finish_head_mismatch(env: Env) -> list[str]:
 
 
 def test_finish_no_pr(env: Env) -> list[str]:
-    """A branch with no pull request is left alone."""
+    """A lane that holds nothing and opened no pull request comes down.
+
+    The lane holds nothing: no commit beyond its base, no branch on the
+    remote, a clean worktree. Nothing to lose, so the lane goes down
+    (#331).
+    """
     failures = []
     spawn = env.spawn(5)
     if spawn.returncode != 0:
         return ["finish no pr: the spawn failed"]
     env.set_pane("tooling-5", HERMES_IDLE)
     result = env.run("finish", "1")
+    if result.returncode != 0:
+        return [f"finish no pr: the finish failed: {result.stderr.strip()!r}"]
+    if lane_worktree(env, 5).exists():
+        failures.append("finish no pr: the worktree is still there")
+    if branch_exists(env, lease_branch(5, 1)):
+        failures.append("finish no pr: the branch is still there")
+    row = lease_row(env, 1)
+    if row.get("state") != "released":
+        failures.append(f"finish no pr: the lease was not released: {row}")
+    elif row.get("outcome") != "released":
+        failures.append(f"finish no pr: the lane was not recorded as "
+                        f"released: {row}")
+    return failures
+
+
+def test_finish_review_lane(env: Env) -> list[str]:
+    """A review lane that holds nothing comes down (#331).
+
+    The lane was leased on the number of the pull request under review,
+    so the lookup finds that pull request, and the pull request belongs
+    to someone else. The lane holds nothing: no commit beyond its base,
+    no branch on the remote, a clean worktree. With no pull request of
+    its own to wait for, the lane comes down, and the branch under
+    review stays.
+    """
+    failures = []
+    if not spawn_review(env, 330, 330):
+        return ["finish review lane: the spawn failed"]
+    result = env.run("finish", "1")
+    if result.returncode != 0:
+        return [f"finish review lane: the finish failed: "
+                f"{result.stderr.strip()!r}"]
+    if lane_worktree(env, 330).exists():
+        failures.append("finish review lane: the worktree is still there")
+    if branch_exists(env, lease_branch(330, 1)):
+        failures.append("finish review lane: the lane's branch is still "
+                        "there")
+    if not branch_exists(env, "review/330"):
+        failures.append("finish review lane: the branch under review was "
+                        "deleted")
+    row = lease_row(env, 1)
+    if row.get("state") != "released":
+        failures.append(f"finish review lane: the lease was not released: "
+                        f"{row}")
+    elif row.get("outcome") != "released":
+        failures.append(f"finish review lane: the lane was not recorded as "
+                        f"released: {row}")
+    return failures
+
+
+def test_finish_review_lane_dirty(env: Env) -> list[str]:
+    """A review lane with changes in its worktree is left alone.
+
+    The worktree holds work the lane never pushed, and there is nowhere
+    else to keep it.
+    """
+    failures = []
+    if not spawn_review(env, 330, 330):
+        return ["finish review lane dirty: the spawn failed"]
+    worktree = lane_worktree(env, 330)
+    (worktree / "notes").write_text("work in progress\n")
+    result = env.run("finish", "1")
     if result.returncode == 0:
-        failures.append("finish no pr: the lane was taken down with no pull "
-                        "request")
-    elif lease_branch(5, 1) not in result.stderr:
-        failures.append(f"finish no pr: the refusal did not name the branch: "
+        failures.append("finish review lane dirty: the lane was taken down "
+                        "with changes in the worktree")
+    elif "ERR worktree:" not in result.stderr:
+        failures.append("finish review lane dirty: the refusal did not name "
+                        f"the worktree: {result.stderr.strip()!r}")
+    untouched(env, 330, failures, "finish review lane dirty")
+    return failures
+
+
+def test_finish_review_lane_commits(env: Env) -> list[str]:
+    """A review lane that committed and did not push is left alone.
+
+    The commit is in the worktree and nowhere else: taking the lane
+    down would take it with it.
+    """
+    failures = []
+    if not spawn_review(env, 330, 330):
+        return ["finish review lane commits: the spawn failed"]
+    worktree = lane_worktree(env, 330)
+    subprocess.run(["git", "-C", str(worktree), "-c",
+                    "user.email=t@example.com", "-c", "user.name=T",
+                    "commit", "--allow-empty", "-q", "-m", "wip"], check=True,
+                   capture_output=True)
+    result = env.run("finish", "1")
+    if result.returncode == 0:
+        failures.append("finish review lane commits: the lane was taken "
+                        "down with a commit it never pushed")
+    elif "OPEN" not in result.stderr:
+        failures.append("finish review lane commits: the refusal did not "
+                        f"name the pull request's state: "
                         f"{result.stderr.strip()!r}")
-    untouched(env, 5, failures, "finish no pr")
+    untouched(env, 330, failures, "finish review lane commits")
+    return failures
+
+
+def test_finish_detached_head_commit(env: Env) -> list[str]:
+    """A lane that committed and left its head behind is left alone.
+
+    The commit is on the lane's branch and nowhere else, and the
+    cleanup deletes that branch: taking the lane down would take the
+    commit with it.
+    """
+    failures = []
+    spawn = env.spawn(5)
+    if spawn.returncode != 0:
+        return ["finish detached head: the spawn failed"]
+    worktree = lane_worktree(env, 5)
+    subprocess.run(["git", "-C", str(worktree), "-c",
+                    "user.email=t@example.com", "-c", "user.name=T",
+                    "commit", "--allow-empty", "-q", "-m", "wip"], check=True,
+                   capture_output=True)
+    ahead = git_out(worktree, "rev-parse", "HEAD")
+    base = git_out(env.clone, "rev-parse", "origin/main")
+    subprocess.run(["git", "-C", str(worktree), "checkout", "-q", "--detach",
+                    base], check=True, capture_output=True)
+    env.set_pane("tooling-5", HERMES_IDLE)
+    result = env.run("finish", "1")
+    if result.returncode == 0:
+        failures.append("finish detached head: the lane was taken down with "
+                        "a commit on its branch")
+    elif lease_branch(5, 1) not in result.stderr:
+        failures.append("finish detached head: the refusal did not name the "
+                        f"branch: {result.stderr.strip()!r}")
+    if not lane_worktree(env, 5).exists():
+        failures.append("finish detached head: the worktree is gone")
+    if git_out(env.clone, "rev-parse", lease_branch(5, 1)) != ahead:
+        failures.append("finish detached head: the branch lost its commit")
+    if "tooling-5" not in (env.sockets / "windows").read_text():
+        failures.append("finish detached head: the window was closed")
+    row = lease_row(env, 1)
+    if row.get("state") == "released":
+        failures.append(f"finish detached head: the lease was released: "
+                        f"{row}")
+    return failures
+
+
+def test_finish_renamed_branch_away(env: Env) -> list[str]:
+    """A lane that renamed its branch away is left alone.
+
+    The branch the cleanup would delete is gone, and the commit is on
+    the branch the lane renamed it to: the finish refuses before it
+    removes anything.
+    """
+    failures = []
+    spawn = env.spawn(5)
+    if spawn.returncode != 0:
+        return ["finish renamed away: the spawn failed"]
+    worktree = lane_worktree(env, 5)
+    subprocess.run(["git", "-C", str(worktree), "-c",
+                    "user.email=t@example.com", "-c", "user.name=T",
+                    "commit", "--allow-empty", "-q", "-m", "wip"], check=True,
+                   capture_output=True)
+    ahead = git_out(worktree, "rev-parse", "HEAD")
+    subprocess.run(["git", "-C", str(worktree), "branch", "-q", "-m", "away"],
+                   check=True, capture_output=True)
+    base = git_out(env.clone, "rev-parse", "origin/main")
+    subprocess.run(["git", "-C", str(worktree), "checkout", "-q", "-b",
+                    "scratch", base], check=True, capture_output=True)
+    env.set_pane("tooling-5", HERMES_IDLE)
+    result = env.run("finish", "1")
+    if result.returncode == 0:
+        failures.append("finish renamed away: the lane was taken down with "
+                        "its branch renamed away")
+    elif lease_branch(5, 1) not in result.stderr:
+        failures.append("finish renamed away: the refusal did not name the "
+                        f"branch: {result.stderr.strip()!r}")
+    if not lane_worktree(env, 5).exists():
+        failures.append("finish renamed away: the worktree is gone")
+    if git_out(env.clone, "rev-parse", "away") != ahead:
+        failures.append("finish renamed away: the renamed branch lost its "
+                        "commit")
+    if "tooling-5" not in (env.sockets / "windows").read_text():
+        failures.append("finish renamed away: the window was closed")
+    row = lease_row(env, 1)
+    if row.get("state") == "released":
+        failures.append(f"finish renamed away: the lease was released: "
+                        f"{row}")
+    return failures
+
+
+def test_finish_busy_review_lane(env: Env) -> list[str]:
+    """A lane that is still working is left alone.
+
+    The lane holds nothing, but it is running: it may be about to hold
+    something.
+    """
+    failures = []
+    if not spawn_review(env, 330, 330):
+        return ["finish busy review lane: the spawn failed"]
+    env.set_pane("tooling-330", HERMES_BUSY)
+    result = env.run("finish", "1")
+    if result.returncode == 0:
+        failures.append("finish busy review lane: the lane was taken down "
+                        "while it was still working")
+    elif "ERR state:" not in result.stderr:
+        failures.append("finish busy review lane: the refusal did not name "
+                        f"the state: {result.stderr.strip()!r}")
+    untouched(env, 330, failures, "finish busy review lane")
+    return failures
+
+
+def test_finish_busy_dirty_review_lane(env: Env) -> list[str]:
+    """A busy lane is refused as busy, whatever its worktree holds.
+
+    The lane is still working, so it is refused as busy before its
+    worktree is judged.
+    """
+    failures = []
+    if not spawn_review(env, 330, 330):
+        return ["finish busy dirty review lane: the spawn failed"]
+    (lane_worktree(env, 330) / "notes").write_text("work in progress\n")
+    env.set_pane("tooling-330", HERMES_BUSY)
+    result = env.run("finish", "1")
+    if result.returncode == 0:
+        failures.append("finish busy dirty review lane: the lane was taken "
+                        "down while it was still working")
+    elif "ERR state:" not in result.stderr:
+        failures.append("finish busy dirty review lane: the refusal did not "
+                        f"name the state: {result.stderr.strip()!r}")
+    untouched(env, 330, failures, "finish busy dirty review lane")
+    return failures
+
+
+def test_finish_closed_pr(env: Env) -> list[str]:
+    """A closed pull request is refused without `--abandon`.
+
+    The lane holds nothing, but a closed pull request is taken down
+    with `lane finish --abandon`, and that is the operator's call.
+    """
+    failures = []
+    if not spawn_review(env, 330, 330, state="CLOSED"):
+        return ["finish closed pr: the spawn failed"]
+    result = env.run("finish", "1")
+    if result.returncode == 0:
+        failures.append("finish closed pr: the lane was taken down with a "
+                        "closed pull request")
+    elif "ERR pr:" not in result.stderr or "CLOSED" not in result.stderr:
+        failures.append("finish closed pr: the refusal did not name the "
+                        f"pull request's state: {result.stderr.strip()!r}")
+    untouched(env, 330, failures, "finish closed pr")
+    return failures
+
+
+def test_finish_unresolvable_base(env: Env) -> list[str]:
+    """A lane whose base cannot be resolved is left alone.
+
+    The base is what says what the lane holds, and a base nobody can
+    resolve proves nothing: the lane is refused, and its branch and
+    worktree are left standing.
+    """
+    failures = []
+    spawn = env.spawn(5)
+    if spawn.returncode != 0:
+        return ["finish unresolvable base: the spawn failed"]
+    worktree = lane_worktree(env, 5)
+    subprocess.run(["git", "-C", str(worktree), "-c",
+                    "user.email=t@example.com", "-c", "user.name=T",
+                    "commit", "--allow-empty", "-q", "-m", "wip"], check=True,
+                   capture_output=True)
+    ahead = git_out(worktree, "rev-parse", "HEAD")
+    base = git_out(env.clone, "rev-parse", "origin/main")
+    subprocess.run(["git", "-C", str(worktree), "reset", "-q", "--hard", base],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(env.clone), "update-ref", "-d",
+                    "refs/remotes/origin/main"], check=True,
+                   capture_output=True)
+    env.set_pane("tooling-5", HERMES_IDLE)
+    result = env.run("finish", "1")
+    if result.returncode == 0:
+        failures.append("finish unresolvable base: the lane was taken down "
+                        "with a base nobody can resolve")
+    elif lease_branch(5, 1) not in result.stderr:
+        failures.append("finish unresolvable base: the refusal did not name "
+                        f"the branch: {result.stderr.strip()!r}")
+    if not lane_worktree(env, 5).exists():
+        failures.append("finish unresolvable base: the worktree is gone")
+    if not branch_exists(env, lease_branch(5, 1)):
+        failures.append("finish unresolvable base: the branch is gone")
+    if git_out(env.clone, "rev-parse",
+               f"{lease_branch(5, 1)}@{{1}}") != ahead:
+        failures.append("finish unresolvable base: the branch lost its "
+                        "commit")
+    if "tooling-5" not in (env.sockets / "windows").read_text():
+        failures.append("finish unresolvable base: the window was closed")
+    row = lease_row(env, 1)
+    if row.get("state") == "released":
+        failures.append(f"finish unresolvable base: the lease was released: "
+                        f"{row}")
+    return failures
+
+
+def test_finish_merged_holding_work(env: Env) -> list[str]:
+    """A merged lane that pushed its work comes down as merged.
+
+    The lane holds work the remote carries, so it is a merged lane and
+    not a lane that holds nothing: the ending it records is the one it
+    had.
+    """
+    failures = []
+    spawn = env.spawn(5)
+    if spawn.returncode != 0:
+        return ["finish merged holding work: the spawn failed"]
+    worktree = lane_worktree(env, 5)
+    subprocess.run(["git", "-C", str(worktree), "-c",
+                    "user.email=t@example.com", "-c", "user.name=T",
+                    "commit", "--allow-empty", "-q", "-m", "work"], check=True,
+                   capture_output=True)
+    head = git_out(worktree, "rev-parse", "HEAD")
+    branch = lease_branch(5, 1)
+    subprocess.run(["git", "-C", str(env.clone), "push", "-q", "origin",
+                    branch], check=True, capture_output=True)
+    set_pr(env, branch, 21, "MERGED", head)
+    env.set_pane("tooling-5", HERMES_IDLE)
+    result = env.run("finish", "1")
+    if result.returncode != 0:
+        return [f"finish merged holding work: the finish failed: "
+                f"{result.stderr.strip()!r}"]
+    if worktree.exists():
+        failures.append("finish merged holding work: the worktree is still "
+                        "there")
+    row = lease_row(env, 1)
+    if row.get("state") != "released":
+        failures.append(f"finish merged holding work: the lease was not "
+                        f"released: {row}")
+    elif row.get("outcome") != "merged":
+        failures.append(f"finish merged holding work: the lane was not "
+                        f"recorded as merged: {row}")
+    return failures
+
+
+def test_finish_merged_leaves_a_review_lane(env: Env) -> list[str]:
+    """The `--merged` sweep leaves a review lane alone.
+
+    A sweep takes down the lanes whose pull requests merged. A review
+    still running is none of them, so the sweep leaves a lane holding
+    nothing alone as well.
+    """
+    failures = []
+    if not spawn_review(env, 330, 330):
+        return ["finish merged review lane: the spawn failed"]
+    result = env.run("finish", "--merged", extra={"LANE_SESSION": "coord-a"})
+    if result.returncode != 0:
+        failures.append(f"finish merged review lane: the sweep failed: "
+                        f"{result.stderr.strip()!r}")
+    if not lane_worktree(env, 330).exists():
+        failures.append("finish merged review lane: the worktree is gone")
+    if not branch_exists(env, lease_branch(330, 1)):
+        failures.append("finish merged review lane: the lane's branch is "
+                        "gone")
+    row = lease_row(env, 1)
+    if row.get("state") == "released":
+        failures.append(f"finish merged review lane: the lease was "
+                        f"released: {row}")
     return failures
 
 
@@ -6110,6 +6499,17 @@ CASES = [
     ("finish-dirty", test_finish_dirty),
     ("finish-head-mismatch", test_finish_head_mismatch),
     ("finish-no-pr", test_finish_no_pr),
+    ("finish-review-lane", test_finish_review_lane),
+    ("finish-review-lane-dirty", test_finish_review_lane_dirty),
+    ("finish-review-lane-commits", test_finish_review_lane_commits),
+    ("finish-detached-head-commit", test_finish_detached_head_commit),
+    ("finish-renamed-branch-away", test_finish_renamed_branch_away),
+    ("finish-busy-review-lane", test_finish_busy_review_lane),
+    ("finish-busy-dirty-review-lane", test_finish_busy_dirty_review_lane),
+    ("finish-closed-pr", test_finish_closed_pr),
+    ("finish-unresolvable-base", test_finish_unresolvable_base),
+    ("finish-merged-holding-work", test_finish_merged_holding_work),
+    ("finish-merged-review-lane", test_finish_merged_leaves_a_review_lane),
     ("finish-renamed-branch", test_finish_renamed_branch),
     ("finish-abandon-renamed-branch", test_finish_abandon_renamed_branch),
     ("finish-abandon", test_finish_abandon),
