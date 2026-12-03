@@ -14,6 +14,7 @@ prints is pinned against the bench it was given.
 """
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,11 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REMOTE_PRUNE = REPO_ROOT / "bin" / "remote-prune"
+
+# A cherry tail past a pipe buffer.
+BIG_TAIL_BYTES = 256 * 1024
+BIG_TAIL_LINE = "-" * 128 + "\n"
+BIG_TAIL = BIG_TAIL_LINE * (BIG_TAIL_BYTES // len(BIG_TAIL_LINE))
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +159,103 @@ esac
     return fake
 
 
+def install_cherry_git(fakebin: Path) -> None:
+    """Put a fake git in `fakebin`: the real git, with `cherry` answered
+    from a file.
+
+    The verdict `git cherry` gives, and how long it takes to give it, is
+    what this suite varies; every other git call is forwarded, so the
+    worktrees, the fetch and the reflog still answer for themselves.
+    """
+    script = f"""#!/bin/bash
+for arg in "$@"; do
+  if [ "$arg" = "cherry" ]; then
+    cat "${{FAKE_CHERRY_FILE}}"
+    exit "${{FAKE_CHERRY_RC:-0}}"
+  fi
+done
+exec "{shutil.which('git')}" "$@"
+"""
+    (fakebin / "git").write_text(script)
+    (fakebin / "git").chmod(0o755)
+
+
+def make_cherry_fake(tmpdir: Path, bench_names: tuple) -> Path:
+    """A fake ssh listing only the named bench dirs, and a fake git.
+
+    The ssh answers the bench-info query with an mtime of now (so the
+    fresh-branch signal stays quiet) and the idle query with a size, so
+    a tree that reads as carrying work lands in the idle block.
+    """
+    fake = tmpdir / "cherrybin"
+    fake.mkdir()
+    block = "\n".join(f'echo "{n}"' for n in bench_names) + "\n"
+    script = f"""#!/bin/bash
+HOST=$1; shift
+CMD="$*"
+case "$HOST" in
+  fakehost)
+    if [[ "$CMD" == "ls -1 \\$HOME/bench"* ]]; then
+{block}    elif [[ "$CMD" == flock*".reap.lock"* ]]; then
+      cat
+    elif [ "$1" = "bash" ] && [ "$2" = "-s" ]; then
+      shift 3
+      if [ "$#" -eq 1 ]; then
+        echo "$(date +%s) 99999"
+      else
+        cat > /dev/null
+        echo "4096"
+      fi
+    fi
+    ;;
+esac
+"""
+    (fake / "ssh").write_text(script)
+    (fake / "ssh").chmod(0o755)
+    install_cherry_git(fake)
+    return fake
+
+
+def cherry_landed_source() -> str:
+    """The `cherry_landed` function, read out of the script.
+
+    The file-size case runs the function on its own, so the text under
+    test has to be the script's own.
+    """
+    lines = REMOTE_PRUNE.read_text().splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("cherry_landed()"):
+            for j in range(i + 1, len(lines)):
+                if lines[j] == "}":
+                    return "\n".join(lines[i:j + 1]) + "\n"
+    raise ValueError("cherry_landed not found in bin/remote-prune")
+
+
+def run_cherry_landed(tmpdir: Path, cherry_file: Path, cherry_rc: int,
+                      worktree: Path, fakebin: Path,
+                      file_limit_kb: int = 0) -> subprocess.CompletedProcess:
+    """Run the script's own `cherry_landed` against a stubbed cherry.
+
+    The function is run on its own because a file-size limit belongs to
+    the whole process: under it, a match that has to write a file
+    cannot. `file_limit_kb` puts the limit on the subprocess, in the
+    1 KiB blocks `ulimit -f` counts.
+    """
+    func = tmpdir / "cherry_landed.sh"
+    func.write_text(cherry_landed_source())
+    limit = "ulimit -f %d; " % file_limit_kb if file_limit_kb else ""
+    env = {
+        "PATH": os.pathsep.join([str(fakebin), "/usr/bin", "/bin"]),
+        "FAKE_CHERRY_FILE": str(cherry_file),
+        "FAKE_CHERRY_RC": str(cherry_rc),
+    }
+    return subprocess.run(
+        ["bash", "-c",
+         limit + 'set -euo pipefail; set +e; . "$1"; cherry_landed "$2"',
+         "_", str(func), str(worktree)],
+        capture_output=True, text=True, env=env)
+
+
 def make_bench_fake(tmpdir: Path, bench_names: tuple,
                     mtime_expr: str, size: int = 777) -> Path:
     """A fake ssh that lists exactly `bench_names` and answers the
@@ -254,6 +357,13 @@ def assert_not_in(label: str, needle: str, haystack: str,
                   failures: list) -> None:
     if needle in haystack:
         fail(failures, label, f"{needle!r} should not appear in {haystack!r}")
+
+
+def report_block(out: str, header: str) -> str:
+    """The names under a report header, up to the next header."""
+    if header not in out:
+        return ""
+    return out.split(header)[-1].split("==>")[0]
 
 
 # ---------------------------------------------------------------------------
@@ -973,6 +1083,148 @@ def test_prune_idle_many_records_keeps_the_held_tree(failures: list) -> None:
                  f"stdout={r.stdout!r}")
 
 
+def test_cherry_landed_reads_a_big_cherry(failures: list) -> None:
+    """A `+` line followed by a long tail still reads as carrying work.
+
+    `git cherry` prints a line per commit, and a long branch prints more
+    than a pipe buffer. The verdict is pinned against six cherry
+    outputs: empty, only `-` lines, one `+` line, a `+` line first with
+    a long tail after it, a long tail with the `+` line last, and a
+    cherry that cannot be read.
+
+    The verdict is read off the report: a landed tree is in the "landed,
+    safe to remove" block, a tree carrying work is in the idle block
+    (only its incremental cache is a candidate there), and a tree whose
+    cherry could not be read is in the "no local worktree" block.
+    """
+    rows = [
+        ("an empty cherry", "", 0, "landed"),
+        ("only minus lines", "-a\n-b\n-c\n", 0, "landed"),
+        ("one plus line", "+a\n", 0, "carrying"),
+        ("a plus line first, then a big tail", "+a\n" + BIG_TAIL, 0,
+         "carrying"),
+        ("a big tail, then the plus line", BIG_TAIL + "+a\n", 0, "carrying"),
+        ("a cherry that cannot be read", "+a\n", 7, "unknown"),
+    ]
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        wt = add_fresh_branch_worktree(project, tmp, "wt-big", dirty=False)
+        # Clean and settled, so the cherry is the only signal left: the
+        # tree reaches the landed block when the cherry says landed.
+        state = tmp / "state"
+        state.mkdir()
+        tip = git(wt, "rev-parse", "HEAD").stdout.strip()
+        write_lane_final(state, wt, tip)
+        fake = make_cherry_fake(tmp, ("wt_big",))
+        for label, content, rc, expected in rows:
+            cherry = tmp / ("cherry-%s.txt" % label.replace(" ", "-"))
+            cherry.write_text(content)
+            r = run_prune(project, fake, env_extra={
+                "AGENT_STATE_DIR": str(state),
+                "REMOTE_PRUNE_IDLE_DAYS": "0",
+                "FAKE_CHERRY_FILE": str(cherry),
+                "FAKE_CHERRY_RC": str(rc),
+            })
+            if r.returncode != 0:
+                fail(failures, f"{label}: exit code",
+                     f"got {r.returncode}, stderr={r.stderr!r}")
+                continue
+            out = r.stdout
+            landed = report_block(out, "landed, safe to remove")
+            idle = report_block(out, "idle >=")
+            unknown = report_block(out, "left alone, no local worktree")
+            if expected == "landed":
+                if "wt_big" not in landed:
+                    fail(failures, f"{label}: reads as landed",
+                         f"not in the landed block: {out!r}")
+            elif expected == "carrying":
+                if "wt_big" not in idle:
+                    fail(failures, f"{label}: reads as carrying work",
+                         f"not in the idle block: {out!r}")
+                if "wt_big" in landed:
+                    fail(failures, f"{label}: reads as landed",
+                         f"in the landed block: {out!r}")
+            else:
+                if "wt_big" not in unknown:
+                    fail(failures, f"{label}: reads as cannot tell",
+                         f"not in the unknown block: {out!r}")
+
+
+def test_cherry_landed_under_a_file_limit(failures: list) -> None:
+    """The verdict is independent of a file the match has to write.
+
+    A here-string is written to a temp file before the match runs, so a
+    file-size limit turns it into a failure that reads as "no + line",
+    which means landed. The function is run on its own under
+    `ulimit -f 64`, against the `+`-first big cherry: it has to answer
+    1, carrying work.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        wt = add_fresh_branch_worktree(project, tmp, "wt-big", dirty=False)
+        fakebin = tmp / "cherrybin"
+        fakebin.mkdir()
+        install_cherry_git(fakebin)
+        cherry = tmp / "cherry-big.txt"
+        cherry.write_text("+a\n" + BIG_TAIL)
+        r = run_cherry_landed(tmp, cherry, 0, wt, fakebin, file_limit_kb=64)
+        if r.returncode != 1:
+            fail(failures, "cherry verdict under a file limit",
+                 f"want 1, got {r.returncode}, stderr={r.stderr!r}")
+
+
+def test_prune_keeps_a_bench_dir_whose_cherry_carries_work(failures: list) -> None:
+    """What the verdict decides: a branch carrying work keeps its bench dir.
+
+    The dry run says which way the cherry read. This says what the prune
+    does about it: a bench dir whose branch still carries work survives
+    `--prune`, and the same tree with an empty cherry goes.
+    """
+    big = BIG_TAIL
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, _ = setup_project(tmp)
+        wt = add_fresh_branch_worktree(project, tmp, "wt-big", dirty=False)
+        state = tmp / "state"
+        state.mkdir()
+        tip = git(wt, "rev-parse", "HEAD").stdout.strip()
+        write_lane_final(state, wt, tip)
+        remote_root = tmp / "remote"
+        bench = remote_root / "bench"
+        bench.mkdir(parents=True)
+        (bench / "wt_big").mkdir()
+        fake = make_real_fake(tmp, remote_root)
+        install_cherry_git(fake)
+        cherry = tmp / "cherry-big.txt"
+        cherry.write_text("+a\n" + big)
+        env = {
+            "AGENT_STATE_DIR": str(state),
+            "REMOTE_ROOT": str(remote_root),
+            "FAKE_CHERRY_FILE": str(cherry),
+            "FAKE_CHERRY_RC": "0",
+        }
+        r = run_prune(project, fake, "--prune", env_extra=env)
+        if r.returncode != 0:
+            fail(failures, "carrying-work prune exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        if not (bench / "wt_big").exists():
+            fail(failures, "a branch carrying work lost its bench dir",
+                 f"stdout={r.stdout!r}")
+        # The counter-case: the same tree with an empty cherry does go,
+        # so the tree above survived because of the cherry, not because
+        # the prune cannot delete this shape.
+        cherry.write_text("")
+        r = run_prune(project, fake, "--prune", env_extra=env)
+        if r.returncode != 0:
+            fail(failures, "landed prune exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        if (bench / "wt_big").exists():
+            fail(failures, "a landed tree kept its bench dir",
+                 f"stdout={r.stdout!r}")
+
+
 def main() -> int:
     failures: list = []
     test_dry_run_partitions_bench(failures)
@@ -996,6 +1248,9 @@ def main() -> int:
     test_prune_tree_path_many_records_keeps_the_held_tree(failures)
     test_prune_landed_many_records_keeps_the_held_tree(failures)
     test_prune_idle_many_records_keeps_the_held_tree(failures)
+    test_cherry_landed_reads_a_big_cherry(failures)
+    test_cherry_landed_under_a_file_limit(failures)
+    test_prune_keeps_a_bench_dir_whose_cherry_carries_work(failures)
 
     if failures:
         print("FAIL:")
