@@ -2893,6 +2893,8 @@ def cmd_list(args: argparse.Namespace) -> int:
     leases = all_leases(client)
     read_states(client, agent, leases)
     leases = all_leases(client)
+    if not args.show_all:
+        leases = [lease for lease in leases if lease["state"] != RELEASED]
     now = time.time()
     records = []
     for lease in leases:
@@ -3912,6 +3914,8 @@ def main(argv: list[str] | None = None) -> int:
     listing = commands.add_parser("list", help="show the lanes")
     listing.add_argument("--json", action="store_true", dest="as_json",
                          help="one JSON object per lease")
+    listing.add_argument("--all", action="store_true", dest="show_all",
+                         help="show the released lanes too")
 
     resume = commands.add_parser("resume", help="restart a stopped lane")
     resume.add_argument("lease", type=int, help="the lease number")

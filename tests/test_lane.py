@@ -950,8 +950,8 @@ class Env:
                         "--session", session, *extra)
 
     def leases(self) -> list[dict]:
-        """Every lease the tool has recorded."""
-        result = self.run("list", "--json")
+        """Every lease the tool has recorded, the released ones included."""
+        result = self.run("list", "--json", "--all")
         return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
 
     def requests(self) -> list[dict]:
@@ -1116,6 +1116,18 @@ def stop_lane(env: Env, issue: int) -> None:
     """A lane whose window closed: its lease reads stopped."""
     env.remove_window(f"tooling-{issue}")
     env.leases()
+
+
+def lease_rows(listing: subprocess.CompletedProcess) -> list[dict]:
+    """The leases a listing printed, the requests left out."""
+    rows = []
+    for line in listing.stdout.splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if row.get("kind") == "lease":
+            rows.append(row)
+    return rows
 
 
 def launch_lines(env: Env) -> list[str]:
@@ -3051,6 +3063,97 @@ def test_list_pr(env: Env) -> list[str]:
     if "MERGED" not in listing.stdout:
         failures.append(f"list pr: the list does not show the pull request's "
                         f"state: {listing.stdout!r}")
+    return failures
+
+
+def test_list_hides_the_released_lanes(env: Env) -> list[str]:
+    """The list shows the lanes that are live, and `--all` the ones that ended.
+
+    The record keeps every lease, and a list that carries them all
+    buries the lane that is running.
+    """
+    failures = []
+    if env.spawn(5).returncode != 0:
+        return ["list released: the spawn failed"]
+    if env.spawn(6).returncode != 0:
+        return ["list released: the second spawn failed"]
+    released = env.run("release", "1")
+    if released.returncode != 0:
+        return [f"list released: the release failed: "
+                f"{released.stderr.strip()!r}"]
+    listing = env.run("list")
+    if listing.returncode != 0:
+        failures.append(f"list released: the list failed: "
+                        f"{listing.stderr.strip()!r}")
+    if "tooling-5" in listing.stdout:
+        failures.append(f"list released: the released lane is shown: "
+                        f"{listing.stdout!r}")
+    if "tooling-6" not in listing.stdout:
+        failures.append(f"list released: the live lane is not shown: "
+                        f"{listing.stdout!r}")
+    rows = lease_rows(env.run("list", "--json"))
+    if [row["id"] for row in rows] != [2]:
+        failures.append(f"list released: the JSON list carries more than the "
+                        f"live lane: {rows!r}")
+    listing = env.run("list", "--all")
+    if "tooling-5" not in listing.stdout or "tooling-6" not in listing.stdout:
+        failures.append(f"list released: `--all` does not show both lanes: "
+                        f"{listing.stdout!r}")
+    rows = lease_rows(env.run("list", "--json", "--all"))
+    if [row["id"] for row in rows] != [1, 2]:
+        failures.append(f"list released: `--all` does not show both leases "
+                        f"in JSON: {rows!r}")
+    states = {row["id"]: row["state"] for row in rows}
+    if states.get(1) != "released":
+        failures.append(f"list released: the ended lease does not read as "
+                        f"released: {states!r}")
+    return failures
+
+
+def test_list_with_no_live_lane(env: Env) -> list[str]:
+    """A list with no live lane prints its header and no rows."""
+    failures = []
+    if env.spawn(5).returncode != 0:
+        return ["list no live: the spawn failed"]
+    released = env.run("release", "1")
+    if released.returncode != 0:
+        return [f"list no live: the release failed: "
+                f"{released.stderr.strip()!r}"]
+    listing = env.run("list")
+    if listing.returncode != 0:
+        failures.append(f"list no live: the list failed: "
+                        f"{listing.stderr.strip()!r}")
+    if "REPO#ISSUE" not in listing.stdout:
+        failures.append(f"list no live: the list has no header: "
+                        f"{listing.stdout!r}")
+    if "tooling-5" in listing.stdout:
+        failures.append(f"list no live: the released lane is shown: "
+                        f"{listing.stdout!r}")
+    if lease_rows(env.run("list", "--json")):
+        failures.append("list no live: the JSON list carries a lease")
+    return failures
+
+
+def test_list_shows_a_stopped_lane(env: Env) -> list[str]:
+    """A stopped lane is shown: only the released lanes are left out."""
+    failures = []
+    if env.spawn(5).returncode != 0:
+        return ["list stopped: the spawn failed"]
+    stop_lane(env, 5)
+    listing = env.run("list")
+    if listing.returncode != 0:
+        failures.append(f"list stopped: the list failed: "
+                        f"{listing.stderr.strip()!r}")
+    if "tooling-5" not in listing.stdout:
+        failures.append(f"list stopped: the stopped lane is not shown: "
+                        f"{listing.stdout!r}")
+    rows = lease_rows(env.run("list", "--json"))
+    if [row["id"] for row in rows] != [1]:
+        failures.append(f"list stopped: the JSON list does not carry the "
+                        f"stopped lane: {rows!r}")
+    if rows and rows[0]["state"] != "stopped":
+        failures.append(f"list stopped: the lane does not read as stopped: "
+                        f"{rows!r}")
     return failures
 
 
@@ -6523,6 +6626,9 @@ CASES = [
     ("finish-merged-refusals", test_finish_merged_refusals),
     ("history-facts", test_history_facts),
     ("list-pr", test_list_pr),
+    ("list-released", test_list_hides_the_released_lanes),
+    ("list-no-live", test_list_with_no_live_lane),
+    ("list-stopped", test_list_shows_a_stopped_lane),
     ("pr-created-before-the-lease", test_pr_created_before_the_lease),
     ("spawn-session", test_spawn_session),
     ("harness-without-session", test_harness_without_session),
