@@ -1060,8 +1060,8 @@ def _quota_time(value: object) -> bool:
 def _quota_refusal(snapshot: object) -> str | None:
     """The field that refuses the snapshot, or None when it holds.
 
-    A window row is a percent and two times; an error row is a key and
-    one time.
+    A window row is a percent, a fetch time and a reset time, and the
+    reset time may be none; an error row is a key and one time.
     """
     if not isinstance(snapshot, dict):
         return "quota: a snapshot is not an object"
@@ -1087,8 +1087,11 @@ def _quota_refusal(snapshot: object) -> str | None:
             or not 0 <= used <= 100:
         return (f"quota.used_percent: {used!r} is not a percent between "
                 "0 and 100")
-    if not _quota_time(snapshot.get("resets_at")):
-        return f"quota.resets_at: {snapshot.get('resets_at')!r} is not a time"
+    if "resets_at" not in snapshot:
+        return "quota.resets_at: missing"
+    resets = snapshot["resets_at"]
+    if resets is not None and not _quota_time(resets):
+        return f"quota.resets_at: {resets!r} is not a time"
     return None
 
 
