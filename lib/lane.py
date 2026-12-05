@@ -3624,8 +3624,12 @@ def _quota_answer(url: str, authorization: str,
 
 
 def _quota_row(pool: str, window: str, used_percent: float,
-               resets_at: float, moment: float) -> dict:
-    """One window, as the keeper takes it."""
+               resets_at: float | None, moment: float) -> dict:
+    """One window, as the keeper takes it.
+
+    `resets_at` is None for a window that has not started: the page
+    draws its percent and no tick.
+    """
     return {"pool": pool, "window": window, "used_percent": used_percent,
             "resets_at": resets_at, "fetched_at": moment}
 
@@ -3699,8 +3703,15 @@ def zai_windows(payload: object, pool: str, moment: float) -> list[dict]:
             rows.append(_quota_failure(pool, QUOTA_UNKNOWN_WINDOW, moment))
             continue
         used = _used_percent(entry.get("percentage"))
+        if used is None:
+            rows.append(_quota_failure(pool, QUOTA_BAD_RESPONSE, moment))
+            continue
+        if "nextResetTime" not in entry:
+            # z.AI leaves the key out of a window it has not started.
+            rows.append(_quota_row(pool, window, used, None, moment))
+            continue
         resets = _epoch_seconds(entry.get("nextResetTime"))
-        if used is None or resets is None:
+        if resets is None:
             rows.append(_quota_failure(pool, QUOTA_BAD_RESPONSE, moment))
             continue
         rows.append(_quota_row(pool, window, used, resets, moment))

@@ -4366,23 +4366,40 @@ def test_report_quota_bad_shape(env: Env) -> list[str]:
     hosted_pools(env)
     env.token = TOKENS["reporter"]
     env.write_config(env.cfg)
-    for name, body in (("no data", {"code": 0}),
-                       ("limits that is not a list",
-                        {"data": {"limits": "none"}}),
-                       ("a percent that is a string",
-                        {"data": {"limits": [{"unit": 3, "number": 5,
-                                               "percentage": "most",
-                                               "nextResetTime": 1}]}}),
-                       ("a reset time that is not one",
-                        {"data": {"limits": [{"unit": 6, "number": 1,
-                                               "percentage": 12.0,
-                                               "nextResetTime": "soon"}]}}),
-                       ("a negative percent",
-                        {"data": {"limits": [{"unit": 3, "number": 5,
-                                               "percentage": -4.0,
-                                               "nextResetTime":
-                                               1_770_000_000_000}]}})):
-        env.quota_provider.answer("/limit", body)
+    # MiniMax names the time each window rolls over, and an entry with
+    # no end time is a bad answer: the idle rule belongs to z.AI alone.
+    no_end = {"base_resp": {"status_code": 0, "status_msg": "succeeded"},
+              "model_remains": [
+                  {"model_name": "general",
+                   "current_interval_total_count": 500,
+                   "current_interval_used_count": 295,
+                   "current_interval_remaining_percent": 41,
+                   "current_weekly_total_count": 5000,
+                   "current_weekly_used_count": 4400,
+                   "current_weekly_remaining_percent": 12,
+                   "weekly_end_time": 1_770_600_000_000}]}
+    for name, path, body, pool, gone in (
+            ("no data", "/limit", {"code": 0}, "glm", ("5h", "week")),
+            ("limits that is not a list", "/limit",
+             {"data": {"limits": "none"}}, "glm", ("5h", "week")),
+            ("a percent that is a string", "/limit",
+             {"data": {"limits": [{"unit": 3, "number": 5,
+                                    "percentage": "most",
+                                    "nextResetTime": 1}]}},
+             "glm", ("5h", "week")),
+            ("a reset time that is not one", "/limit",
+             {"data": {"limits": [{"unit": 6, "number": 1,
+                                    "percentage": 12.0,
+                                    "nextResetTime": "soon"}]}},
+             "glm", ("5h", "week")),
+            ("a negative percent", "/limit",
+             {"data": {"limits": [{"unit": 3, "number": 5,
+                                    "percentage": -4.0,
+                                    "nextResetTime": 1_770_000_000_000}]}},
+             "glm", ("5h", "week")),
+            ("a MiniMax entry with no end time", "/remains", no_end,
+             "minimax", ("5h",))):
+        env.quota_provider.answer(path, body)
         asked = len(env.quota_provider.headers())
         env.quota_expire()
         rows, _err, code, _live = reported_quotas(env)
@@ -4392,12 +4409,79 @@ def test_report_quota_bad_shape(env: Env) -> list[str]:
         if len(env.quota_provider.headers()) == asked:
             failures.append(f"bad shape ({name}): the providers were not "
                             "asked, so the row is the last run's")
+        row = error_row(rows, pool)
+        if not row or row.get("error") != "bad_response":
+            failures.append(f"bad shape ({name}): {pool} reads {row!r} rather "
+                            "than a row naming a bad response")
+        for window in gone:
+            if quota_row(rows, pool, window):
+                failures.append(f"bad shape ({name}): {pool} still has a "
+                                f"{window} number from an answer that had "
+                                f"none: {rows!r}")
+    return failures
+
+
+def test_report_quota_idle_window(env: Env) -> list[str]:
+    """A z.AI window that has not started reads as a percent, not a failure.
+
+    z.AI leaves the reset time out of a window it has not begun, and the
+    plan has used nothing: the row read as a failed fetch, and the
+    dashboard showed `bad_response` over a window standing at zero.
+    """
+    failures = []
+    hosted_pools(env)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    # The live shape: a 5-hour window at zero with no reset time, and a
+    # week at its cap with one.
+    idle = {"type": "CREDIT_LIMIT", "unit": 3, "number": 5, "usage": 0,
+            "currentValue": 0, "remaining": 100000, "percentage": 0}
+    week = {"type": "CREDIT_LIMIT", "unit": 6, "number": 1, "usage": 500000,
+            "currentValue": 500000, "remaining": 0, "percentage": 100,
+            "nextResetTime": 1_796_523_500_984}
+    env.quota_provider.answer("/limit", {"code": 0, "message": "Success",
+                                         "data": {"level": "Pro",
+                                                  "limits": [idle, week]}})
+    rows, err, code, _live = reported_quotas(env)
+    if code != 0:
+        return [f"idle window: the report failed: {err.strip()!r}"]
+    row = quota_row(rows, "glm", "5h")
+    if row is None:
+        failures.append(f"idle window: glm has no 5h row: {rows!r}")
+    elif row.get("error"):
+        failures.append(f"idle window: the 5h row is an error: {row!r}")
+    else:
+        if row.get("used_percent") != 0.0:
+            failures.append(f"idle window: the 5h row reads "
+                            f"{row.get('used_percent')!r} used rather than "
+                            "0.0")
+        if row.get("resets_at") is not None:
+            failures.append(f"idle window: the 5h row names a reset time: "
+                            f"{row!r}")
+    week_row = quota_row(rows, "glm", "week")
+    if week_row is None or week_row.get("used_percent") != 100.0 \
+            or not week_row.get("resets_at"):
+        failures.append(f"idle window: the week row reads {week_row!r} rather "
+                        "than a full window with a reset time")
+    # The key present with a null value, a percent of a string and a
+    # percent below zero are all bad answers.
+    for name, entry in (("a null reset time", {**idle, "nextResetTime": None}),
+                        ("a percent that is a string",
+                         {**idle, "percentage": "most"}),
+                        ("a negative percent", {**idle, "percentage": -4.0})):
+        env.quota_provider.answer("/limit", {"code": 0, "data": {
+            "limits": [entry, week]}})
+        env.quota_expire()
+        rows, _err, code, _live = reported_quotas(env)
+        if code != 0:
+            failures.append(f"idle window ({name}): the report failed")
+            continue
         row = error_row(rows, "glm")
         if not row or row.get("error") != "bad_response":
-            failures.append(f"bad shape ({name}): glm reads {row!r} rather "
+            failures.append(f"idle window ({name}): glm reads {row!r} rather "
                             "than a row naming a bad response")
-        if quota_row(rows, "glm", "5h") or quota_row(rows, "glm", "week"):
-            failures.append(f"bad shape ({name}): glm still has a number "
+        if quota_row(rows, "glm", "5h"):
+            failures.append(f"idle window ({name}): glm still has a number "
                             f"from an answer that had none: {rows!r}")
     return failures
 
@@ -6658,6 +6742,7 @@ CASES = [
     ("report-quota-windows", test_report_quota_windows),
     ("report-quota-unknown", test_report_quota_unknown_window),
     ("report-quota-shape", test_report_quota_bad_shape),
+    ("report-quota-idle", test_report_quota_idle_window),
     ("report-quota-http", test_report_quota_http_error),
     ("report-quota-timeout", test_report_quota_timeout),
     ("report-quota-key", test_report_quota_missing_key),

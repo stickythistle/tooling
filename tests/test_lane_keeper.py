@@ -1719,6 +1719,15 @@ def test_quota_refusal(world: World) -> list[str]:
     """
     failures = []
     good = dict(QUOTA_ROWS[0])
+    # The refusals that concern the reset time name it, and say what
+    # was wrong with it.
+    reset_refusals = {
+        "no resets_at": "quota.resets_at: missing",
+        "a reset time that is a string": "quota.resets_at: 'soon'",
+        "an empty reset time": "quota.resets_at: ''",
+        "a reset time that is false": "quota.resets_at: False",
+        "a negative reset time": "quota.resets_at: -1",
+    }
     for name, snapshot in (
             ("no pool", {k: v for k, v in good.items() if k != "pool"}),
             ("a pool that is not a name",
@@ -1739,6 +1748,10 @@ def test_quota_refusal(world: World) -> list[str]:
             ("a percent that is a string", {**good, "used_percent": "41"}),
             ("no resets_at", {k: v for k, v in good.items()
                               if k != "resets_at"}),
+            ("a reset time that is a string", {**good, "resets_at": "soon"}),
+            ("an empty reset time", {**good, "resets_at": ""}),
+            ("a reset time that is false", {**good, "resets_at": False}),
+            ("a negative reset time", {**good, "resets_at": -1}),
             ("a reset time of Infinity", {**good, "resets_at": INF}),
             ("a reset time that is NaN", {**good, "resets_at": NAN}),
             ("a reset time past the calendar",
@@ -1765,6 +1778,10 @@ def test_quota_refusal(world: World) -> list[str]:
         elif "quota" not in answer:
             failures.append(f"quota refusal ({name}): refused without naming "
                             f"the field: {answer[:120]!r}")
+        elif name in reset_refusals and reset_refusals[name] not in answer:
+            failures.append(f"quota refusal ({name}): the refusal read "
+                            f"{answer[:120]!r} rather than naming the reset "
+                            "time")
         # The page renders what the record holds, and an unrenderable
         # time that reached it would take the dashboard down for every
         # reader, not just the one that posted it.
@@ -1919,6 +1936,69 @@ def test_quota_dashboard(world: World) -> list[str]:
     # quota, not a pool with an empty one.
     if "glm" not in now or "minimax" not in now:
         failures.append("quota page: a pool bar is gone")
+    return failures
+
+
+def test_quota_window_without_a_reset(world: World) -> list[str]:
+    """A window that has not started names no reset time, and draws no tick.
+
+    z.AI leaves the reset time out of a window it has not begun, and the
+    keeper takes the row as it is: a percent, and nothing to say when
+    the window rolls over.
+    """
+    failures = []
+    world.now = NOW
+    world.keeper.settings = replace(
+        world.settings, pools={**world.settings.pools, "idle": 2})
+    idle = {"pool": "idle", "window": "5h", "used_percent": 0.0,
+            "resets_at": None, "fetched_at": NOW}
+    started = {"pool": "idle", "window": "week", "used_percent": 41.0,
+               "resets_at": NOW + 6 * 86400, "fetched_at": NOW}
+    status, answer = post_quota(world, [idle, started])
+    if status != 200:
+        return [f"quota idle: the post answered {status}: {answer[:160]!r}"]
+    row = next((row for row in quota_of(world)
+                if row.get("window") == "5h"), None)
+    if row is None or row.get("resets_at") is not None \
+            or row.get("used_percent") != 0.0:
+        failures.append(f"quota idle: the keeper holds {row!r} rather than a "
+                        "5h row with no reset time")
+    # A reset time that is present and unusable is still refused.
+    status, answer = post_quota(world, [{"pool": "idle", "window": "5h",
+                                          "used_percent": 0.0,
+                                          "resets_at": "soon",
+                                          "fetched_at": NOW}])
+    if status != 400:
+        failures.append(f"quota idle: a reset time that is a string answered "
+                        f"{status}, not 400: {answer[:120]!r}")
+    elif "quota.resets_at" not in answer:
+        failures.append(f"quota idle: the refusal did not name the field: "
+                        f"{answer[:120]!r}")
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"quota idle: GET / answered {status}"]
+    now = now_of(page)
+    rows = [line.split("</div>")[0]
+            for line in now.split('<div class="pool quota">')[1:]]
+    idle = [row for row in rows if 'aria-valuenow="0"' in row]
+    started = [row for row in rows if 'aria-valuenow="41"' in row]
+    if len(idle) != 1 or len(started) != 1:
+        failures.append(f"quota idle: the page draws {len(idle)} rows at 0% "
+                        f"and {len(started)} at 41%: {now[:400]!r}")
+    for row in idle:
+        if "0% ok" not in row:
+            failures.append(f"quota idle: the idle row reads {row[:160]!r} "
+                            "rather than 0% ok")
+        if "resets" in row:
+            failures.append(f"quota idle: the idle row names a reset time: "
+                            f"{row[:160]!r}")
+        if 'class="tick"' in row:
+            failures.append(f"quota idle: the idle row draws a tick: "
+                            f"{row[:160]!r}")
+    for row in started:
+        if "resets" not in row:
+            failures.append(f"quota idle: the started row names no reset "
+                            f"time: {row[:160]!r}")
     return failures
 
 
@@ -2470,8 +2550,8 @@ def test_meter_tick(world: World) -> list[str]:
     world.keeper.settings = replace(
         world.settings,
         pools={**world.settings.pools, **pools})
-    # Post most quotas through the API; the no-resets_at row must be
-    # written directly because the validator requires resets_at.
+    # Post the quotas through the API. A window with no reset time is
+    # one that has not started, and it draws no tick.
     api_quotas = [
         {"pool": "tick5", "window": "5h", "used_percent": 50.0,
          "resets_at": NOW + 2.5 * 3600, "fetched_at": NOW},
@@ -2481,17 +2561,12 @@ def test_meter_tick(world: World) -> list[str]:
          "resets_at": NOW - 3600, "fetched_at": NOW},
         {"pool": "tickf", "window": "5h", "used_percent": 30.0,
          "resets_at": NOW + 10 * 3600, "fetched_at": NOW},
+        {"pool": "tickn", "window": "5h", "used_percent": 30.0,
+         "resets_at": None, "fetched_at": NOW},
     ]
     status, _ = post_quota(world, api_quotas)
     if status != 200:
         return [f"meter tick: post answered {status}"]
-    # Write the no-resets_at row directly to the database.
-    conn = sqlite3.connect(world.db, isolation_level=None, timeout=30)
-    conn.execute(
-        "INSERT INTO quota (pool, window, used_percent, resets_at, "
-        "fetched_at, error) VALUES (?, ?, ?, ?, ?, ?)",
-        ("tickn", "5h", 30.0, None, NOW, ""))
-    conn.close()
     status, page = world.call("/", token=TOKENS["reader"])
     if status != 200:
         return [f"meter tick: GET / answered {status}"]
@@ -2513,6 +2588,17 @@ def test_meter_tick(world: World) -> list[str]:
     if tick_count != 4:
         failures.append(f"meter tick: {tick_count} ticks, expected 4: "
                         f"{now[:500]!r}")
+    # The row with no reset time is the only one that draws no tick, and
+    # it still carries its percent.
+    rows = [line.split("</div>")[0]
+            for line in now.split('<div class="pool quota">')[1:]]
+    idle = [row for row in rows if 'class="tick"' not in row]
+    if len(idle) != 1:
+        failures.append(f"meter tick: {len(idle)} rows draw no tick, not "
+                        f"one: {now[:400]!r}")
+    elif 'aria-valuenow="30"' not in idle[0]:
+        failures.append(f"meter tick: the row with no reset time carries no "
+                        f"percent: {idle[0][:160]!r}")
     return failures
 
 
@@ -2617,6 +2703,7 @@ CASES = [
     ("quota-refusal", test_quota_refusal, 1),
     ("quota-role", test_quota_role, 1),
     ("quota-dashboard", test_quota_dashboard, 1),
+    ("quota-idle", test_quota_window_without_a_reset, 1),
     ("quota-unconfigured", test_quota_dashboard_unconfigured, 1),
     ("slot-squares", test_slot_squares, 1),
     ("full-pool-no-warning", test_full_pool_no_warning, 1),
