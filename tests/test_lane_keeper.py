@@ -2002,6 +2002,95 @@ def test_quota_window_without_a_reset(world: World) -> list[str]:
     return failures
 
 
+def test_quota_pool_of_its_own(world: World) -> list[str]:
+    """A quota for no pool stands on its own, and goes when it goes stale.
+
+    The coordinator's plan is drawn under its own name, and a plan
+    nobody reads any more is dropped whole. A lane pool's own rows keep
+    their stale marking.
+    """
+    failures = []
+    world.now = NOW
+    fresh = {"pool": "claude", "window": "5h", "used_percent": 11.0,
+             "resets_at": NOW + 3600, "fetched_at": NOW}
+    stale = {"pool": "claude", "window": "week", "used_percent": 24.0,
+             "resets_at": NOW + 6 * 86400, "fetched_at": NOW - 901}
+    lane_stale = {"pool": "minimax", "window": "5h", "used_percent": 20.0,
+                  "resets_at": NOW + 3600, "fetched_at": NOW - 901}
+    status, answer = post_quota(world, [fresh, stale, lane_stale])
+    if status != 200:
+        return [f"quota own pool: the post answered {status}: "
+                f"{answer[:160]!r}"]
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"quota own pool: GET / answered {status}"]
+    now = now_of(page)
+    if "claude" not in now:
+        failures.append(f"quota own pool: the plan of its own is not drawn: "
+                        f"{now[:400]!r}")
+    if 'aria-valuenow="11"' not in now:
+        failures.append(f"quota own pool: the fresh row draws no bar: "
+                        f"{now[:400]!r}")
+    if 'aria-valuenow="24"' in now:
+        failures.append("quota own pool: a stale row of its own is drawn")
+    since = time.strftime("%H:%M", time.localtime(lane_stale["fetched_at"]))
+    if f"stale since {since}" not in now:
+        failures.append("quota own pool: a stale row of a lane's pool no "
+                        "longer reads stale")
+    # A plan of its own that goes stale goes with its name.
+    status, answer = post_quota(world, [stale])
+    if status != 200:
+        failures.append(f"quota own pool: the second post answered {status}")
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return failures + [f"quota own pool: GET / answered {status}"]
+    now = now_of(page)
+    if "claude" in now:
+        failures.append(f"quota own pool: the name of a stale plan is drawn: "
+                        f"{now[:400]!r}")
+    if 'aria-valuenow="24"' in now:
+        failures.append("quota own pool: a stale row of its own is drawn")
+    return failures
+
+
+def test_quota_pool_of_its_own_drawing(world: World) -> list[str]:
+    """A quota naming no lane pool is drawn after the pools.
+
+    The name is text, and it is the pool's own: a name with a `<` in it
+    is escaped like any other.
+    """
+    failures = []
+    world.now = NOW
+    rows = [{"pool": "a<b", "window": "5h", "used_percent": 11.0,
+             "resets_at": NOW + 3600, "fetched_at": NOW},
+            {"pool": "claude", "window": "5h", "used_percent": 24.0,
+             "resets_at": NOW + 3600, "fetched_at": NOW}]
+    status, answer = post_quota(world, rows)
+    if status != 200:
+        return [f"quota own pool drawing: the post answered {status}: "
+                f"{answer[:160]!r}"]
+    status, page = world.call("/", token=TOKENS["reader"])
+    if status != 200:
+        return [f"quota own pool drawing: GET / answered {status}"]
+    now = now_of(page)
+    if "a&lt;b" not in now:
+        failures.append(f"quota own pool drawing: the name is not escaped: "
+                        f"{now[:400]!r}")
+    if "a<b" in now:
+        failures.append("quota own pool drawing: the raw name is drawn")
+    last_pool = now.rindex('aria-label="minimax:')
+    for marker in (f'aria-label="a&lt;b', f'aria-label="claude',
+                   'class="pool quota"'):
+        if marker not in now:
+            failures.append(f"quota own pool drawing: {marker!r} is not "
+                            f"drawn: {now[:400]!r}")
+            continue
+        if now.index(marker) < last_pool:
+            failures.append(f"quota own pool drawing: {marker!r} is drawn "
+                            "before the pools")
+    return failures
+
+
 def test_quota_dashboard_unconfigured(world: World) -> list[str]:
     """A pool with no quota rows draws no row."""
     failures = []
@@ -2704,6 +2793,8 @@ CASES = [
     ("quota-role", test_quota_role, 1),
     ("quota-dashboard", test_quota_dashboard, 1),
     ("quota-idle", test_quota_window_without_a_reset, 1),
+    ("quota-own-pool", test_quota_pool_of_its_own, 1),
+    ("quota-own-pool-drawing", test_quota_pool_of_its_own_drawing, 1),
     ("quota-unconfigured", test_quota_dashboard_unconfigured, 1),
     ("slot-squares", test_slot_squares, 1),
     ("full-pool-no-warning", test_full_pool_no_warning, 1),

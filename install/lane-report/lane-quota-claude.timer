@@ -1,0 +1,13 @@
+[Unit]
+Description=Report the Claude plan to the lane keeper every minute
+
+[Timer]
+# The timer ticks every minute and the fetch's own throttle spaces the
+# fetches. A timer set to the throttle's own length would race it: a
+# run a moment early is skipped, and the posts come every ten minutes.
+OnBootSec=1min
+OnUnitActiveSec=60s
+Unit=lane-quota-claude.service
+
+[Install]
+WantedBy=timers.target

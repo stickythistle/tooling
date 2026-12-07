@@ -46,14 +46,21 @@ model = "flash-next-512k"
 # The model's context window, in tokens: what the fill divides by.
 context_window = 512000
 
-# What the provider caps a pool at. `provider` is `zai` or `minimax`;
-# `env_file` and `key_var` name the plan key the lane proxies already
-# use. `lane report` reads it here, and posts the percentage used and
-# when the window resets.
+# What the provider caps a pool at. `provider` is `zai`, `minimax` or
+# `claude`; `env_file` and `key_var` name the plan key the lane proxies
+# already use. `lane report` reads it here, and posts the percentage
+# used and when the window resets.
 [quota.minimax]
 provider = "minimax"
 env_file = "~/.config/provider/minimax.env"
 key_var = "MINIMAX_API_KEY"
+
+# The claude quota names no pool: the plan is the coordinator's, and no
+# lane draws from it. Its token is the login Claude Code keeps, and it
+# is read when the plan is fetched.
+[quota.claude]
+provider = "claude"
+credentials_file = "~/.claude/.credentials.json"
 
 [harnesses.hermes]
 # The session id names the harness's conversation: `--continue <name>`

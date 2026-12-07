@@ -569,12 +569,17 @@ class Repo:
 
 @dataclass(frozen=True)
 class Quota:
-    """Where one pool's provider quota is read from, and how."""
+    """Where one pool's provider quota is read from, and how.
+
+    A provider's key comes from an env file; Claude's comes from the
+    credentials file Claude Code keeps its login in.
+    """
 
     pool: str
     provider: str
-    env_file: Path
-    key_var: str
+    env_file: Path | None
+    key_var: str | None
+    credentials_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -850,7 +855,7 @@ def parse_profiles(raw: dict, path: Path,
 
 # The providers whose quota the reporter knows how to read. Each one
 # names a shape to normalize, so the settings are read against a table.
-QUOTA_PROVIDERS = ("zai", "minimax")
+QUOTA_PROVIDERS = ("zai", "minimax", "claude")
 
 # A pool name has to be non-empty and at most this long. The keeper holds
 # the same bound in `lib/lane_keeper.py`: it refuses a post naming a pool
@@ -868,6 +873,9 @@ def parse_quotas(raw: dict, path: Path,
 
     Only a pool with a table is metered. The key is read from the env file
     named here, on this host: the keeper is given the numbers.
+
+    Claude's quota is the one that names no pool: the plan belongs to the
+    coordinator, and no lane draws from it.
     """
     quotas = {}
     for name, body in section(raw, "quota", path).items():
@@ -878,14 +886,17 @@ def parse_quotas(raw: dict, path: Path,
             raise Refusal("quota",
                           f"[quota.{name}] provider {provider!r} is none of "
                           f"{', '.join(QUOTA_PROVIDERS)}")
-        if name not in pools:
-            raise Refusal("quota",
-                          f"[quota.{name}] names no pool {path} defines")
         if not name or len(name) > QUOTA_POOL_CHARS:
             raise Refusal("quota",
                           f"[quota.{name}] names a pool of {len(name)} "
                           f"characters, and the keeper takes 1 to "
                           f"{QUOTA_POOL_CHARS}")
+        if provider == "claude":
+            quotas[name] = _claude_quota(name, body)
+            continue
+        if name not in pools:
+            raise Refusal("quota",
+                          f"[quota.{name}] names no pool {path} defines")
         env_file = body.get("env_file")
         if not isinstance(env_file, str) or not env_file:
             raise Refusal("quota", f"[quota.{name}] names no env_file")
@@ -898,6 +909,23 @@ def parse_quotas(raw: dict, path: Path,
         quotas[name] = Quota(name, provider, Path(env_file).expanduser(),
                              key_var)
     return quotas
+
+
+def _claude_quota(name: str, body: dict) -> Quota:
+    """The claude quota: a credentials file, and no key of its own.
+
+    The path is all that is kept: the token is read at fetch time and
+    never written down.
+    """
+    for refused in ("env_file", "key_var"):
+        if refused in body:
+            raise Refusal("quota",
+                          f"[quota.{name}] names {refused}, and the claude "
+                          "quota reads its token from the credentials file")
+    credentials = body.get("credentials_file")
+    if not isinstance(credentials, str) or not credentials:
+        raise Refusal("quota", f"[quota.{name}] names no credentials_file")
+    return Quota(name, "claude", None, None, Path(credentials).expanduser())
 
 # ----- the database --------------------------------------------------------
 
@@ -3461,6 +3489,9 @@ QUOTA_MAX_BYTES = 1024 * 1024
 # pool in the post, and a wild time is one pool's bad answer.
 QUOTA_TIME_MAX_MS = 4_102_444_800_000.0
 
+# The same bound in the seconds a row carries.
+QUOTA_TIME_MAX = QUOTA_TIME_MAX_MS / 1000.0
+
 # The bytes taken per read of an answer.
 QUOTA_READ_BYTES = 65536
 
@@ -3471,7 +3502,16 @@ QUOTA_URLS = {
             "LANE_QUOTA_ZAI_URL"),
     "minimax": ("https://api.minimax.io/v1/token_plan/remains",
                 "LANE_QUOTA_MINIMAX_URL"),
+    "claude": ("https://api.anthropic.com/api/oauth/usage",
+               "LANE_QUOTA_CLAUDE_URL"),
 }
+
+# The beta Anthropic's own client sends beside an OAuth token. The
+# endpoint is undocumented, and this is what its own client asks with.
+CLAUDE_BETA = "oauth-2025-04-20"
+
+# The table Claude Code keeps its login in, and the key it holds there.
+CLAUDE_OAUTH = "claudeAiOauth"
 
 # The windows a plan is measured over.
 WINDOW_SHORT = "5h"
@@ -3532,6 +3572,33 @@ def quota_authorization(provider: str, key: str) -> str:
     return key if provider == "zai" else f"Bearer {key}"
 
 
+def claude_token(quota: Quota) -> str | None:
+    """The access token, or None when the login cannot be read.
+
+    A refresh rotates the token and signs Claude Code out, so the file is
+    read as it lies and left as it is.
+    """
+    path = quota.credentials_file
+    if path is None:
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    oauth = raw.get(CLAUDE_OAUTH) if isinstance(raw, dict) else None
+    if not isinstance(oauth, dict):
+        return None
+    token = oauth.get("accessToken")
+    if not isinstance(token, str) or not token.strip():
+        return None
+    expires = oauth.get("expiresAt")
+    if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+        return None
+    if expires <= time.time() * 1000.0:
+        return None
+    return token.strip()
+
+
 # `redirect_request` copies the caller's headers, `Authorization`
 # included, to whatever host the redirect names, onto `http://` from
 # `https://` as readily as to a peer.
@@ -3587,8 +3654,9 @@ def _read_answer(answer, deadline: float) -> tuple[str | None, str | None]:
     return b"".join(chunks).decode("utf-8", "replace"), None
 
 
-def _quota_answer(url: str, authorization: str,
-                  timeout: float) -> tuple[object, str | None]:
+def _quota_answer(url: str, authorization: str, timeout: float,
+                  headers: dict[str, str] | None = None
+                  ) -> tuple[object, str | None]:
     """The provider's JSON, or the error key for why it is missing.
 
     Only the status of an HTTP error is kept, and the answer is closed
@@ -3596,6 +3664,8 @@ def _quota_answer(url: str, authorization: str,
     """
     request = urllib.request.Request(url)
     request.add_header("Authorization", authorization)
+    for name, value in (headers or {}).items():
+        request.add_header(name, value)
     deadline = time.monotonic() + timeout
     try:
         with QUOTA_OPENER.open(request, timeout=timeout) as answer:
@@ -3767,14 +3837,94 @@ def _one_row_per_window(rows: list[dict]) -> list[dict]:
     return kept
 
 
+# The windows Claude's plan is measured over, and the keys its answer
+# names them by.
+CLAUDE_WINDOWS = ((WINDOW_SHORT, "five_hour"), (WINDOW_WEEK, "seven_day"))
+
+
+def _claude_reset(value: object) -> float | None:
+    """An ISO time with an offset, as epoch seconds.
+
+    A time with no offset says nothing about when it is, and the keeper
+    refuses a time past its own bound.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    seconds = stamp.timestamp()
+    if not math.isfinite(seconds) or not 0 <= seconds <= QUOTA_TIME_MAX:
+        return None
+    return seconds
+
+
+def claude_windows(payload: object, pool: str, moment: float) -> list[dict]:
+    """The windows Claude names, normalized.
+
+    A window the answer leaves out is one the plan has not started. A
+    window with no reset time has a percent and no tick; a bad percent
+    or time is a bad answer.
+    """
+    rows = []
+    bad = False
+    for window, key in CLAUDE_WINDOWS:
+        entry = payload.get(key) if isinstance(payload, dict) else None
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            bad = True
+            continue
+        used = _used_percent(entry.get("utilization"))
+        if used is None:
+            bad = True
+            continue
+        if "resets_at" not in entry or entry.get("resets_at") is None:
+            # A window that has not started carries a percent and no
+            # reset time.
+            rows.append(_quota_row(pool, window, used, None, moment))
+            continue
+        resets = _claude_reset(entry.get("resets_at"))
+        if resets is None:
+            bad = True
+            continue
+        rows.append(_quota_row(pool, window, used, resets, moment))
+    if bad:
+        rows.append(_quota_failure(pool, QUOTA_BAD_RESPONSE, moment))
+    if not rows:
+        return [_quota_failure(pool, QUOTA_BAD_RESPONSE, moment)]
+    return rows
+
+
+# The shape each provider's answer is normalized by.
+QUOTA_WINDOWS_BY_PROVIDER = {"zai": zai_windows, "claude": claude_windows,
+                             "minimax": minimax_windows}
+
+
+def _quota_headers(provider: str) -> dict[str, str] | None:
+    """The headers a provider wants beside the key."""
+    if provider == "claude":
+        return {"anthropic-beta": CLAUDE_BETA}
+    return None
+
+
 def fetch_quota(quota: Quota, moment: float) -> list[dict]:
     """One pool's quota rows. Whatever the provider does, a row comes
     back.
     """
-    try:
-        key = quota_key(quota)
-    except Refusal as exc:
-        return [_quota_failure(quota.pool, exc.key, moment)]
+    if quota.provider == "claude":
+        # No login, no plan: the quota says nothing at all.
+        key = claude_token(quota)
+        if key is None:
+            return []
+    else:
+        try:
+            key = quota_key(quota)
+        except Refusal as exc:
+            return [_quota_failure(quota.pool, exc.key, moment)]
     url, override = QUOTA_URLS[quota.provider]
     # The asking and the reading of it are under one catch: a body that
     # raises on the way in -- `json.loads` reaches RecursionError on a
@@ -3783,12 +3933,13 @@ def fetch_quota(quota: Quota, moment: float) -> list[dict]:
         payload, error = _quota_answer(os.environ.get(override) or url,
                                        quota_authorization(quota.provider,
                                                            key),
-                                       quota_timeout())
+                                       quota_timeout(),
+                                       _quota_headers(quota.provider))
         if error:
             return [_quota_failure(quota.pool, error, moment)]
-        windows = (zai_windows(payload, quota.pool, moment)
-                   if quota.provider == "zai"
-                   else minimax_windows(payload, quota.pool, moment))
+        windows = QUOTA_WINDOWS_BY_PROVIDER[quota.provider](payload,
+                                                            quota.pool,
+                                                            moment)
         return _one_row_per_window(windows)
     except Exception:  # noqa: BLE001 -- one pool's answer costs one pool
         return [_quota_failure(quota.pool, QUOTA_BAD_RESPONSE, moment)]
@@ -3810,25 +3961,40 @@ def quota_fetch_due(moment: float) -> bool:
     return moment - last >= QUOTA_FETCH_SECONDS
 
 
-def report_quotas(client: KeeperClient, cfg: Config, moment: float) -> None:
+def report_quotas(client: KeeperClient, cfg: Config, moment: float,
+                  names: list[str] | None = None) -> None:
     """Ask the providers what their windows show, and tell the keeper.
 
     The leases are the report's own work: a fetch keeps its failures to
     itself, as a row naming the shape or a line on the error stream.
+
+    The names say which quotas to ask for. A host that holds some of the
+    plan keys and not the others posts only the ones it was named for.
     """
-    if not cfg.quotas or not quota_fetch_due(moment):
+    quotas = cfg.quotas
+    if names is not None:
+        quotas = {name: _named_quota(cfg, name) for name in names}
+    if not quotas or not quota_fetch_due(moment):
         return
     # The asking is what the throttle counts, and the asking starts now:
     # a cursor written at the end has the providers asked again a minute
     # later for as long as a fault lasts.
     _write_cursor(quota_state_path(), {"fetched_at": moment})
     try:
-        snapshots = [row for quota in cfg.quotas.values()
+        snapshots = [row for quota in quotas.values()
                      for row in fetch_quota(quota, moment)]
         if snapshots:
             client.quota(snapshots)
     except Exception as exc:  # noqa: BLE001 -- a quota never fails a report
         print(f"ERR quota: {type(exc).__name__}", file=sys.stderr)
+
+
+def _named_quota(cfg: Config, name: str) -> Quota:
+    """The quota a name says, or a refusal naming it."""
+    quota = cfg.quotas.get(name)
+    if quota is None:
+        raise Refusal("usage", f"{cfg.path} defines no quota named {name!r}")
+    return quota
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -3838,9 +4004,17 @@ def cmd_report(args: argparse.Namespace) -> int:
     can see a lane's pull request: the keeper cannot reach the forge.
     The plan keys are on this host too, and the keeper is given the
     numbers, never the keys.
+
+    `--quota` names the quotas the run posts, and the run reads no lane.
     """
     cfg = load_config()
     client = cfg.client()
+    names = args.quotas
+    if names is not None:
+        # The run skips the leases because it runs where no lane's pane
+        # is: it posts the plan and reads nothing else.
+        report_quotas(client, cfg, time.time(), names)
+        return 0
     runner = Local()
     failures = 0
     for lease in client.now()["leases"]:
@@ -3951,6 +4125,9 @@ def main(argv: list[str] | None = None) -> int:
         "report", help="say what the lanes' panes show (on the agent host)")
     report.add_argument("--json", action="store_true", dest="as_json",
                         help="one JSON object per lease")
+    report.add_argument("--quota", action="append", dest="quotas",
+                        metavar="NAME",
+                        help="post only this quota's windows (repeatable)")
 
     args = parser.parse_args(argv)
     try:
