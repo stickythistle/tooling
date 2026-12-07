@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -468,6 +469,9 @@ class StubProvider:
 
     def __init__(self):
         self.calls: list[tuple[str, str]] = []
+        # The beta header each call arrived with, for the provider that
+        # wants one beside the key.
+        self.betas: list[tuple[str, str]] = []
         self.answers: dict[str, tuple[int, object]] = {}
         # Paths answered with a 302, and the target each one names.
         self.locations: dict[str, str] = {}
@@ -497,6 +501,8 @@ class StubProvider:
                 outer.calls.append(
                     (self.path,
                      self.headers.get("Authorization") or ""))
+                outer.betas.append(
+                    (self.path, self.headers.get("anthropic-beta") or ""))
                 if outer.on_call is not None:
                     try:
                         outer.on_call(self.path)
@@ -585,6 +591,10 @@ class StubProvider:
     def headers(self) -> list[tuple[str, str]]:
         """The (path, authorization) of every call made."""
         return list(self.calls)
+
+    def beta_headers(self) -> list[tuple[str, str]]:
+        """The (path, beta header) of every call made."""
+        return list(self.betas)
 
     def close(self) -> None:
         self.server.shutdown()
@@ -882,6 +892,7 @@ class Env:
         return {
             "LANE_QUOTA_ZAI_URL": f"{provider.url}/limit",
             "LANE_QUOTA_MINIMAX_URL": f"{provider.url}/remains",
+            "LANE_QUOTA_CLAUDE_URL": f"{provider.url}/oauth/usage",
             "LANE_QUOTA_TIMEOUT": "2",
             "XDG_STATE_HOME": str(self.tmp / "state"),
         }
@@ -4242,6 +4253,94 @@ def hosted_pools(env: Env) -> None:
     })
 
 
+# The token the claude cases hold. It is a phrase nothing else on the
+# host says, so a leak into a snapshot, a log line or a keeper request
+# reads as the failure it is.
+CLAUDE_TOKEN = "test-token-claude-oauth-window"
+
+# The answer Anthropic's endpoint gives, trimmed.
+CLAUDE_SHAPE = {
+    "five_hour": {"utilization": 11.0, "utilization_precise": 10.2,
+                  "resets_at": "2026-12-07T09:20:00.265691+00:00"},
+    "seven_day": {"utilization": 24.0, "utilization_precise": 24.0,
+                  "resets_at": "2026-12-09T07:00:00.265714+00:00"},
+    "seven_day_opus": None,
+}
+
+# The epoch seconds those two reset times are.
+CLAUDE_RESETS = {"5h": 1_796_635_200.265691, "week": 1_796_799_600.265714}
+
+
+def claude_credentials(env: Env, name: str = "claude",
+                       token: str = CLAUDE_TOKEN,
+                       expires: float | None = None) -> Path:
+    """The file Claude Code keeps its login in."""
+    path = env.tmp / f"{name}.credentials.json"
+    path.write_text(json.dumps(
+        {"claudeAiOauth": {
+            "accessToken": token,
+            "expiresAt": (time.time() * 1000.0 + 3600_000.0
+                          if expires is None else expires),
+            "refreshToken": "test-refresh-token",
+            "scopes": ["user:inference"]}}))
+    return path
+
+
+def claude_settings(env: Env, name: str = "claude",
+                    credentials: Path | None = None) -> None:
+    """The claude quota, beside the quotas the settings already hold."""
+    cfg = env.cfg
+    cfg.setdefault("quotas", {})[name] = {
+        "provider": "claude",
+        "credentials_file": str(credentials if credentials is not None
+                                else claude_credentials(env))}
+    env.write_config(cfg)
+
+
+def claude_report(env: Env, *args: str,
+                  extra: dict | None = None
+                  ) -> tuple[list[dict], str, str, int, str]:
+    """One report run, and everything the run left behind.
+
+    The keeper that records the post relays it to the real one, so the
+    rows the keeper holds and the body it was sent are both read.
+    """
+    real = env.keeper_url
+    recorder = RecordingKeeper(forward=real)
+    try:
+        env.keeper_url = recorder.url
+        env.write_config(env.cfg)
+        result = env.run("report", *args,
+                         extra=extra if extra is not None
+                         else env.quota_env())
+        return (env.quota_rows(), result.stdout, result.stderr,
+                result.returncode, "\n".join(recorder.bodies))
+    finally:
+        recorder.close()
+        env.keeper_url = real
+        env.write_config(env.cfg)
+
+
+def token_leaks(env: Env, stdout: str, stderr: str, posted: str,
+                rows: list[dict]) -> list[str]:
+    """Where the claude token must not be.
+
+    The token buys the plan, and a token that reaches a log or a record
+    is a token somebody else can spend.
+    """
+    left = "\n".join(path.read_text(errors="replace")
+                     for path in (env.tmp / "state").rglob("*")
+                     if path.is_file())
+    failures = []
+    for where, text in (("the run's output", stdout + stderr),
+                        ("the keeper request", posted),
+                        ("the keeper's rows", json.dumps(rows)),
+                        ("the state left behind", left)):
+        if CLAUDE_TOKEN in text:
+            failures.append(f"the claude token is in {where}")
+    return failures
+
+
 def quota_row(rows: list[dict], pool: str, window: str) -> dict | None:
     """The row one pool's window came back as."""
     return next((row for row in rows
@@ -5072,6 +5171,398 @@ def test_report_quota_brackets(env: Env) -> list[str]:
     return failures
 
 
+def test_report_quota_claude_windows(env: Env) -> list[str]:
+    """Claude's two windows come to the rows the keeper draws.
+
+    The coordinator's plan is read from Anthropic's own endpoint: a used
+    percent and a reset time per window, and the key is the login the
+    host already holds. The beta header is Anthropic's own, and it goes
+    to Anthropic alone.
+    """
+    failures = []
+    hosted_pools(env)
+    claude_settings(env)
+    env.quota_provider.answer("/oauth/usage", CLAUDE_SHAPE)
+    env.quota_provider.answer("/limit", ZAI_SHAPE)
+    env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, out, err, code, posted = claude_report(env)
+    if code != 0:
+        return [f"quota claude: the report failed: {err.strip()!r}"]
+    for window, used in (("5h", 11.0), ("week", 24.0)):
+        row = quota_row(rows, "claude", window)
+        if row is None:
+            failures.append(f"quota claude: no {window} row: {rows!r}")
+            continue
+        if row.get("used_percent") != used:
+            failures.append(f"quota claude: {window} reads "
+                            f"{row.get('used_percent')!r} used rather than "
+                            f"{used!r}")
+        resets = row.get("resets_at")
+        if not isinstance(resets, (int, float)) \
+                or abs(resets - CLAUDE_RESETS[window]) > 0.001:
+            failures.append(f"quota claude: {window} resets at {resets!r} "
+                            f"rather than {CLAUDE_RESETS[window]!r}")
+    asked = dict(env.quota_provider.headers())
+    if asked.get("/oauth/usage") != f"Bearer {CLAUDE_TOKEN}":
+        failures.append(f"quota claude: Anthropic was asked with "
+                        f"{asked.get('/oauth/usage')!r}")
+    betas = dict(env.quota_provider.beta_headers())
+    if betas.get("/oauth/usage") != "oauth-2025-04-20":
+        failures.append(f"quota claude: the beta header reads "
+                        f"{betas.get('/oauth/usage')!r}")
+    for path in ("/limit", "/remains"):
+        if betas.get(path):
+            failures.append(f"quota claude: the beta header reached {path}: "
+                            f"{betas.get(path)!r}")
+    failures.extend(token_leaks(env, out, err, posted, rows))
+    return failures
+
+
+def test_report_quota_claude_no_login(env: Env) -> list[str]:
+    """A host with no claude login posts nothing about the plan.
+
+    The token is never refreshed and the file is never written: a
+    missing file, a broken one, a file with no token and an expired one
+    all say the same thing, which is nothing. So does a file the run
+    cannot read, and one it cannot parse.
+    """
+    failures = []
+    path = env.tmp / "claude.credentials.json"
+    for name, body in (("no file", None),
+                       ("a file that is not JSON", "{not json"),
+                       ("no token", json.dumps({"claudeAiOauth": {}})),
+                       ("no expiry", json.dumps(
+                           {"claudeAiOauth": {"accessToken": CLAUDE_TOKEN}})),
+                       ("an expiry that is a string", json.dumps(
+                           {"claudeAiOauth": {"accessToken": CLAUDE_TOKEN,
+                                              "expiresAt": "soon"}})),
+                       ("an expiry that is a bool", json.dumps(
+                           {"claudeAiOauth": {"accessToken": CLAUDE_TOKEN,
+                                              "expiresAt": True}})),
+                       ("an expired token", json.dumps(
+                           {"claudeAiOauth": {"accessToken": CLAUDE_TOKEN,
+                                              "expiresAt": 1_000_000_000_000}})),
+                       ("a file of brackets", "[" * 100000)):
+        if body is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(body)
+        before = (path.read_bytes() if path.is_file() else None,
+                  path.stat().st_mtime_ns if path.is_file() else None)
+        claude_settings(env, credentials=path)
+        env.token = TOKENS["reporter"]
+        env.write_config(env.cfg)
+        env.quota_expire()
+        rows, out, err, code, posted = claude_report(env)
+        if code != 0:
+            failures.append(f"quota claude login ({name}): the report failed "
+                            f"with {code}: {err.strip()!r}")
+        if rows:
+            failures.append(f"quota claude login ({name}): the keeper holds "
+                            f"{rows!r}")
+        if posted:
+            failures.append(f"quota claude login ({name}): something was "
+                            f"posted: {posted!r}")
+        if out.strip() or err.strip():
+            failures.append(f"quota claude login ({name}): the run said "
+                            f"{out!r} {err!r}")
+        if env.quota_provider.headers():
+            failures.append(f"quota claude login ({name}): the provider was "
+                            "asked without a login")
+        after = (path.read_bytes() if path.is_file() else None,
+                 path.stat().st_mtime_ns if path.is_file() else None)
+        if before != after:
+            failures.append(f"quota claude login ({name}): the credentials "
+                            "file was changed by the run")
+        failures.extend(token_leaks(env, out, err, posted, rows))
+
+    # A file the run cannot read is a login it cannot read.
+    locked = env.tmp / "locked"
+    locked.mkdir()
+    secret = locked / "credentials.json"
+    secret.write_text(json.dumps(
+        {"claudeAiOauth": {"accessToken": CLAUDE_TOKEN,
+                           "expiresAt": time.time() * 1000.0 + 3600_000.0}}))
+    locked.chmod(0o000)
+    try:
+        claude_settings(env, credentials=secret)
+        env.token = TOKENS["reporter"]
+        env.write_config(env.cfg)
+        env.quota_expire()
+        rows, out, err, code, posted = claude_report(env)
+        if code != 0:
+            failures.append(f"quota claude login (a file that cannot be "
+                            f"read): the report failed with {code}: "
+                            f"{err.strip()!r}")
+        if rows or posted:
+            failures.append("quota claude login (a file that cannot be "
+                            f"read): something was posted: {rows!r}")
+        if out.strip() or err.strip():
+            failures.append("quota claude login (a file that cannot be "
+                            f"read): the run said {out!r} {err!r}")
+    finally:
+        locked.chmod(0o700)
+    return failures
+
+
+def test_report_quota_claude_shape(env: Env) -> list[str]:
+    """The windows Claude names, and the ones it names badly.
+
+    A window the plan has not started gives no row, and a window it
+    carries badly is a bad answer: a bar at zero would tell a waiting
+    lane the plan was spent. A window beside a bad one keeps its own
+    row, and the bad one costs the pool an error row.
+    """
+    failures = []
+    good = CLAUDE_SHAPE["seven_day"]
+    for name, shape, window, used, resets, error in (
+            ("a window that is null",
+             {"five_hour": None, "seven_day": good}, "week", 24.0, "any",
+             False),
+            ("both windows null",
+             {"five_hour": None, "seven_day": None}, None, None, None,
+             False),
+            ("a percent that is a string",
+             {"five_hour": {"utilization": "most",
+                            "resets_at": good["resets_at"]}}, None, None,
+             None, False),
+            ("a percent below zero",
+             {"five_hour": {"utilization": -1.0,
+                            "resets_at": good["resets_at"]}}, None, None,
+             None, False),
+            ("a percent that is a bool",
+             {"five_hour": {"utilization": True,
+                            "resets_at": good["resets_at"]}}, None, None,
+             None, False),
+            ("a percent past the cap",
+             {"five_hour": {"utilization": 100.4,
+                            "resets_at": good["resets_at"]}}, "5h", 100.0,
+             "any", False),
+            ("a window with no reset time",
+             {"five_hour": {"utilization": 0.0, "resets_at": None}}, "5h",
+             0.0, None, False),
+            ("a reset time that is not one",
+             {"five_hour": {"utilization": 11.0, "resets_at": "soon"}}, None,
+             None, None, False),
+            ("a reset time with no offset",
+             {"five_hour": {"utilization": 11.0,
+                            "resets_at": "2026-12-07T09:20:00"}}, None, None,
+             None, False),
+            ("a reset time before 1970",
+             {"five_hour": {"utilization": 11.0,
+                            "resets_at": "1969-01-01T00:00:00+00:00"}}, None,
+             None, None, False),
+            ("a reset time past the keeper's bound",
+             {"five_hour": {"utilization": 11.0,
+                            "resets_at": "2101-01-01T00:00:00+00:00"}}, None,
+             None, None, False),
+            ("a bad window beside a good one",
+             {"five_hour": {"utilization": "most",
+                            "resets_at": good["resets_at"]},
+              "seven_day": good}, "week", 24.0, "any", True)):
+        claude_settings(env)
+        env.quota_provider.answer("/oauth/usage", shape)
+        env.token = TOKENS["reporter"]
+        env.write_config(env.cfg)
+        env.quota_expire()
+        rows, _out, err, code, _posted = claude_report(env)
+        if code != 0:
+            failures.append(f"quota claude shape ({name}): the report failed: "
+                            f"{err.strip()!r}")
+            continue
+        row = error_row(rows, "claude")
+        if window is None:
+            if not row or row.get("error") != "bad_response":
+                failures.append(f"quota claude shape ({name}): claude reads "
+                                f"{row!r} rather than a row naming a bad "
+                                "response")
+            for gone in ("5h", "week"):
+                if quota_row(rows, "claude", gone):
+                    failures.append(f"quota claude shape ({name}): claude "
+                                    f"still has a {gone} number from an "
+                                    f"answer that had none: {rows!r}")
+            continue
+        if error:
+            if not row or row.get("error") != "bad_response":
+                failures.append(f"quota claude shape ({name}): claude reads "
+                                f"{row!r} rather than a row naming a bad "
+                                "response")
+        elif row:
+            failures.append(f"quota claude shape ({name}): claude reads "
+                            f"{row!r} rather than a window")
+        got = quota_row(rows, "claude", window)
+        if got is None or got.get("used_percent") != used:
+            failures.append(f"quota claude shape ({name}): the {window} row "
+                            f"reads {got!r}")
+            continue
+        if resets == "any":
+            continue
+        at = got.get("resets_at")
+        if resets is None:
+            if at is not None:
+                failures.append(f"quota claude shape ({name}): the {window} "
+                                f"row names a reset time: {got!r}")
+        elif not isinstance(at, (int, float)) or abs(at - resets) > 0.001:
+            failures.append(f"quota claude shape ({name}): the {window} row "
+                            f"resets at {at!r} rather than {resets!r}")
+    return failures
+
+
+def test_report_quota_claude_http(env: Env) -> list[str]:
+    """A revoked token is an error row, and names its status.
+
+    The status is all of what the answer is kept for: the body may name
+    the account the token buys, so it goes no further than the socket it
+    arrived on.
+    """
+    failures = []
+    claude_settings(env)
+    env.quota_provider.answer("/oauth/usage",
+                              {"detail": "invalid bearer token"}, status=401)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    rows, out, err, code, posted = claude_report(env)
+    if code != 0:
+        return [f"quota claude http: the report failed: {err.strip()!r}"]
+    row = error_row(rows, "claude")
+    if not row or row.get("error") != "http_401":
+        failures.append(f"quota claude http: claude reads {row!r} rather "
+                        "than a row naming status 401")
+    if "invalid bearer token" in err or "invalid bearer token" in str(rows):
+        failures.append("quota claude http: the answer's body was kept")
+    failures.extend(token_leaks(env, out, err, posted, rows))
+    return failures
+
+
+def test_report_quota_named(env: Env) -> list[str]:
+    """A run that names its quotas posts only those.
+
+    The coordinator host holds the claude login and not the other hosts'
+    plan keys, so the run there posts the plan it can read and asks for
+    nothing else. It runs where no lane's pane is, so it reads no lane
+    either.
+    """
+    failures = []
+    quota_settings(env, {
+        "glm": ("zai", key_file(env, "zai", "ZAI_PLAN_API_KEY", ZAI_KEY),
+                "ZAI_PLAN_API_KEY"),
+        "minimax": ("minimax",
+                    key_file(env, "minimax", "MINIMAX_API_KEY", MINIMAX_KEY),
+                    "MINIMAX_API_KEY"),
+    })
+    cfg = env.cfg
+    cfg["quotas"]["claude"] = {"provider": "claude",
+                                "credentials_file":
+                                    str(claude_credentials(env))}
+    env.write_config(cfg)
+    env.quota_provider.answer("/oauth/usage", CLAUDE_SHAPE)
+    env.quota_provider.answer("/limit", ZAI_SHAPE)
+    env.quota_provider.answer("/remains", MINIMAX_SHAPE)
+    if env.spawn(5).returncode != 0:
+        return ["quota named: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    panes = len(env.log("tmux.log"))
+    rows, out, err, code, posted = claude_report(env, "--quota", "claude")
+    if code != 0:
+        return [f"quota named: the report failed: {err.strip()!r}"]
+    if len(rows) != 2:
+        failures.append(f"quota named: the keeper holds {rows!r} rather than "
+                        "claude's two windows")
+    for window in ("5h", "week"):
+        if quota_row(rows, "claude", window) is None:
+            failures.append(f"quota named: no {window} row for claude")
+    for pool in ("glm", "minimax"):
+        if quota_row(rows, pool, "5h") is not None:
+            failures.append(f"quota named: a row for {pool} was posted")
+    asked = dict(env.quota_provider.headers())
+    for path in ("/limit", "/remains"):
+        if path in asked:
+            failures.append(f"quota named: {path} was asked: {asked!r}")
+    if len(env.log("tmux.log")) != panes:
+        failures.append("quota named: the run read a pane")
+    live = keeper_now(env)
+    if live and live[0].get("state") == "idle":
+        failures.append("quota named: the run reported the lane")
+    failures.extend(token_leaks(env, out, err, posted, rows))
+    return failures
+
+
+def test_report_quota_unknown_name(env: Env) -> list[str]:
+    """A name no quota answers is a usage refusal.
+
+    The run names the quota it cannot find and stops there.
+    """
+    failures = []
+    claude_settings(env)
+    result = env.run("report", "--quota", "no-such-quota",
+                     extra=env.quota_env())
+    if result.returncode != 2:
+        failures.append(f"quota unknown: the run answered "
+                        f"{result.returncode}, not 2")
+    if "usage" not in result.stderr:
+        failures.append(f"quota unknown: the refusal did not name the "
+                        f"setting: {result.stderr.strip()!r}")
+    if env.quota_provider.headers():
+        failures.append("quota unknown: a provider was asked")
+    return failures
+
+
+def test_config_quota_claude(env: Env) -> list[str]:
+    """The claude quota takes a credentials file, and nothing else.
+
+    The token is read from the file Claude Code keeps, so a table that
+    also names a key says where the key is twice, and the file is the
+    one that counts.
+    """
+    failures = []
+    cfg = env.default_config()
+    cfg["quotas"] = {"claude": {
+        "provider": "claude",
+        "credentials_file": str(claude_credentials(env)),
+        "env_file": str(key_file(env, "zai", "ZAI_PLAN_API_KEY", ZAI_KEY)),
+        "key_var": "ZAI_PLAN_API_KEY"}}
+    env.write_config(cfg)
+    listing = env.run("list")
+    if listing.returncode == 0:
+        failures.append("quota claude config: a claude quota naming an "
+                        "env_file was accepted")
+    elif "quota" not in listing.stderr:
+        failures.append(f"quota claude config: the refusal did not name the "
+                        f"setting: {listing.stderr.strip()!r}")
+
+    # A quota that names no pool is refused: only claude's may.
+    other = env.default_config()
+    other["quotas"] = {"glm": {
+        "provider": "zai",
+        "env_file": str(key_file(env, "zai", "ZAI_PLAN_API_KEY", ZAI_KEY)),
+        "key_var": "ZAI_PLAN_API_KEY"}}
+    env.write_config(other)
+    listed = env.run("list")
+    if listed.returncode == 0:
+        failures.append("quota claude config: a quota naming no pool was "
+                        "accepted")
+    elif "quota" not in listed.stderr:
+        failures.append(f"quota claude config: the refusal did not name the "
+                        f"setting: {listed.stderr.strip()!r}")
+
+    # A claude quota with no credentials file is refused too.
+    bare = env.default_config()
+    bare["quotas"] = {"claude": {"provider": "claude"}}
+    env.write_config(bare)
+    nameless = env.run("list")
+    if nameless.returncode == 0:
+        failures.append("quota claude config: a claude quota naming no "
+                        "credentials_file was accepted")
+    elif "quota" not in nameless.stderr:
+        failures.append(f"quota claude config: the refusal did not name the "
+                        f"setting: {nameless.stderr.strip()!r}")
+    return failures
+
+
 def test_config_quota_pool_name(env: Env) -> list[str]:
     """A pool name past the keeper's bound is refused at load.
 
@@ -5229,6 +5720,65 @@ def test_report_install(env: Env) -> list[str]:
     if "WantedBy=timers.target" not in ticks:
         failures.append("report install: the timer is not installed for "
                         "the timers target")
+    return failures
+
+
+def test_quota_install(env: Env) -> list[str]:
+    """The claude quota ships with a unit of its own.
+
+    The unit names its quota: the whole report posts every quota the
+    settings hold, and the settings on that host hold the other hosts'
+    plans. The timer ticks every minute and the fetch's own throttle
+    spaces the fetches.
+    """
+    failures = []
+    service = (REPO_ROOT / "install" / "lane-report" /
+               "lane-quota-claude.service")
+    timer = (REPO_ROOT / "install" / "lane-report" /
+             "lane-quota-claude.timer")
+    for path in (service, timer):
+        if not path.is_file():
+            failures.append(f"quota install: {path} is not there")
+            return failures
+    unit = service.read_text()
+    if "lane report --quota claude" not in unit:
+        failures.append("quota install: the service does not run the named "
+                        f"quota: {unit!r}")
+    if "Type=oneshot" not in unit:
+        failures.append("quota install: the service is not a one-shot")
+    ticks = timer.read_text()
+    if "OnUnitActiveSec=60s" not in ticks:
+        failures.append("quota install: the timer does not run every "
+                        f"minute: {ticks!r}")
+    if "WantedBy=timers.target" not in ticks:
+        failures.append("quota install: the timer is not installed for the "
+                        "timers target")
+    return failures
+
+
+def test_quota_docs(env: Env) -> list[str]:
+    """The example and the usage text name the claude quota.
+
+    A setting the example skips is a setting nobody writes, and an option
+    the usage text skips is an option nobody finds.
+    """
+    failures = []
+    example = (REPO_ROOT / "lanes.toml.example").read_text()
+    try:
+        raw = tomllib.loads(example)
+    except tomllib.TOMLDecodeError as exc:
+        return [f"quota docs: the example does not parse: {exc}"]
+    claude = raw.get("quota", {}).get("claude", {})
+    if claude.get("provider") != "claude":
+        failures.append(f"quota docs: the example names no claude quota: "
+                        f"{claude!r}")
+    if "credentials_file" not in claude:
+        failures.append(f"quota docs: the example's claude quota names no "
+                        f"credentials_file: {claude!r}")
+    usage = (REPO_ROOT / "bin" / "lane").read_text()
+    if "lane report --quota NAME" not in usage:
+        failures.append("quota docs: the usage text does not name "
+                        "'lane report --quota NAME'")
     return failures
 
 
@@ -6760,6 +7310,15 @@ CASES = [
     ("report-quota-much", test_report_quota_too_much),
     ("report-quota-order", test_report_quota_reports_the_lanes_first),
     ("report-quota-brackets", test_report_quota_brackets),
+    ("report-quota-claude", test_report_quota_claude_windows),
+    ("report-quota-claude-login", test_report_quota_claude_no_login),
+    ("report-quota-claude-shape", test_report_quota_claude_shape),
+    ("report-quota-claude-http", test_report_quota_claude_http),
+    ("report-quota-named", test_report_quota_named),
+    ("report-quota-unknown-name", test_report_quota_unknown_name),
+    ("config-quota-claude", test_config_quota_claude),
+    ("quota-install", test_quota_install),
+    ("quota-docs", test_quota_docs),
     ("config-quota-name", test_config_quota_pool_name),
     ("ssh-argv", test_ssh_argv),
     ("remote-command", test_remote_command_carries_the_socket_dir),

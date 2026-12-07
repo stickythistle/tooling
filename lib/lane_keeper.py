@@ -598,6 +598,9 @@ def pool_bars(settings: Settings, pools: list[dict],
     """One slot row per pool: filled squares for used units, outlined for
     free. A waiting count in amber when requests sit in the queue for this
     pool. Under each pool, the usage meters for its provider windows.
+
+    A quota naming no lane pool is drawn after the pools, and only while
+    it is fresh.
     """
     by_pool: dict[str, list[dict]] = {}
     for quota in quotas:
@@ -608,6 +611,7 @@ def pool_bars(settings: Settings, pools: list[dict],
         p = str(req.get("pool"))
         waiting_by_pool[p] = waiting_by_pool.get(p, 0) + 1
     bars = []
+    lane_pools = {str(pool["pool"]) for pool in pools}
     for pool in pools:
         size = int(pool["size"])
         used = int(pool["used"])
@@ -633,6 +637,23 @@ def pool_bars(settings: Settings, pools: list[dict],
             f'{wait_html}'
             "</div>")
         bars.append(quota_rows(by_pool.get(str(pool["pool"]), []), moment))
+    for name in sorted(by_pool):
+        if name in lane_pools:
+            continue
+        # A plan of its own goes when it stops being read, and its name
+        # goes with it.
+        rows = [row for row in by_pool[name]
+                if moment - float(row.get("fetched_at") or 0.0)
+                <= QUOTA_STALE_SECONDS]
+        if not rows:
+            continue
+        label = html.escape(name)
+        bars.append(
+            f'<div class="pool" role="img" '
+            f'aria-label="{label}: provider plan">'
+            f'<span class="name">{label}</span>'
+            "</div>")
+        bars.append(quota_rows(rows, moment))
     return "".join(bars)
 
 

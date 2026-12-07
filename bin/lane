@@ -13,6 +13,7 @@
     lane finish --merged
     lane finish --abandon LEASE
     lane report
+    lane report --quota NAME
 
 A refusal exits 1 and names what refused.
 
@@ -20,6 +21,8 @@ A refusal exits 1 and names what refused.
 brief on the agent host.
 
 `lane report` runs on the agent host, where the windows are.
+`lane report --quota NAME` posts only that quota's windows, and reads no
+lease.
 """
 from __future__ import annotations
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=Report the Claude plan's windows to the lane keeper
+Documentation=man:lane(1)
+
+[Service]
+Type=oneshot
+# The run names its quota: the whole report posts every quota the
+# settings hold, and this one holds the other hosts' plans as well. It
+# runs where no lane's pane is, so it reads no lease.
+ExecStart=%h/bin/lane report --quota claude
+# A user service reads no profile, so the tools it calls are named here.
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
