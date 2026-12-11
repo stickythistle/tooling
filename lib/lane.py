@@ -1912,22 +1912,38 @@ def pr_opened_at(record: dict) -> float | None:
     return opened.timestamp()
 
 
-def lease_pr(agent: Agent, lease: dict) -> tuple[PullRequest, str] | None:
-    """The lane's pull request and its branch: the recorded branch first,
-    then the worktree's current branch, read through the agent executor.
-    An implementer can push from a branch the spawn did not cut; the
-    cleanup takes that branch down.
+def lease_pr(agent: Agent | Local, lease: dict) -> tuple[PullRequest, str] | None:
+    """The lane's pull request and its branch: worktree branch first,
+    then recorded.
+
+    An implementer can push from a branch the spawn did not cut; that
+    branch is never the continuation, so it keeps the cutoff. The
+    recorded branch uses `lease_pr_since`.
     """
-    pr = find_pr(lease["repo"], lease["branch"], lease["created_at"])
-    if pr is not None:
-        return pr, lease["branch"]
     branch = worktree_branch(agent, Path(lease["worktree"]))
-    if not branch or branch == lease["branch"]:
-        return None
-    pr = find_pr(lease["repo"], branch, lease["created_at"])
+    if branch and branch != lease["branch"]:
+        pr = find_pr(lease["repo"], branch, lease["created_at"])
+        if pr is not None:
+            return pr, branch
+    pr = find_pr(lease["repo"], lease["branch"], lease_pr_since(lease))
     if pr is None:
         return None
-    return pr, branch
+    return pr, lease["branch"]
+
+
+def lease_pr_since(lease: dict) -> float | None:
+    """The cutoff the recorded-branch pull-request lookup uses.
+
+    A base naming the branch itself, either spelling, continues its
+    pull request, which predates the lease; any other base, a sha
+    included, only a pull request opened after the lease is that
+    lane's.
+    """
+    branch = lease["branch"]
+    if lease["base"] in (f"origin/{branch}",
+                         f"refs/remotes/origin/{branch}"):
+        return None
+    return lease["created_at"]
 
 
 def find_pr(repo: str, branch: str,
@@ -4025,7 +4041,10 @@ def cmd_report(args: argparse.Namespace) -> int:
             continue
         try:
             state = pane_state_of(runner, lease)
-            pr = find_pr(lease["repo"], lease["branch"], lease["created_at"])
+            # The reporter runs on the agent host, so the same lookup
+            # sees the worktree's branch as the finish does.
+            matched = lease_pr(runner, lease)
+            pr = matched[0] if matched else None
             # A stat that cannot be read is a dash on the dashboard;
             # the lane's state still reaches the keeper.
             try:
