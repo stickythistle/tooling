@@ -380,6 +380,81 @@ def test_reporter(world: World) -> list[str]:
     return failures
 
 
+def test_release_race(world: World) -> list[str]:
+    """A state post that races a release never writes over the ending.
+
+    The release lands from a second connection after the keeper has
+    read the lease and before it writes: with the read and the write in
+    one transaction the release waits for the post, and whatever the
+    release left stands.
+    """
+    failures = []
+    status, answer = world.claim()
+    if status != 200:
+        return [f"release race: the claim failed: {answer!r}"]
+    lease = json.loads(answer)["lease"]
+    stats = {"commits": 3, "turns": 41, "last_tool": "bash",
+             "last_tool_age": 120, "tokens": {"input": 900, "output": 300,
+                                              "cache_read": 100},
+             "checks": {"pass": 5, "fail": 1, "pending": 0, "skipped": 0}}
+    landed = threading.Event()
+
+    def release():
+        # A short timeout, so a wait for the post's transaction cannot
+        # hang the case.
+        other = sqlite3.connect(world.db, isolation_level=None, timeout=5)
+        other.execute("PRAGMA busy_timeout = 5000")
+        other.execute("BEGIN IMMEDIATE")
+        other.execute(
+            "UPDATE leases SET state = 'released', outcome = 'released', "
+            "pr = NULL, pr_state = NULL, stats = NULL WHERE id = ?", (lease,))
+        other.execute("COMMIT")
+        other.close()
+        landed.set()
+
+    read = lane_keeper.Handler._lease
+
+    def injected(self, conn, lease_id):
+        row = read(self, conn, lease_id)
+        threading.Thread(target=release, daemon=True).start()
+        # Without a transaction the release lands here, between the
+        # read and the write; with one it waits for the post.
+        deadline = time.monotonic() + 1.5
+        while not landed.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return row
+
+    lane_keeper.Handler._lease = injected
+    try:
+        status, answer = world.call(
+            f"/api/lease/{lease}/state", token=TOKENS["reporter"],
+            method="POST", body={"state": "idle", "pr": 12,
+                                  "pr_state": "MERGED", "stats": stats})
+    finally:
+        lane_keeper.Handler._lease = read
+        landed.wait(5)
+    if status not in (200, 409):
+        failures.append(f"release race: the state post answered {status}, "
+                        f"not 200 or 409: {answer[:120]!r}")
+    status, answer = world.call(f"/api/lease/{lease}",
+                                token=TOKENS["reader"])
+    record = json.loads(answer)
+    if record.get("state") != "released" or record.get("outcome") != "released":
+        failures.append(f"release race: the lease does not read released: "
+                        f"{record.get('state')!r}/{record.get('outcome')!r}")
+    if record.get("pr") is not None or record.get("pr_state") is not None:
+        failures.append(f"release race: the post wrote its pull request over "
+                        f"the release: {record.get('pr')!r}")
+    if record.get("stats") is not None:
+        failures.append("release race: the post wrote its stats over the "
+                        "release")
+    status, answer = world.claim(issue=6)
+    if status != 200:
+        failures.append(f"release race: the released lease still held its "
+                        f"pool unit: {answer[:120]!r}")
+    return failures
+
+
 def test_race(world: World) -> list[str]:
     """Two claims for the last unit of a pool: one wins, one is refused."""
     failures = []
@@ -1023,10 +1098,14 @@ def test_state_pr(world: World) -> list[str]:
     if status != 200:
         return [f"state pr: the claim failed: {answer!r}"]
     lease = json.loads(answer)["lease"]
+    stats = {"commits": 3, "turns": 41, "last_tool": "bash",
+             "last_tool_age": 120, "tokens": {"input": 900, "output": 300,
+                                              "cache_read": 100},
+             "checks": {"pass": 5, "fail": 1, "pending": 0, "skipped": 0}}
     status, answer = world.call(f"/api/lease/{lease}/state",
                                 token=TOKENS["reporter"], method="POST",
                                 body={"state": "idle", "pr": 12,
-                                      "pr_state": "MERGED"})
+                                      "pr_state": "MERGED", "stats": stats})
     if status != 200:
         failures.append(f"state pr: the state answered {status}, not 200: "
                         f"{answer[:120]!r}")
@@ -1038,6 +1117,11 @@ def test_state_pr(world: World) -> list[str]:
     if record.get("pr_state") != "MERGED":
         failures.append(f"state pr: the lease records no pull request "
                         f"state: {record!r}")
+    if record.get("state") != "idle":
+        failures.append(f"state pr: the lease records no state: {record!r}")
+    if record.get("stats") != stats:
+        failures.append(f"state pr: the lease records no stats: "
+                        f"{record.get('stats')!r}")
     return failures
 
 
@@ -2762,6 +2846,7 @@ CASES = [
     ("no-token", test_no_token, 1),
     ("reader", test_reader, 1),
     ("reporter", test_reporter, 1),
+    ("release-race", test_release_race, 1),
     ("race", test_race, 1),
     ("same-issue", test_same_issue, 2),
     ("default-branch", test_default_branch, 1),

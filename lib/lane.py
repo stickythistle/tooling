@@ -1095,19 +1095,21 @@ def set_state(conn: sqlite3.Connection, lease_id: int, state: str,
     lands only while the row still carries it. A reconcile that read the
     row before a window opened therefore leaves the lane that is starting
     alone.
+    A released row stays released whatever a caller writes after it:
+    an ending is the last state a lease has.
     """
     now = time.time() if now is None else now
     if opened_at is None:
         conn.execute(
             "UPDATE leases SET state = ?, state_since = ? WHERE id = ? "
-            "AND state != ?",
-            (state, now, lease_id, state),
+            "AND state != ? AND state != ?",
+            (state, now, lease_id, state, RELEASED),
         )
         return
     conn.execute(
         "UPDATE leases SET state = ?, state_since = ? WHERE id = ? "
-        "AND state != ? AND window_opened_at = ?",
-        (state, now, lease_id, state, opened_at),
+        "AND state != ? AND window_opened_at = ? AND state != ?",
+        (state, now, lease_id, state, opened_at, RELEASED),
     )
 
 

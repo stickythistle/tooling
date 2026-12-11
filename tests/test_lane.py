@@ -1627,6 +1627,39 @@ def test_states(env: Env) -> list[str]:
     return failures
 
 
+def test_set_state_released(env: Env) -> list[str]:
+    """set_state never moves a released lease out of its ending.
+
+    Every caller gets the same floor, so neither branch of the write
+    revives a released row.
+    """
+    failures = []
+    conn = lane.open_db(env.db)
+    cursor = conn.execute(
+        "INSERT INTO leases (repo, issue, harness, profile, model, pool, "
+        "cost, branch, base, worktree, clone, tmux_session, window, "
+        "session, state, state_since, created_at, window_opened_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (REPO, 77, "hermes", "minimax", "MiniMax", "minimax", 1,
+         "lane/77", "origin/main", str(env.tmp / "wt" / "tooling-77"),
+         str(env.clone), "0", "tooling-77", "coord-a", "busy", 100.0,
+         100.0, 200.0))
+    lease = int(cursor.lastrowid)
+    lane.set_state(conn, lease, lane.RELEASED)
+    ended = conn.execute("SELECT state, state_since FROM leases "
+                         "WHERE id = ?", (lease,)).fetchone()
+    for state, opened_at in (("idle", None), ("busy", 200.0),
+                             (lane.RELEASED, None)):
+        lane.set_state(conn, lease, state, opened_at=opened_at)
+    after = conn.execute("SELECT state, state_since FROM leases "
+                         "WHERE id = ?", (lease,)).fetchone()
+    conn.close()
+    if after["state"] != lane.RELEASED or after["state_since"] != ended["state_since"]:
+        failures.append(f"set state released: the ending was written over: "
+                        f"{dict(after)}")
+    return failures
+
+
 def test_release_twice(env: Env) -> list[str]:
     """Releasing a released lease retries the label and succeeds."""
     failures = []
@@ -7228,6 +7261,7 @@ CASES = [
     ("stopped", test_stopped),
     ("states", test_states),
     ("release-twice", test_release_twice),
+    ("set-state-released", test_set_state_released),
     ("finish-merged", test_finish_merged),
     ("finish-tracking-ref", test_finish_tracking_ref),
     ("finish-processes", test_finish_processes),
