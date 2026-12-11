@@ -1186,6 +1186,40 @@ def spawn_merged(env: Env, issue: int, number: int = 12,
     return head
 
 
+def spawn_continuation(env: Env, issue: int = 5, number: int = 12,
+                        base: str | None = None) -> int:
+    """A lease continuing the pull request already open on its branch.
+
+    An earlier lane pushed the branch and opened its pull request; a
+    lease is then spawned with `--base <base or origin/<branch>>` to
+    continue it, so its pull request is older than the lease. Returns
+    the continuation's lease id, or 0 when a spawn failed.
+    """
+    branch = f"lane/{issue}"
+    if env.spawn(issue).returncode != 0:
+        return 0
+    head = git_out(lane_worktree(env, issue), "rev-parse", "HEAD")
+    env.set_pane(f"tooling-{issue}", HERMES_IDLE)
+    if env.run("release", "1").returncode != 0:
+        return 0
+    # The branch the earlier lane left behind, on the remote only.
+    subprocess.run(["git", "-C", str(env.origin), "update-ref",
+                    f"refs/heads/{branch}", head], check=True,
+                   capture_output=True)
+    subprocess.run(["git", "-C", str(env.clone), "update-ref",
+                    f"refs/remotes/origin/{branch}", head], check=True,
+                   capture_output=True)
+    opened = lease_row(env, 1)["created_at"]
+    set_pr(env, branch, number, "MERGED", head, created=opened - 3600)
+    second = env.spawn(issue, extra=("--branch", branch, "--base",
+                                      base or f"origin/{branch}", "--worktree",
+                                      str(env.worktree_root /
+                                          f"tooling-{issue}-part-2")))
+    if second.returncode != 0:
+        return 0
+    return env.leases()[-1]["id"]
+
+
 def spawn_review(env: Env, issue: int, number: int,
                  state: str = "OPEN") -> str:
     """A review lane: leased on a pull request's number, holding nothing.
@@ -3205,6 +3239,175 @@ def test_pr_created_before_the_lease(env: Env) -> list[str]:
     if "createdAt" not in env.log("gh.log"):
         failures.append("pr before lease: the tool never asked gh for the "
                         "createdAt it filters on")
+    return failures
+
+
+def test_finish_continuation_pr(env: Env) -> list[str]:
+    """A continuation lease finishes the pull request it took over (#327).
+
+    The lease was cut from `origin/<its branch>` to continue the pull
+    request already open there, so that pull request is older than the
+    lease by design.
+    """
+    failures = []
+    lease_id = spawn_continuation(env, 5)
+    if lease_id == 0:
+        return ["finish continuation: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    result = env.run("finish", str(lease_id))
+    if result.returncode != 0:
+        return [f"finish continuation: the finish failed: "
+                f"{result.stderr.strip()!r}"]
+    worktree = env.worktree_root / "tooling-5-part-2"
+    if worktree.exists():
+        failures.append("finish continuation: the worktree is still there")
+    if branch_exists(env, "lane/5"):
+        failures.append("finish continuation: the branch is still there")
+    row = lease_row(env, lease_id)
+    if row.get("state") != "released":
+        failures.append(f"finish continuation: the lease was not released: "
+                        f"{row}")
+    elif row.get("outcome") != "merged":
+        failures.append(f"finish continuation: the lane was not recorded as "
+                        f"merged: {row}")
+    return failures
+
+
+def test_finish_reused_branch_ignores_older_pr(env: Env) -> list[str]:
+    """A fresh lease on a reused branch ignores the PR opened before it.
+
+    Its base is another ref, and the lane holds a commit, so `finish`
+    refuses it for having no pull request of its own (#327).
+    """
+    failures = []
+    branch = "lane/5"
+    if env.spawn(5).returncode != 0:
+        return ["finish reused branch: the first spawn failed"]
+    opened = lease_row(env, 1)["created_at"]
+    head = git_out(lane_worktree(env, 5), "rev-parse", "HEAD")
+    set_pr(env, branch, 12, "MERGED", head, created=opened - 3600)
+    env.set_pane("tooling-5", HERMES_IDLE)
+    if env.run("release", "1").returncode != 0:
+        return ["finish reused branch: the release failed"]
+    second = env.spawn(5, extra=("--branch", branch, "--worktree",
+                                 str(env.worktree_root / "tooling-5-part-2")))
+    if second.returncode != 0:
+        return [f"finish reused branch: the second spawn failed: "
+                f"{second.stderr.strip()!r}"]
+    worktree = env.worktree_root / "tooling-5-part-2"
+    subprocess.run(["git", "-C", str(worktree), "-c",
+                    "user.email=t@example.com", "-c", "user.name=T",
+                    "commit", "--allow-empty", "-q", "-m", "wip"],
+                   check=True, capture_output=True)
+    env.set_pane("tooling-5", HERMES_IDLE)
+    result = env.run("finish", "2")
+    if result.returncode == 0:
+        failures.append("finish reused branch: the lane was taken down as "
+                        "if it held the older pull request")
+    elif f"no pull request for branch {branch}" not in result.stderr:
+        failures.append(f"finish reused branch: the refusal did not name the "
+                        f"missing pull request: {result.stderr.strip()!r}")
+    if not worktree.exists():
+        failures.append("finish reused branch: the worktree is gone")
+    if lease_row(env, 2).get("state") == "released":
+        failures.append(f"finish reused branch: the lease was released")
+    return failures
+
+
+def test_report_continuation_pr(env: Env) -> list[str]:
+    """The reporter sees a continuation lease's older pull request (#327)."""
+    failures = []
+    lease_id = spawn_continuation(env, 5)
+    if lease_id == 0:
+        return ["report continuation: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    env.token = TOKENS["reporter"]
+    env.write_config(env.cfg)
+    result = env.run("report")
+    if result.returncode != 0:
+        failures.append(f"report continuation: the report failed: "
+                        f"{result.stderr.strip()!r}")
+    lease = next((row for row in keeper_now(env)
+                  if row["id"] == lease_id), None)
+    if lease is None:
+        failures.append("report continuation: the keeper holds no live lease")
+    elif lease.get("pr") != 12:
+        failures.append(f"report continuation: the lease records no pull "
+                        f"request: {lease}")
+    return failures
+
+
+def test_finish_continuation_from_renamed_branch(env: Env) -> list[str]:
+    """A continuation that pushed from another branch finishes that PR.
+
+    The continued pull request is found through the cutoff-free
+    recorded branch, but the worktree's branch is the lane's own work,
+    so it is looked up first (#327 round 2).
+    """
+    failures = []
+    lease_id = spawn_continuation(env, 5)
+    if lease_id == 0:
+        return ["finish renamed continuation: the spawn failed"]
+    worktree = env.worktree_root / "tooling-5-part-2"
+    subprocess.run(["git", "-C", str(worktree), "checkout", "-q", "-b",
+                    "lane/5b"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(worktree), "-c",
+                    "user.email=t@example.com", "-c", "user.name=T",
+                    "commit", "--allow-empty", "-q", "-m", "wip"],
+                   check=True, capture_output=True)
+    head = git_out(worktree, "rev-parse", "HEAD")
+    opened = lease_row(env, lease_id)["created_at"]
+    set_pr(env, "lane/5b", 20, "MERGED", head, created=opened + 60)
+    env.set_pane("tooling-5", HERMES_IDLE)
+    result = env.run("finish", str(lease_id))
+    if result.returncode != 0:
+        return [f"finish renamed continuation: the finish failed: "
+                f"{result.stderr.strip()!r}"]
+    if worktree.exists():
+        failures.append("finish renamed continuation: the worktree is "
+                        "still there")
+    if branch_exists(env, "lane/5b"):
+        failures.append("finish renamed continuation: the branch is still "
+                        "there")
+    row = lease_row(env, lease_id)
+    if row.get("state") != "released":
+        failures.append(f"finish renamed continuation: the lease was not "
+                        f"released: {row}")
+    elif row.get("outcome") != "merged":
+        failures.append(f"finish renamed continuation: the lane was not "
+                        f"recorded as merged: {row}")
+    elif row.get("pr") != 20:
+        failures.append(f"finish renamed continuation: the lease records "
+                        f"pull request {row.get('pr')} rather than 20: {row}")
+    return failures
+
+
+def test_finish_continuation_refs_spelling(env: Env) -> list[str]:
+    """A `refs/remotes/origin/<branch>` base continues the branch too.
+
+    The full spelling names the same ref, so the same continuation
+    rules apply (#327 round 2).
+    """
+    failures = []
+    lease_id = spawn_continuation(env, 5,
+                                  base="refs/remotes/origin/lane/5")
+    if lease_id == 0:
+        return ["finish refs spelling: the spawn failed"]
+    env.set_pane("tooling-5", HERMES_IDLE)
+    result = env.run("finish", str(lease_id))
+    if result.returncode != 0:
+        return [f"finish refs spelling: the finish failed: "
+                f"{result.stderr.strip()!r}"]
+    worktree = env.worktree_root / "tooling-5-part-2"
+    if worktree.exists():
+        failures.append("finish refs spelling: the worktree is still there")
+    row = lease_row(env, lease_id)
+    if row.get("state") != "released":
+        failures.append(f"finish refs spelling: the lease was not "
+                        f"released: {row}")
+    elif row.get("outcome") != "merged":
+        failures.append(f"finish refs spelling: the lane was not recorded "
+                        f"as merged: {row}")
     return failures
 
 
@@ -7264,6 +7467,14 @@ CASES = [
     ("list-no-live", test_list_with_no_live_lane),
     ("list-stopped", test_list_shows_a_stopped_lane),
     ("pr-created-before-the-lease", test_pr_created_before_the_lease),
+    ("finish-continuation-pr", test_finish_continuation_pr),
+    ("finish-reused-branch-ignores-older-pr",
+     test_finish_reused_branch_ignores_older_pr),
+    ("report-continuation-pr", test_report_continuation_pr),
+    ("finish-continuation-from-renamed-branch",
+     test_finish_continuation_from_renamed_branch),
+    ("finish-continuation-refs-spelling",
+     test_finish_continuation_refs_spelling),
     ("spawn-session", test_spawn_session),
     ("harness-without-session", test_harness_without_session),
     ("old-database-session", test_old_database_session),
