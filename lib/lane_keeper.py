@@ -1604,30 +1604,34 @@ class Handler(BaseHTTPRequestHandler):
         the forge.
         """
         conn = self.keeper.store.connection()
-        lease = self._lease(conn, lease_id)
-        if lease["state"] == lane.RELEASED:
-            raise lane.Refusal("lease", f"lease {lease_id} is released")
+        # Read and validated before the write lock: a bad request never
+        # holds it.
         state = _field(body, "state")
         opened_at = _number(body, "opened_at")
-        lane.set_state(conn, lease_id, state, opened_at=opened_at)
         pr = _integer(body, "pr")
         pr_state = _optional(body, "pr_state")
-        if pr is not None or pr_state:
-            conn.execute(
-                "UPDATE leases SET pr = COALESCE(?, pr), "
-                "pr_state = COALESCE(?, pr_state) WHERE id = ?",
-                (pr, pr_state, lease_id))
-        # The progress comes with the state: one JSON object a report
-        # cycle replaces, and the ending keeps. A stat the endpoint
-        # cannot read is refused, so a page never renders a value
-        # another report made up.
         stats = body.get("stats")
         if stats is not None:
             bad = _stats_refusal(stats)
             if bad:
                 raise BadRequest(bad)
-            conn.execute("UPDATE leases SET stats = ? WHERE id = ?",
-                         (json.dumps(stats), lease_id))
+        with lane.transaction(conn):
+            lease = self._lease(conn, lease_id)
+            if lease["state"] == lane.RELEASED:
+                raise lane.Refusal("lease", f"lease {lease_id} is released")
+            lane.set_state(conn, lease_id, state, opened_at=opened_at)
+            if pr is not None or pr_state:
+                conn.execute(
+                    "UPDATE leases SET pr = COALESCE(?, pr), "
+                    "pr_state = COALESCE(?, pr_state) WHERE id = ?",
+                    (pr, pr_state, lease_id))
+            # The progress comes with the state: one JSON object a report
+            # cycle replaces, and the ending keeps. A stat the endpoint
+            # cannot read is refused, so a page never renders a value
+            # another report made up.
+            if stats is not None:
+                conn.execute("UPDATE leases SET stats = ? WHERE id = ?",
+                             (json.dumps(stats), lease_id))
         self._json(200, {"lease": lease_id, "state": state})
 
     def _opened(self, lease_id: int, body: dict) -> None:
