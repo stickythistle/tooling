@@ -1,0 +1,281 @@
+{
+  "pages": [
+    {
+      "data": {
+        "repository": {
+          "pullRequests": {
+            "pageInfo": {
+              "hasNextPage": true,
+              "endCursor": "1"
+            },
+            "nodes": [
+              {
+                "number": 9,
+                "databaseId": 900001,
+                "title": "Bound the retry",
+                "state": "MERGED",
+                "createdAt": "2026-11-28T00:00:00Z",
+                "mergedAt": "2026-11-30T10:00:00Z",
+                "closedAt": "2026-11-30T10:00:00Z",
+                "updatedAt": "2026-12-01T00:00:00Z",
+                "additions": 30,
+                "deletions": 4,
+                "author": {
+                  "login": "the-implementer"
+                },
+                "reviewThreads": {
+                  "nodes": [
+                    {
+                      "isResolved": false,
+                      "isOutdated": false,
+                      "path": "bin/tool",
+                      "line": 12,
+                      "originalLine": 12,
+                      "comments": {
+                        "nodes": [
+                          {
+                            "databaseId": 2011,
+                            "author": {
+                              "login": "the-reviewer"
+                            },
+                            "body": "This retries the write with no key: a transport failure can double it.",
+                            "createdAt": "2026-11-29T00:00:00Z",
+                            "diffHunk": "@@ -10,2 +10,3 @@ context\n-old\n+new\n+retry",
+                            "pullRequestReview": {
+                              "state": "CHANGES_REQUESTED"
+                            }
+                          },
+                          {
+                            "databaseId": 2012,
+                            "author": {
+                              "login": "the-implementer"
+                            },
+                            "body": "Already handled in 4f2a91b, keeping it as is.",
+                            "createdAt": "2026-11-29T01:00:00Z",
+                            "diffHunk": "",
+                            "pullRequestReview": null
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "isResolved": true,
+                      "isOutdated": false,
+                      "path": "bin/tool",
+                      "line": 40,
+                      "originalLine": 40,
+                      "comments": {
+                        "nodes": [
+                          {
+                            "databaseId": 2021,
+                            "author": {
+                              "login": "the-reviewer"
+                            },
+                            "body": "Please also bound the retry count, not only the timeout.",
+                            "createdAt": "2026-11-29T00:30:00Z",
+                            "diffHunk": "@@ -38,1 +38,2 @@ context\n+for attempt in",
+                            "pullRequestReview": {
+                              "state": "CHANGES_REQUESTED"
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                },
+                "reviews": {
+                  "nodes": [
+                    {
+                      "databaseId": 899,
+                      "author": {
+                        "login": "the-reviewer"
+                      },
+                      "state": "CHANGES_REQUESTED",
+                      "submittedAt": "2026-11-29T01:30:00Z",
+                      "body": ""
+                    },
+                    {
+                      "databaseId": 900,
+                      "author": {
+                        "login": "the-reviewer"
+                      },
+                      "state": "COMMENTED",
+                      "submittedAt": "2026-11-29T02:00:00Z",
+                      "body": "Overall: the retry loop is sound now, but the bound is per call rather than per work item, so a requeued item can still spin. Please also give the loop a name in the metrics, otherwise an operator cannot tell which retry saturated."
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "data": {
+        "repository": {
+          "pullRequests": {
+            "pageInfo": {
+              "hasNextPage": true,
+              "endCursor": "2"
+            },
+            "nodes": [
+              {
+                "number": 8,
+                "databaseId": 900000,
+                "title": "Forward signals",
+                "state": "MERGED",
+                "createdAt": "2026-11-18T00:00:00Z",
+                "mergedAt": "2026-11-20T00:00:00Z",
+                "closedAt": "2026-11-20T00:00:00Z",
+                "updatedAt": "2026-11-21T00:00:00Z",
+                "additions": 10,
+                "deletions": 2,
+                "author": {
+                  "login": "the-implementer"
+                },
+                "reviewThreads": {
+                  "nodes": [
+                    {
+                      "isResolved": true,
+                      "isOutdated": false,
+                      "path": "lib/x.py",
+                      "line": 3,
+                      "originalLine": 3,
+                      "comments": {
+                        "nodes": [
+                          {
+                            "databaseId": 1011,
+                            "author": {
+                              "login": "the-reviewer"
+                            },
+                            "body": "A signal to the wrapper alone leaves the child running.",
+                            "createdAt": "2026-11-19T00:00:00Z",
+                            "diffHunk": "@@ -3,1 +3,2 @@ context\n+signal(SIGTERM, handler)",
+                            "pullRequestReview": {
+                              "state": "CHANGES_REQUESTED"
+                            }
+                          },
+                          {
+                            "databaseId": 1012,
+                            "author": {
+                              "login": "the-implementer"
+                            },
+                            "body": "Fixed in the rework: the wrapper forwards TERM now.",
+                            "createdAt": "2026-11-19T06:00:00Z",
+                            "diffHunk": "",
+                            "pullRequestReview": null
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "isResolved": false,
+                      "isOutdated": true,
+                      "path": "lib/y.py",
+                      "line": null,
+                      "originalLine": 7,
+                      "comments": {
+                        "nodes": [
+                          {
+                            "databaseId": 1021,
+                            "author": {
+                              "login": "the-reviewer"
+                            },
+                            "body": "Old comment on a moved line.",
+                            "createdAt": "2026-11-19T00:10:00Z",
+                            "diffHunk": "@@ -7,1 +7,2 @@",
+                            "pullRequestReview": {
+                              "state": "CHANGES_REQUESTED"
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "isResolved": true,
+                      "isOutdated": false,
+                      "path": "lib/y.py",
+                      "line": 8,
+                      "originalLine": 8,
+                      "comments": {
+                        "nodes": [
+                          {
+                            "databaseId": 1031,
+                            "author": {
+                              "login": "the-implementer"
+                            },
+                            "body": "Note to self: check the child exit.",
+                            "createdAt": "2026-11-19T02:00:00Z",
+                            "diffHunk": "@@ -8,1 +8,2 @@",
+                            "pullRequestReview": null
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                },
+                "reviews": {
+                  "nodes": [
+                    {
+                      "databaseId": 800,
+                      "author": {
+                        "login": "the-reviewer"
+                      },
+                      "state": "CHANGES_REQUESTED",
+                      "submittedAt": "2026-11-19T00:00:00Z",
+                      "body": ""
+                    },
+                    {
+                      "databaseId": 801,
+                      "author": {
+                        "login": "the-implementer"
+                      },
+                      "state": "COMMENTED",
+                      "submittedAt": "2026-11-19T07:00:00Z",
+                      "body": "Replied after the fix; nothing waiting here. This body is long enough to be a finding if the author were not the implementer, which it is."
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "data": {
+        "repository": {
+          "pullRequests": {
+            "pageInfo": {
+              "hasNextPage": false
+            },
+            "nodes": [
+              {
+                "number": 7,
+                "databaseId": 890007,
+                "title": "Old work",
+                "state": "MERGED",
+                "createdAt": "2026-11-01T00:00:00Z",
+                "mergedAt": "2026-11-09T00:00:00Z",
+                "closedAt": "2026-11-09T00:00:00Z",
+                "updatedAt": "2026-11-10T00:00:00Z",
+                "additions": 5,
+                "deletions": 1,
+                "author": {
+                  "login": "the-implementer"
+                },
+                "reviewThreads": {
+                  "nodes": []
+                },
+                "reviews": {
+                  "nodes": []
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
