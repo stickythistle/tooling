@@ -1,0 +1,8 @@
+# The review-loop pipeline: the tool, its library, the shared fetch it
+# imports, its suite and the fixture the suite reads all belong to one
+# gate, so a change to any of them runs the suite.
+
+[[gates]]
+name = "review-loops tests"
+when = '^(bin/review-loops|lib/review_loops\.py|lib/review_threads\.py|tests/test_review_loops\.py|tests/fixtures/review-loops/)'
+run = "python3 tests/test_review_loops.py"

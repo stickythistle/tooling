@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""The review-loop pipeline over a data directory the operator names:
+fetch, findings, label, cluster and stats, each runnable alone.
+
+`label` and `cluster` take `--base` and `--model` as required
+arguments; the library holds defaults for neither. The pipeline is
+`lib/review_loops.py`.
+"""
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+import review_loops  # noqa: E402
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="review-loops", description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("fetch", help="walk closed pull requests")
+    p.add_argument("data", help="the data directory")
+    p.add_argument("--repo", required=True, help="owner/name")
+
+    p = sub.add_parser("findings", help="build the finding records")
+    p.add_argument("data", help="the data directory")
+
+    p = sub.add_parser("label", help="label each finding with a model")
+    p.add_argument("data", help="the data directory")
+    p.add_argument("--base", required=True,
+                   help="the chat-completions base URL, e.g. "
+                        "http://host:port/v1")
+    p.add_argument("--model", required=True, help="the model to ask")
+    p.add_argument("--jobs", type=int, default=3,
+                   help="concurrent requests (default 3)")
+    p.add_argument("--limit", type=int,
+                   help="max findings to label this run")
+    p.add_argument("--thinking", action="store_true",
+                   help="let the model think before answering")
+
+    p = sub.add_parser("cluster", help="merge lessons into checks")
+    p.add_argument("data", help="the data directory")
+    p.add_argument("--base", required=True,
+                   help="the chat-completions base URL")
+    p.add_argument("--model", required=True, help="the model to ask")
+    p.add_argument("--chunk", type=int, default=120,
+                   help="lessons per clustering call (default 120)")
+    p.add_argument("--merged-before",
+                   help="ISO date; use only pull requests merged strictly "
+                        "before it (the holdout)")
+    p.add_argument("--thinking", action="store_true",
+                   help="let the model think before answering")
+
+    p = sub.add_parser("stats", help="print the loop and round metrics")
+    p.add_argument("data", help="the data directory")
+
+    args = parser.parse_args()
+    data = Path(args.data)
+    try:
+        if args.cmd == "fetch":
+            return review_loops.cmd_fetch(data, args.repo)
+        if args.cmd == "findings":
+            return review_loops.cmd_findings(data)
+        if args.cmd == "label":
+            return review_loops.cmd_label(data, args.base, args.model,
+                                          args.jobs, args.limit,
+                                          args.thinking)
+        if args.cmd == "cluster":
+            return review_loops.cmd_cluster(data, args.base, args.model,
+                                            args.chunk,
+                                            args.merged_before,
+                                            args.thinking)
+        if args.cmd == "stats":
+            return review_loops.cmd_stats(data)
+    except review_loops.LoopError as exc:
+        print(f"review-loops {args.cmd}: {exc}", file=sys.stderr)
+        return 2
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
