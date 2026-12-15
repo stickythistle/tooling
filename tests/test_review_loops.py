@@ -14,6 +14,12 @@ What is pinned here:
   date, so the holdout holds only what merged before it;
 - a chunk whose reply is the wrong shape is retried once, and a lesson
   no check names is reported as standing alone;
+- `score` selects only looped pull requests merged on or after the
+  holdout date, keys rows by the run configuration, recalls only
+  findings the compared diff contains, marks truncated compares capped,
+  skips a first-review commit the compare endpoint refuses, resumes by
+  run configuration, spreads a limited run across repositories,
+  summarizes every row of the run, and its recall arithmetic is exact;
 - the outcome rule tells fixed, pushback, resolved and open apart, and
   a pushback reply that quotes a commit sha is a pushback.
 
@@ -92,6 +98,20 @@ if ARGS[:2] == ["api", "graphql"]:
     print(json.dumps(pages[index]))
     sys.exit(0)
 
+if ARGS[:1] == ["api"]:
+    canned = json.load(open(os.path.join(DATA, "gh.json")))
+    rest = canned.get("rest") or {}
+    path = ARGS[1] if len(ARGS) > 1 else ""
+    if path not in rest:
+        print("stub gh: no canned response for %s" % path, file=sys.stderr)
+        sys.exit(1)
+    entry = rest[path]
+    if isinstance(entry, dict) and "__error__" in entry:
+        print(entry["__error__"], file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(entry))
+    sys.exit(0)
+
 print("[]")
 '''
 
@@ -112,16 +132,26 @@ def graphql_calls(data_dir: Path) -> int:
                if line.startswith("api graphql"))
 
 
+# The queued reply that stands in for a dead endpoint mid-run: the
+# connection closes with no reply.
+CONNECTION_DROP = "__connection-drop__"
+
+
 class ModelServer:
     """A local stand-in for the chat-completions endpoint.
 
     Each request is counted, and the replies are whatever the test
     queued: the content string the pipeline reads out of the choice.
-    An empty queue answers with one empty lesson list.
+    An empty queue answers with one empty lesson list. With
+    `require_shape`, every request's system prompt must carry one of
+    the pipeline's reply shapes, and a request without one lands in
+    `shape_violations`.
     """
 
-    def __init__(self, replies: list[str]):
+    def __init__(self, replies: list[str], require_shape: bool = False):
         self.requests: list[dict] = []
+        self.shape_violations: list[str] = []
+        self.require_shape = require_shape
         self._replies = list(replies)
         state = self
 
@@ -134,10 +164,21 @@ class ModelServer:
                 except json.JSONDecodeError:
                     payload = {}
                 state.requests.append(payload)
+                if state.require_shape:
+                    system = next((str(m.get("content") or "")
+                                   for m in (payload.get("messages") or [])
+                                   if isinstance(m, dict)
+                                   and m.get("role") == "system"), "")
+                    if review_loops.FINDINGS_SHAPE not in system \
+                            and review_loops.RAISED_SHAPE not in system:
+                        state.shape_violations.append(system[:160])
                 if state._replies:
                     content = state._replies.pop(0)
                 else:
                     content = json.dumps({"lessons": []})
+                if content == CONNECTION_DROP:
+                    self.close_connection = True
+                    return
                 answer = json.dumps(
                     {"choices": [{"message": {"content": content}}]})
                 self.send_response(200)
@@ -837,12 +878,12 @@ def case_a_wrong_shape_reply_twice_stands_alone(failures: list[str]) -> None:
             if "failed to group" not in out.stderr:
                 fail(failures, "cluster: the failed chunk was not "
                       "reported", out.stderr)
-            if len(server.requests) != 2 * review_loops.GROUP_ATTEMPTS:
-                # The chunk is tried GROUP_ATTEMPTS times, and the
+            if len(server.requests) != 2 * review_loops.REPLY_ATTEMPTS:
+                # The chunk is tried REPLY_ATTEMPTS times, and the
                 # closing merge pass over its two stand-alones the
                 # same.
                 fail(failures, "cluster: the chunk was not retried exactly "
-                      "GROUP_ATTEMPTS times",
+                      "REPLY_ATTEMPTS times",
                      f"{len(server.requests)} calls")
         found = json.loads(
             (data_dir / "checks.json").read_text()).get("correctness", [])
@@ -1296,6 +1337,1050 @@ def case_fetch_reports_a_page_cap(failures: list[str]) -> None:
                   "not reported", out.stdout)
 
 
+def score_pr(number: int, merged: str, changes: list[str],
+             repo: str = REPO) -> dict:
+    """A fetched pull request with `changes` changes-requested reviews."""
+    return {
+        "number": number, "repo": repo, "state": "MERGED",
+        "title": f"PR {number}", "mergedAt": merged,
+        "closedAt": merged, "updatedAt": merged,
+        "author": {"login": "the-implementer"},
+        "reviews": {"nodes": [
+            {"databaseId": 100 + i, "state": "CHANGES_REQUESTED",
+             "submittedAt": at, "author": {"login": "the-reviewer"},
+             "body": ""} for i, at in enumerate(changes)]},
+        "reviewThreads": {"nodes": []},
+    }
+
+
+def score_finding(key: str, number: int, *, merged: str,
+                  created: str, repo: str = REPO,
+                  path: str = "lib/x.py") -> dict:
+    return {"key": key, "repo": repo, "pr": str(number),
+            "state": "MERGED", "merged_at": merged, "created_at": created,
+            "path": path, "body": f"A finding on {key}."}
+
+
+def score_lesson(key: str, number: int, category: str,
+                 severity: str = "should", repo: str = REPO) -> dict:
+    return {"key": key, "repo": repo, "pr": str(number),
+            "kind": "inline", "outcome": "fixed",
+            "reviewer": "the-reviewer",
+            "lessons": [{"category": category, "severity": severity,
+                         "rule": f"Check the {category}.",
+                         "evidence": "e"}]}
+
+
+def write_score_jsonl(data_dir: Path, name: str,
+                      rows: list[dict]) -> None:
+    with (data_dir / name).open("w") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+
+
+def score_rest(number: int, *, head: str = "abc123",
+               compare_error: str | None = None,
+               repo: str = REPO,
+               files: list | None = None) -> dict:
+    """The canned REST answers one scored pull request needs: its base
+    sha, its first review's commit, and the compare diff."""
+    rest = {f"repos/{repo}/pulls/{number}":
+            {"base": {"ref": "main", "sha": "beef123"}},
+            f"repos/{repo}/pulls/{number}/reviews": [
+                {"user": {"login": "the-reviewer"},
+                 "state": "CHANGES_REQUESTED",
+                 "submitted_at": "2026-11-26T00:00:00Z",
+                 "commit_id": head}]}
+    compare = f"repos/{repo}/compare/beef123...{head}"
+    if compare_error:
+        rest[compare] = {"__error__": "404 Not Found"}
+    else:
+        rest[compare] = {"files": files if files is not None else [
+            {"filename": "lib/x.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]}
+    return rest
+
+
+def write_skill(tmp: Path, name: str = "review-tests") -> Path:
+    skill = Path(tmp) / "skills" / name
+    (skill / "references").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("Review the diff for defects.\n")
+    (skill / "references" / "checks.md").write_text(
+        "Check the wrappers.\n")
+    return skill
+
+
+def run_score(data_dir: Path, bin_dir: Path, skill: Path,
+              server_base: str, extra: list[str] | None = None
+              ) -> subprocess.CompletedProcess:
+    return run_tool(
+        ["score", str(data_dir), "--skill", str(skill),
+         "--categories", "correctness",
+         "--merged-after", "2026-11-25",
+         "--base", server_base, "--model", "m"] + (extra or []),
+        bin_dir, data_dir)
+
+
+FINDING_REPLY = json.dumps({"findings": [
+    {"path": "lib/x.py", "line": 1, "severity": "should",
+     "text": "A defect."}]})
+
+
+def case_finding_round_counts_a_later_review(failures: list[str]) -> None:
+    if review_loops.finding_round([], "2026-11-20T10:00:00Z") != 1:
+        fail(failures, "finding_round: no review came before the "
+             "finding, and it is not round 1")
+    if review_loops.finding_round(["2026-11-20T09:00:00Z"],
+                                  "2026-11-20T10:00:00Z") != 2:
+        fail(failures, "finding_round: a lesson created after one "
+             "changes-requested review is not round 2")
+    if review_loops.finding_round(["2026-11-20T11:00:00Z"],
+                                  "2026-11-20T10:00:00Z") != 1:
+        fail(failures, "finding_round: a review after the finding "
+             "widened its round")
+    # An inline comment submitted with a changes-requested review
+    # shares its timestamp and belongs to that review's round, not the
+    # next: the count is strict less-than.
+    if review_loops.finding_round(["2026-11-20T09:00:00Z"],
+                                  "2026-11-20T09:00:00Z") != 1:
+        fail(failures, "finding_round: a finding sharing its timestamp "
+             "with the first changes-requested review is not round 1")
+    if review_loops.finding_round(["2026-11-20T08:00:00Z",
+                                   "2026-11-20T09:00:00Z"],
+                                  "2026-11-20T09:00:00Z") != 2:
+        fail(failures, "finding_round: a finding sharing its timestamp "
+             "with the second changes-requested review is not round 2")
+
+
+def case_first_review_head_reads_the_rest(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        reviews = [
+            # The author's own review comes first and starts nothing.
+            {"user": {"login": "the-implementer"}, "commit_id": "aaa",
+             "submitted_at": "2026-11-20T00:00:00Z"},
+            # Out of order: the earliest non-author review wins, not
+            # the first listed.
+            {"user": {"login": "the-reviewer"}, "commit_id": "bbb",
+             "submitted_at": "2026-11-27T00:00:00Z"},
+            {"user": {"login": "the-reviewer"}, "commit_id": "ccc",
+             "submitted_at": "2026-11-21T00:00:00Z"},
+            # No submission time: it cannot claim to be first.
+            {"user": {"login": "the-reviewer"}, "commit_id": "ddd"},
+        ]
+        (data_dir / "gh.json").write_text(json.dumps({
+            "pages": [],
+            "rest": {f"repos/{REPO}/pulls/5/reviews": reviews}}))
+        saved = {k: os.environ.get(k) for k in ("PATH", "STUB_DATA")}
+        os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+        os.environ["STUB_DATA"] = str(data_dir)
+        try:
+            head = review_loops.first_review_head(REPO, "5",
+                                                  "the-implementer")
+        except review_loops.LoopError as exc:
+            fail(failures, "first_review_head: the run failed", str(exc))
+            return
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        if head != "ccc":
+            fail(failures, "first_review_head: the wrong commit won",
+                 head)
+
+
+def case_score_selects_by_date_and_round(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        # PR 7 merged the day before the cutoff, PR 8 on it, PR 9
+        # carries only a nit lesson, PR 10 only a round-1 lesson, and
+        # PR 11 a lesson outside the named categories.
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(7, "2026-11-24T00:00:00Z",
+                     ["2026-11-25T00:00:00Z"]),
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"]),
+            score_pr(9, "2026-11-26T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"]),
+            score_pr(10, "2026-11-26T00:00:00Z",
+                      ["2026-11-26T01:00:00Z"]),
+            score_pr(11, "2026-11-26T00:00:00Z",
+                      ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#7:inline:701", 7,
+                          merged="2026-11-24T00:00:00Z",
+                          created="2026-11-25T02:00:00Z"),
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z"),
+            score_finding(f"{REPO}#9:inline:901", 9,
+                          merged="2026-11-26T00:00:00Z",
+                          created="2026-11-26T02:00:00Z"),
+            score_finding(f"{REPO}#10:inline:1001", 10,
+                          merged="2026-11-26T00:00:00Z",
+                          created="2026-11-25T12:00:00Z"),
+            score_finding(f"{REPO}#11:inline:1101", 11,
+                          merged="2026-11-26T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#7:inline:701", 7, "correctness"),
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness"),
+            score_lesson(f"{REPO}#9:inline:901", 9, "correctness",
+                         "nit"),
+            score_lesson(f"{REPO}#10:inline:1001", 10, "correctness"),
+            score_lesson(f"{REPO}#11:inline:1101", 11, "docs-drift")])
+        rest = score_rest(7)
+        rest.update(score_rest(8))
+        rest.update(score_rest(9))
+        rest.update(score_rest(10))
+        rest.update(score_rest(11))
+        (data_dir / "gh.json").write_text(
+            json.dumps({"pages": [], "rest": rest}))
+        skill = write_skill(tmp)
+        replies = [FINDING_REPLY, json.dumps({"findings": []}),
+                   json.dumps({"raised": [{"run": 0,
+                                           "ground_truth": [0]}]}),
+                   json.dumps({"raised": []})]
+        with ModelServer(replies, require_shape=True) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the run failed", out.stderr)
+                return
+            if len(server.requests) != 4:
+                fail(failures, "score: the selection held more or fewer "
+                      "than the one pull request",
+                     f"{len(server.requests)} calls")
+            # Every request carries the reply shape its prompt asked
+            # for: a run without it would skip every PR on a real model.
+            if server.shape_violations:
+                fail(failures, "score: a run asked for a reply shape its "
+                      "prompt never named", str(server.shape_violations))
+        # The compare ran against the base sha, so a deleted base
+        # branch would still answer.
+        log = (data_dir / "gh.log").read_text()
+        if f"repos/{REPO}/compare/beef123...abc123" not in log:
+            fail(failures, "score: the compare did not run against the "
+                  "PR's base sha", log)
+        rows = review_loops._read_jsonl(
+            data_dir / "score-review-tests.jsonl")
+        if [r["pr"] for r in rows] != ["8"]:
+            fail(failures, "score: the wrong pull requests were scored",
+                 str([r["pr"] for r in rows]))
+            return
+        if rows[0]["skill_matches"] != [[0, 0]] \
+                or rows[0]["baseline_matches"] != []:
+            fail(failures, "score: the judge pairs were not recorded",
+                 str(rows[0]))
+
+
+def case_score_skips_a_missing_commit(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness")])
+        (data_dir / "gh.json").write_text(json.dumps({
+            "pages": [],
+            "rest": score_rest(8, compare_error="404 Not Found")}))
+        skill = write_skill(tmp)
+        with ModelServer([]) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the run failed", out.stderr)
+                return
+            if "1 skipped" not in out.stdout \
+                    or "missing commit" not in out.stdout:
+                fail(failures, "score: the skipped pull request was not "
+                      "counted with its reason", out.stdout)
+            if f"skipped {REPO}#8: missing commit" not in out.stdout:
+                fail(failures, "score: the skipped pull request was not "
+                      "named on stdout", out.stdout)
+            if len(server.requests) != 0:
+                fail(failures, "score: a skipped pull request still asked "
+                      "the model", f"{len(server.requests)} calls")
+        if review_loops._read_jsonl(
+                data_dir / "score-review-tests.jsonl"):
+            fail(failures, "score: a skipped pull request was recorded")
+
+
+def case_score_resumes_and_rescores_an_edited_skill(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness")])
+        (data_dir / "gh.json").write_text(json.dumps({
+            "pages": [], "rest": score_rest(8)}))
+        skill = write_skill(tmp)
+        out_path = data_dir / "score-review-tests.jsonl"
+        replies = [FINDING_REPLY, json.dumps({"findings": []}),
+                   json.dumps({"raised": [{"run": 0,
+                                           "ground_truth": [0]}]}),
+                   json.dumps({"raised": []})]
+        with ModelServer(replies) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the first run failed", out.stderr)
+                return
+        # A rerun with the same skill skips its done row: no model call.
+        with ModelServer([]) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the rerun failed", out.stderr)
+                return
+            if len(server.requests) != 0:
+                fail(failures, "score: the rerun asked the model again",
+                     f"{len(server.requests)} calls")
+        rows = review_loops._read_jsonl(out_path)
+        if len(rows) != 1:
+            fail(failures, "score: the rerun duplicated the row",
+                 str(len(rows)))
+        # An edited references file changes the hash: the pull request
+        # is scored again.
+        (skill / "references" / "checks.md").write_text(
+            "Check the wrappers, and the leases.\n")
+        with ModelServer(replies) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the edited-skill run failed",
+                     out.stderr)
+                return
+            if len(server.requests) != 4:
+                fail(failures, "score: the edited skill did not score "
+                      "again", f"{len(server.requests)} calls")
+        rows = review_loops._read_jsonl(out_path)
+        if len(rows) != 2 or len({r["skill"] for r in rows}) != 2:
+            fail(failures, "score: the edited skill replaced its row "
+                 "instead of adding one", str(len(rows)))
+
+
+def case_score_recall_arithmetic_is_exact(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        # Three inline reviewer findings: one before the changes
+        # request (round 1), two after it (round 2), plus a review-
+        # body finding in round 2. The skill raises one inline finding;
+        # the baseline raises none.
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T12:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T12:00:00Z",
+                          created="2026-11-24T00:00:00Z"),
+            score_finding(f"{REPO}#8:inline:802", 8,
+                          merged="2026-11-25T12:00:00Z",
+                          created="2026-11-25T02:00:00Z"),
+            score_finding(f"{REPO}#8:inline:803", 8,
+                          merged="2026-11-25T12:00:00Z",
+                          created="2026-11-25T03:00:00Z"),
+            score_finding(f"{REPO}#8:review-body:804", 8,
+                          merged="2026-11-25T12:00:00Z",
+                          created="2026-11-25T04:00:00Z", path="")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:80{i}", 8, "correctness")
+            for i in (1, 2, 3)] + [
+            score_lesson(f"{REPO}#8:review-body:804", 8,
+                         "correctness")])
+        (data_dir / "gh.json").write_text(json.dumps({
+            "pages": [], "rest": score_rest(8)}))
+        skill = write_skill(tmp)
+        replies = [FINDING_REPLY, json.dumps({"findings": []}),
+                   json.dumps({"raised": [{"run": 0,
+                                           "ground_truth": [1]}]}),
+                   json.dumps({"raised": []})]
+        with ModelServer(replies) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the run failed", out.stderr)
+                return
+        rows = review_loops._read_jsonl(
+            data_dir / "score-review-tests.jsonl")
+        if len(rows) != 1:
+            fail(failures, "score: the row was lost", str(len(rows)))
+            return
+        row = rows[0]
+        if [entry["round"] for entry in row["ground_truth"]] != [1, 2, 2,
+                                                                 2]:
+            fail(failures, "score: the rounds were miscounted",
+                 str([e["round"] for e in row["ground_truth"]]))
+        if row["skill_matches"] != [[0, 1]] \
+                or row["baseline_matches"] != []:
+            fail(failures, "score: the judge pairs were miscounted",
+                 str(row))
+        if row["diff_size"] <= 0 or row["capped"]:
+            fail(failures, "score: the diff size or cap was not "
+                 "recorded", str({k: row[k] for k in
+                                  ("diff_size", "capped")}))
+        # Inline later-round: 1 of 2 raised by the skill, none by the
+        # baseline; the body finding reads on its own line, 0 of 1;
+        # round 1: none raised.
+        if "skill inline later-round recall 1/2" not in out.stdout \
+                or "skill body later-round recall 0/1" not in out.stdout \
+                or "baseline inline later-round recall 0/2" \
+                not in out.stdout \
+                or "baseline body later-round recall 0/1" \
+                not in out.stdout \
+                or "round-1 0/1" not in out.stdout \
+                or "+50.0 pp inline later-round" not in out.stdout:
+            fail(failures, "score: the summary arithmetic is wrong",
+                 out.stdout)
+
+
+def case_score_files_its_unmatched_findings(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness")])
+        (data_dir / "gh.json").write_text(json.dumps({
+            "pages": [], "rest": score_rest(8)}))
+        skill = write_skill(tmp)
+        two = json.dumps({"findings": [
+            {"path": "lib/x.py", "line": 1, "severity": "should",
+             "text": "A defect."},
+            {"path": "lib/y.py", "line": 2, "severity": "nit",
+             "text": "A second finding."}]})
+        replies = [two, json.dumps({"findings": []}),
+                   json.dumps({"raised": [{"run": 0,
+                                           "ground_truth": [0]}]}),
+                   json.dumps({"raised": []})]
+        with ModelServer(replies) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the run failed", out.stderr)
+                return
+            if "1 unmatched" not in out.stdout:
+                fail(failures, "score: the unmatched count was not "
+                      "reported", out.stdout)
+        rows = review_loops._read_jsonl(
+            data_dir / "score-review-tests.jsonl")
+        if rows and rows[0]["unmatched"] != [1]:
+            fail(failures, "score: the unmatched indexes were not "
+                 "recorded", str(rows[0].get("unmatched")))
+        unmatched = review_loops._read_jsonl(
+            data_dir / "score-review-tests-unmatched.jsonl")
+        if len(unmatched) != 1 \
+                or unmatched[0]["finding"]["text"] != "A second finding."\
+                or unmatched[0]["pr"] != "8":
+            fail(failures, "score: the unmatched file holds the wrong "
+                 "row", str(unmatched))
+
+
+def case_score_summary_covers_earlier_runs(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        # Two selected pull requests, each with one later-round
+        # finding. The skill raises PR 8's and misses PR 9's, so the
+        # first run's summary reads 1/1 and the resumed second run's
+        # must read 1/2.
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"]),
+            score_pr(9, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z"),
+            score_finding(f"{REPO}#9:inline:901", 9,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness"),
+            score_lesson(f"{REPO}#9:inline:901", 9, "correctness")])
+        rest = score_rest(8)
+        rest.update(score_rest(9))
+        (data_dir / "gh.json").write_text(
+            json.dumps({"pages": [], "rest": rest}))
+        skill = write_skill(tmp)
+        no_raise = json.dumps({"raised": []})
+        pr8 = [FINDING_REPLY, json.dumps({"findings": []}),
+               json.dumps({"raised": [{"run": 0,
+                                       "ground_truth": [0]}]}), no_raise]
+        pr9 = [FINDING_REPLY, json.dumps({"findings": []}),
+               no_raise, no_raise]
+        with ModelServer(pr8 + pr9, require_shape=True) as server:
+            first = run_score(data_dir, bin_dir, skill, server.base,
+                              ["--limit", "1"])
+            if first.returncode != 0:
+                fail(failures, "score: the first run failed", first.stderr)
+                return
+            # The done count reads the rows before the limit cuts the
+            # queue: nothing was done before this run.
+            if "2 selected, 1 to score (0 done" not in first.stdout:
+                fail(failures, "score: the opening line miscounted the "
+                      "done rows under --limit", first.stdout)
+            if "skill inline later-round recall 1/1" not in first.stdout:
+                fail(failures, "score: the first run's summary did not "
+                      "cover its one pull request", first.stdout)
+            second = run_score(data_dir, bin_dir, skill, server.base,
+                               ["--limit", "1"])
+            if second.returncode != 0:
+                fail(failures, "score: the resumed run failed",
+                     second.stderr)
+                return
+            if "skill inline later-round recall 1/2" not in second.stdout:
+                fail(failures, "score: the resumed run's summary covered "
+                      "this run's pull requests alone", second.stdout)
+            if "2 of 2 selected scored" not in second.stdout:
+                fail(failures, "score: the resumed run did not count both "
+                      "rows", second.stdout)
+
+
+def case_score_spreads_a_limited_run(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        other = "other-org/praxis"
+        # Two pull requests in one repository, one in another; the
+        # interleaved selection must reach both repositories before
+        # the limit is spent.
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"]),
+            score_pr(9, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"]),
+            score_pr(3, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"], repo=other)])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z"),
+            score_finding(f"{REPO}#9:inline:901", 9,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z"),
+            score_finding(f"{other}#3:inline:301", 3,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z", repo=other)])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness"),
+            score_lesson(f"{REPO}#9:inline:901", 9, "correctness"),
+            score_lesson(f"{other}#3:inline:301", 3, "correctness",
+                         repo=other)])
+        rest = score_rest(8)
+        rest.update(score_rest(9))
+        rest.update(score_rest(3, repo=other))
+        (data_dir / "gh.json").write_text(
+            json.dumps({"pages": [], "rest": rest}))
+        skill = write_skill(tmp)
+        no_raise = json.dumps({"raised": []})
+        per_pr = [FINDING_REPLY, json.dumps({"findings": []}),
+                  no_raise, no_raise]
+        with ModelServer(per_pr * 3, require_shape=True) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base,
+                            ["--limit", "2"])
+            if out.returncode != 0:
+                fail(failures, "score: the run failed", out.stderr)
+                return
+        rows = review_loops._read_jsonl(
+            data_dir / "score-review-tests.jsonl")
+        scored_repos = {row["repo"] for row in rows}
+        if scored_repos != {REPO, other}:
+            fail(failures, "score: a limited run sampled one repository",
+                 str(sorted(scored_repos)))
+
+
+def case_score_recalls_only_what_the_diff_contains(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        # Two later-round findings: one on a compared file, one on a
+        # file outside the compared set.
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T12:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T12:00:00Z",
+                          created="2026-11-25T02:00:00Z",
+                          path="lib/x.py"),
+            score_finding(f"{REPO}#8:inline:802", 8,
+                          merged="2026-11-25T12:00:00Z",
+                          created="2026-11-25T02:00:00Z",
+                          path="lib/z.py")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness"),
+            score_lesson(f"{REPO}#8:inline:802", 8, "correctness")])
+        (data_dir / "gh.json").write_text(json.dumps({
+            "pages": [], "rest": score_rest(8)}))
+        skill = write_skill(tmp)
+        replies = [FINDING_REPLY, json.dumps({"findings": []}),
+                   json.dumps({"raised": [{"run": 0,
+                                           "ground_truth": [0]}]}),
+                   json.dumps({"raised": []})]
+        with ModelServer(replies, require_shape=True) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the run failed", out.stderr)
+                return
+        rows = review_loops._read_jsonl(
+            data_dir / "score-review-tests.jsonl")
+        if len(rows) != 1:
+            fail(failures, "score: the row was lost", str(len(rows)))
+            return
+        present = [entry.get("present")
+                   for entry in rows[0]["ground_truth"]]
+        if present != [True, False]:
+            fail(failures, "score: the presence flags were wrong",
+                 str(present))
+        # The absent finding leaves the denominator: 1 of 1, not 1 of 2.
+        if "skill inline later-round recall 1/1" not in out.stdout \
+                or "1 absent from the diff" not in out.stdout:
+            fail(failures, "score: an absent finding counted toward "
+                  "recall", out.stdout)
+
+
+def case_score_keys_rows_by_run_config(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness")])
+        (data_dir / "gh.json").write_text(json.dumps({
+            "pages": [], "rest": score_rest(8)}))
+        skill = write_skill(tmp)
+        out_path = data_dir / "score-review-tests.jsonl"
+        no_raise = json.dumps({"raised": []})
+        per_pr = [FINDING_REPLY, json.dumps({"findings": []}),
+                  no_raise, no_raise]
+        with ModelServer(per_pr * 2, require_shape=True) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the first run failed", out.stderr)
+                return
+            # A different judge model is a different run: the pull
+            # request scores again.
+            other = run_score(data_dir, bin_dir, skill, server.base,
+                              ["--judge-model", "the-other-judge"])
+            if other.returncode != 0:
+                fail(failures, "score: the other-judge run failed",
+                     other.stderr)
+                return
+            if len(server.requests) != 8:
+                fail(failures, "score: a different judge model did not "
+                      "score again", f"{len(server.requests)} calls")
+        rows = review_loops._read_jsonl(out_path)
+        if len(rows) != 2 or len({row["run"] for row in rows}) != 2:
+            fail(failures, "score: the runs did not key apart",
+                 str([row.get("run") for row in rows]))
+        # A row outside the current selection leaves the summary: with
+        # the lessons gone, nothing is selected and the summary counts
+        # the old row out.
+        (data_dir / "lessons.jsonl").unlink()
+        with ModelServer([], require_shape=True) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the empty-selection run failed",
+                     out.stderr)
+                return
+            if "0 of 0 selected scored" not in out.stdout:
+                fail(failures, "score: the summary counted a row outside "
+                      "the selection", out.stdout)
+
+
+def case_score_counts_a_truncated_compare_as_capped(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        # PR 8's compare answers its 300-file cap; PR 9's omits a
+        # patch. Both diffs count as capped, and the two pull requests
+        # carry different heads, so a cap keyed off one head cannot
+        # cover the other.
+        wide = [{"filename": f"f{i}.py", "patch": "@@"}
+                for i in range(review_loops.COMPARE_FILE_CAP)]
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"]),
+            score_pr(9, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z"),
+            score_finding(f"{REPO}#9:inline:901", 9,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness"),
+            score_lesson(f"{REPO}#9:inline:901", 9, "correctness")])
+        rest = score_rest(8, head="head8", files=wide)
+        rest.update(score_rest(9, head="head9",
+                               files=[{"filename": "lib/x.py"}]))
+        (data_dir / "gh.json").write_text(
+            json.dumps({"pages": [], "rest": rest}))
+        skill = write_skill(tmp)
+        no_raise = json.dumps({"raised": []})
+        per_pr = [FINDING_REPLY, json.dumps({"findings": []}),
+                  no_raise, no_raise]
+        with ModelServer(per_pr * 2, require_shape=True) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the run failed", out.stderr)
+                return
+            if "2 capped" not in out.stdout:
+                fail(failures, "score: the truncated compares were not "
+                      "counted capped", out.stdout)
+        rows = {row["pr"]: row for row in review_loops._read_jsonl(
+            data_dir / "score-review-tests.jsonl")}
+        if not rows.get("8", {}).get("capped") \
+                or not rows.get("9", {}).get("capped"):
+            fail(failures, "score: a truncated compare was not marked "
+                 "capped on its row",
+                 str({pr: rows.get(pr, {}).get("capped")
+                      for pr in ("8", "9")}))
+        log = (data_dir / "gh.log").read_text()
+        for head in ("head8", "head9"):
+            if f"repos/{REPO}/compare/beef123...{head}" not in log:
+                fail(failures, "score: the compare did not run against "
+                      "this pull request's head", log)
+
+
+def case_score_judges_every_finding_on_the_pr(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        # Two later-round findings: one in a named category, one in a
+        # docs-drift lesson. The skill raises the out-of-scope one.
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z"),
+            score_finding(f"{REPO}#8:inline:802", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness"),
+            score_lesson(f"{REPO}#8:inline:802", 8, "docs-drift")])
+        (data_dir / "gh.json").write_text(json.dumps({
+            "pages": [], "rest": score_rest(8)}))
+        skill = write_skill(tmp)
+        replies = [FINDING_REPLY, json.dumps({"findings": []}),
+                   json.dumps({"raised": [{"run": 0,
+                                           "ground_truth": [1]}]}),
+                   json.dumps({"raised": []})]
+        with ModelServer(replies, require_shape=True) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the run failed", out.stderr)
+                return
+            # The judge saw the out-of-scope finding too.
+            judge_users = [str(req["messages"][-1].get("content"))
+                           for req in server.requests
+                           if review_loops.RAISED_SHAPE in str(
+                               req["messages"][0].get("content"))]
+            if not judge_users or "docs-drift" not in judge_users[0]:
+                fail(failures, "score: the judge was shown only the "
+                      "in-scope entries", str(judge_users)[:200])
+        rows = review_loops._read_jsonl(
+            data_dir / "score-review-tests.jsonl")
+        if len(rows) != 1:
+            fail(failures, "score: the row was lost", str(len(rows)))
+            return
+        # The matched finding is no false finding, and the recall
+        # denominator holds the in-scope entry alone.
+        if rows[0]["unmatched"] != []:
+            fail(failures, "score: a finding matching an out-of-scope "
+                 "entry counted as unmatched",
+                 str(rows[0]["unmatched"]))
+        if "skill inline later-round recall 0/1" not in out.stdout:
+            fail(failures, "score: the summary counted an out-of-scope "
+                  "entry", out.stdout)
+
+
+def case_run_key_hashes_every_field(failures: list[str]) -> None:
+    args = dict(skill_hash="a" * 16, model="m", judge="m",
+                categories=["correctness"], merged_after="2026-11-25",
+                diff_chars=400_000)
+    base = review_loops.run_key(**args)
+    for field, value in (("skill_hash", "b" * 16), ("model", "m2"),
+                         ("judge", "j"), ("categories", ["tests"]),
+                         ("merged_after", "2026-11-26"),
+                         ("diff_chars", 1)):
+        if review_loops.run_key(**dict(args, **{field: value})) == base:
+            fail(failures, f"run_key: changing {field} kept the key")
+    # The judge prompt layout and the prompts the run sends are part of
+    # the key: a changed prompt must not reprint old numbers.
+    saved_layout = review_loops.JUDGE_PROMPT_LAYOUT
+    saved_shape = review_loops.FINDINGS_SHAPE
+    try:
+        review_loops.JUDGE_PROMPT_LAYOUT = saved_layout + " changed."
+        if review_loops.run_key(**args) == base:
+            fail(failures, "run_key: a changed judge layout kept the "
+                 "key")
+    finally:
+        review_loops.JUDGE_PROMPT_LAYOUT = saved_layout
+    try:
+        review_loops.FINDINGS_SHAPE = saved_shape.replace("path", "file")
+        if review_loops.run_key(**args) == base:
+            fail(failures, "run_key: a changed reply shape kept the "
+                 "key")
+    finally:
+        review_loops.FINDINGS_SHAPE = saved_shape
+    # Each prompt lands in the key on its own: a changed constant moves
+    # the key even where another field carries the same words.
+    saved_baseline = review_loops.BASELINE_INSTRUCTION
+    saved_judge_system = review_loops.JUDGE_SYSTEM
+    saved_builder = review_loops.baseline_instruction
+    try:
+        review_loops.BASELINE_INSTRUCTION = saved_baseline + " Look harder."
+        if review_loops.run_key(**args) == base:
+            fail(failures, "run_key: a changed baseline instruction kept "
+                 "the key")
+    finally:
+        review_loops.BASELINE_INSTRUCTION = saved_baseline
+    try:
+        review_loops.JUDGE_SYSTEM = saved_judge_system + " Be strict."
+        if review_loops.run_key(**args) == base:
+            fail(failures, "run_key: a changed judge system kept the "
+                 "key")
+    finally:
+        review_loops.JUDGE_SYSTEM = saved_judge_system
+    try:
+        # With the baseline builder held constant, the categories move
+        # the key alone.
+        review_loops.baseline_instruction = lambda cats: "fixed prompt"
+        if review_loops.run_key(**dict(args, categories=["a"])) \
+                == review_loops.run_key(**dict(args, categories=["b"])):
+            fail(failures, "run_key: the categories did not move the "
+                 "key")
+    finally:
+        review_loops.baseline_instruction = saved_builder
+    # The category order the key sorts by, and the prompt the baseline
+    # builds from it, cannot disagree.
+    if review_loops.run_key(**dict(args, categories=["b", "a"])) \
+            != review_loops.run_key(**dict(args, categories=["a", "b"])):
+        fail(failures, "run_key: the category order moved the key")
+    if review_loops.baseline_instruction(["b", "a"]) \
+            != review_loops.baseline_instruction(["a", "b"]):
+        fail(failures, "baseline: the categories were not sorted")
+
+
+def case_score_summary_counts_only_its_run(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness")])
+        (data_dir / "gh.json").write_text(json.dumps({
+            "pages": [], "rest": score_rest(8)}))
+        skill = write_skill(tmp)
+        out_path = data_dir / "score-review-tests.jsonl"
+        no_raise = json.dumps({"raised": []})
+        per_pr = [FINDING_REPLY, json.dumps({"findings": []}),
+                  no_raise, no_raise]
+        with ModelServer(per_pr * 2, require_shape=True) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the first run failed", out.stderr)
+                return
+            # A different model keys apart: the pull request scores
+            # again into a second row.
+            other = run_score(data_dir, bin_dir, skill, server.base,
+                              ["--model", "m2"])
+            if other.returncode != 0:
+                fail(failures, "score: the other-model run failed",
+                     other.stderr)
+                return
+        rows = review_loops._read_jsonl(out_path)
+        if len(rows) != 2 or len({row["run"] for row in rows}) != 2:
+            fail(failures, "score: the runs did not key apart",
+                 str([row.get("run") for row in rows]))
+        # Back on the first model, the summary counts its own row
+        # alone, not the other run's.
+        with ModelServer([], require_shape=True) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: the resumed run failed",
+                     out.stderr)
+                return
+            if "1 of 1 selected scored" not in out.stdout:
+                fail(failures, "score: the summary counted the other "
+                      "run's row", out.stdout)
+
+
+def case_an_endpoint_error_keeps_the_unmatched_rows(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        # PR 8 scores with one unmatched finding; PR 9's skill call
+        # meets a dead endpoint mid-run. The unmatched row already
+        # rode with PR 8's row.
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"]),
+            score_pr(9, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z"),
+            score_finding(f"{REPO}#9:inline:901", 9,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness"),
+            score_lesson(f"{REPO}#9:inline:901", 9, "correctness")])
+        rest = score_rest(8)
+        rest.update(score_rest(9))
+        (data_dir / "gh.json").write_text(
+            json.dumps({"pages": [], "rest": rest}))
+        skill = write_skill(tmp)
+        no_raise = json.dumps({"raised": []})
+        replies = [FINDING_REPLY, json.dumps({"findings": []}),
+                   no_raise, no_raise, CONNECTION_DROP]
+        with ModelServer(replies) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode == 0:
+                fail(failures, "score: the dead endpoint failed the run",
+                     out.stdout)
+                return
+        rows = review_loops._read_jsonl(
+            data_dir / "score-review-tests.jsonl")
+        if len(rows) != 1 or rows[0]["pr"] != "8":
+            fail(failures, "score: the first row was not kept",
+                 str([r.get("pr") for r in rows]))
+        unmatched = review_loops._read_jsonl(
+            data_dir / "score-review-tests-unmatched.jsonl")
+        if len(unmatched) != 1 or unmatched[0]["pr"] != "8":
+            fail(failures, "score: an endpoint error lost the unmatched "
+                 "row of a done pull request", str(unmatched))
+
+
+def case_a_wrong_shape_reply_twice_skips_the_pr(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        bin_dir = tmp / "bin"
+        write_stub_gh(bin_dir)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        write_score_jsonl(data_dir, "prs.jsonl", [
+            score_pr(8, "2026-11-25T00:00:00Z",
+                     ["2026-11-25T01:00:00Z"])])
+        write_score_jsonl(data_dir, "findings.jsonl", [
+            score_finding(f"{REPO}#8:inline:801", 8,
+                          merged="2026-11-25T00:00:00Z",
+                          created="2026-11-25T02:00:00Z")])
+        write_score_jsonl(data_dir, "lessons.jsonl", [
+            score_lesson(f"{REPO}#8:inline:801", 8, "correctness")])
+        (data_dir / "gh.json").write_text(json.dumps({
+            "pages": [], "rest": score_rest(8)}))
+        skill = write_skill(tmp)
+        wrong = json.dumps({"findings": "not a list"})
+        # The skill reply is wrong-shape twice, so the pull request is
+        # skipped and counted without the baseline ever being asked.
+        with ModelServer([wrong, wrong]) as server:
+            out = run_score(data_dir, bin_dir, skill, server.base)
+            if out.returncode != 0:
+                fail(failures, "score: a wrong-shape reply failed the "
+                      "run", out.stderr)
+                return
+            if len(server.requests) != 2:
+                fail(failures, "score: the reply was not retried exactly "
+                      "REPLY_ATTEMPTS times",
+                     f"{len(server.requests)} calls")
+            if "1 skipped" not in out.stdout \
+                    or "wrong-shape skill reply" not in out.stdout:
+                fail(failures, "score: the skipped pull request was not "
+                      "counted with its reason", out.stdout)
+            if f"skipped {REPO}#8: wrong-shape skill reply" \
+                    not in out.stdout:
+                fail(failures, "score: the skipped pull request was not "
+                      "named on stdout", out.stdout)
+        if review_loops._read_jsonl(
+                data_dir / "score-review-tests.jsonl"):
+            fail(failures, "score: the skipped pull request was "
+                 "recorded")
+
+
 CASES = (
     case_the_query_fits_the_api,
     case_a_rerun_keeps_every_key,
@@ -1328,6 +2413,23 @@ CASES = (
     case_the_stub_refuses_an_undeclared_variable,
     case_a_known_pr_is_refreshed_when_newer,
     case_label_says_whether_to_think,
+    case_finding_round_counts_a_later_review,
+    case_first_review_head_reads_the_rest,
+    case_score_selects_by_date_and_round,
+    case_score_skips_a_missing_commit,
+    case_score_resumes_and_rescores_an_edited_skill,
+    case_score_recall_arithmetic_is_exact,
+    case_score_files_its_unmatched_findings,
+    case_score_summary_covers_earlier_runs,
+    case_score_spreads_a_limited_run,
+    case_score_recalls_only_what_the_diff_contains,
+    case_score_keys_rows_by_run_config,
+    case_score_judges_every_finding_on_the_pr,
+    case_run_key_hashes_every_field,
+    case_score_summary_counts_only_its_run,
+    case_an_endpoint_error_keeps_the_unmatched_rows,
+    case_score_counts_a_truncated_compare_as_capped,
+    case_a_wrong_shape_reply_twice_skips_the_pr,
 )
 
 
