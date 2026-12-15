@@ -12,6 +12,8 @@ What is pinned here:
   back annotated in place;
 - `cluster --merged-before` leaves out a pull request merged on that
   date, so the holdout holds only what merged before it;
+- a chunk whose reply is the wrong shape is retried once, and a lesson
+  no check names is reported as standing alone;
 - the outcome rule tells fixed, pushback, resolved and open apart, and
   a pushback reply that quotes a commit sha is a pushback.
 
@@ -752,17 +754,18 @@ def case_a_chunk_without_json_stands_alone(failures: list[str]) -> None:
                            [lesson_row(8), lesson_row(9)])
         bin_dir = Path(tmp_name) / "bin"
         write_stub_gh(bin_dir)
-        good = json.dumps({"checks": [
-            {"check": "Forward TERM to the child.", "members": [0]}]})
-        with ModelServer(["not json at all", good]) as server:
+        # Both attempts at the chunk answer with no JSON object, so
+        # the chunk is retried once and then stands alone; the closing
+        # merge pass over the two stand-alones fails the same way.
+        with ModelServer(["not json at all", "not json at all"]) as server:
             out = run_tool(["cluster", str(data_dir), "--base",
-                            server.base, "--model", "m", "--chunk", "1"],
+                            server.base, "--model", "m", "--chunk", "2"],
                            bin_dir, data_dir)
             if out.returncode != 0:
                 fail(failures, "cluster: a failed chunk failed the run",
                      out.stderr)
                 return
-            if "1 chunk" not in out.stderr:
+            if "2 chunk(s) failed to group" not in out.stderr:
                 fail(failures, "cluster: the failed chunk was not "
                       "reported", out.stderr)
         if not (data_dir / "checks.json").exists():
@@ -773,6 +776,258 @@ def case_a_chunk_without_json_stands_alone(failures: list[str]) -> None:
         if len(found) != 2:
             fail(failures, "cluster: the failed chunk lost its lesson",
                  f"{len(found)} checks")
+
+
+def case_a_wrong_shape_reply_is_retried(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        data_dir = Path(tmp_name) / "data"
+        data_dir.mkdir()
+        write_cluster_data(data_dir, [(8, "2026-11-20T00:00:00Z"),
+                                      (9, "2026-11-21T00:00:00Z")],
+                           [lesson_row(8), lesson_row(9)])
+        bin_dir = Path(tmp_name) / "bin"
+        write_stub_gh(bin_dir)
+        # A check object with no "checks" wrapper parses but yields
+        # no usable group.
+        wrong = json.dumps({"check": "Forward TERM to the child.",
+                            "members": [0, 1]})
+        good = json.dumps({"checks": [{"check": "Forward TERM to the "
+                                                "child.",
+                                       "members": [0, 1]}]})
+        with ModelServer([wrong, good]) as server:
+            out = run_tool(["cluster", str(data_dir), "--base",
+                            server.base, "--model", "m", "--chunk", "2"],
+                           bin_dir, data_dir)
+            if out.returncode != 0:
+                fail(failures, "cluster: the retried run failed",
+                     out.stderr)
+                return
+            if "failed to group" in out.stderr:
+                fail(failures, "cluster: the retry was counted failed",
+                     out.stderr)
+            if len(server.requests) != 2:
+                fail(failures, "cluster: the chunk was not retried once",
+                     f"{len(server.requests)} calls")
+        found = json.loads(
+            (data_dir / "checks.json").read_text()).get("correctness", [])
+        if len(found) != 1 or found[0]["findings"] != 2:
+            fail(failures, "cluster: the retried chunk was not grouped",
+                 str(found))
+
+
+def case_a_wrong_shape_reply_twice_stands_alone(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        data_dir = Path(tmp_name) / "data"
+        data_dir.mkdir()
+        write_cluster_data(data_dir, [(8, "2026-11-20T00:00:00Z"),
+                                      (9, "2026-11-21T00:00:00Z")],
+                           [lesson_row(8), lesson_row(9)])
+        bin_dir = Path(tmp_name) / "bin"
+        write_stub_gh(bin_dir)
+        wrong = json.dumps({"check": "Forward TERM to the child.",
+                            "members": [0, 1]})
+        with ModelServer([wrong, wrong, wrong, wrong]) as server:
+            out = run_tool(["cluster", str(data_dir), "--base",
+                            server.base, "--model", "m", "--chunk", "2"],
+                           bin_dir, data_dir)
+            if out.returncode != 0:
+                fail(failures, "cluster: a failed chunk failed the run",
+                     out.stderr)
+                return
+            if "failed to group" not in out.stderr:
+                fail(failures, "cluster: the failed chunk was not "
+                      "reported", out.stderr)
+            if len(server.requests) != 2 * review_loops.GROUP_ATTEMPTS:
+                # The chunk is tried GROUP_ATTEMPTS times, and the
+                # closing merge pass over its two stand-alones the
+                # same.
+                fail(failures, "cluster: the chunk was not retried exactly "
+                      "GROUP_ATTEMPTS times",
+                     f"{len(server.requests)} calls")
+        found = json.loads(
+            (data_dir / "checks.json").read_text()).get("correctness", [])
+        if len(found) != 2:
+            fail(failures, "cluster: the twice-failed chunk lost its "
+                 "lessons", f"{len(found)} checks")
+
+
+def case_a_reply_that_leaves_lessons_out_is_reported(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        data_dir = Path(tmp_name) / "data"
+        data_dir.mkdir()
+        write_cluster_data(data_dir, [(8, "2026-11-20T00:00:00Z"),
+                                      (9, "2026-11-21T00:00:00Z")],
+                           [lesson_row(8), lesson_row(9)])
+        bin_dir = Path(tmp_name) / "bin"
+        write_stub_gh(bin_dir)
+        wrong_shape = json.dumps({"check": "Forward TERM to the child.",
+                                  "members": [0, 1]})
+        # A valid reply that names only the first lesson: the second
+        # stands alone and the summary must say so.
+        partial = json.dumps({"checks": [{"check": "Forward TERM to the "
+                                            "child.",
+                                           "members": [0]}]})
+        # The closing merge pass over the grouped check and its
+        # stand-alone lesson answers wrong-shape, so the stand-alone
+        # lesson stays one.
+        with ModelServer([partial, wrong_shape, wrong_shape]) as server:
+            out = run_tool(["cluster", str(data_dir), "--base",
+                            server.base, "--model", "m", "--chunk", "2"],
+                           bin_dir, data_dir)
+            if out.returncode != 0:
+                fail(failures, "cluster: the run failed", out.stderr)
+                return
+            if "1 lesson(s) were left out" not in out.stderr:
+                fail(failures, "cluster: the left-out lesson was not "
+                      "reported", out.stderr)
+            if "failed to group" not in out.stderr:
+                fail(failures, "cluster: the merge pass failure was not "
+                      "reported", out.stderr)
+        found = json.loads(
+            (data_dir / "checks.json").read_text()).get("correctness", [])
+        if len(found) != 2:
+            fail(failures, "cluster: the left-out lesson lost its check",
+                 f"{len(found)} checks")
+
+
+def case_a_merge_pass_leaves_a_check_out_unchanging_the_count(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        data_dir = Path(tmp_name) / "data"
+        data_dir.mkdir()
+        write_cluster_data(data_dir, [(8, "2026-11-20T00:00:00Z"),
+                                      (9, "2026-11-21T00:00:00Z")],
+                           [lesson_row(8), lesson_row(9)])
+        bin_dir = Path(tmp_name) / "bin"
+        write_stub_gh(bin_dir)
+        # The category pass covers both lessons; the closing merge
+        # pass over the two formed checks names only the first. The
+        # left-out count comes from the category pass alone, so the
+        # printed count is unchanged.
+        split = json.dumps({"checks": [
+            {"check": "Forward TERM to the child.", "members": [0]},
+            {"check": "Name the general failure mode.",
+             "members": [1]}]})
+        partial = json.dumps({"checks": [{"check": "Forward TERM to the "
+                                            "child.",
+                                           "members": [0]}]})
+        with ModelServer([split, partial]) as server:
+            out = run_tool(["cluster", str(data_dir), "--base",
+                            server.base, "--model", "m", "--chunk", "2"],
+                           bin_dir, data_dir)
+            if out.returncode != 0:
+                fail(failures, "cluster: the run failed", out.stderr)
+                return
+            if "left out" in out.stderr:
+                fail(failures, "cluster: the merge pass counted a check "
+                      "as a left-out lesson", out.stderr)
+        found = json.loads(
+            (data_dir / "checks.json").read_text()).get("correctness", [])
+        if len(found) != 2:
+            fail(failures, "cluster: the merge pass lost the left-out "
+                 "check", f"{len(found)} checks")
+
+
+def case_a_repeated_member_groups_its_lesson_once(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        data_dir = Path(tmp_name) / "data"
+        data_dir.mkdir()
+        write_cluster_data(data_dir, [(8, "2026-11-20T00:00:00Z"),
+                                      (9, "2026-11-21T00:00:00Z")],
+                           [lesson_row(8), lesson_row(9)])
+        bin_dir = Path(tmp_name) / "bin"
+        write_stub_gh(bin_dir)
+        # Lesson 0 named twice in one check: it must group once, not
+        # twice.
+        reply = json.dumps({"checks": [{"check": "Forward TERM to the "
+                                            "child.",
+                                           "members": [0, 0]}]})
+        with ModelServer([reply]) as server:
+            out = run_tool(["cluster", str(data_dir), "--base",
+                            server.base, "--model", "m", "--chunk", "2"],
+                           bin_dir, data_dir)
+            if out.returncode != 0:
+                fail(failures, "cluster: the run failed", out.stderr)
+                return
+        found = json.loads(
+            (data_dir / "checks.json").read_text()).get("correctness", [])
+        grouped = [c for c in found if c["examples"] == ["tooling#8"]]
+        if len(grouped) != 1 or grouped[0]["findings"] != 1:
+            fail(failures, "cluster: a repeated member grouped its "
+                 "lesson twice", str(found))
+
+
+def case_a_bool_member_is_not_a_lesson_number(failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        data_dir = Path(tmp_name) / "data"
+        data_dir.mkdir()
+        write_cluster_data(data_dir, [(8, "2026-11-20T00:00:00Z"),
+                                      (9, "2026-11-21T00:00:00Z")],
+                           [lesson_row(8), lesson_row(9)])
+        bin_dir = Path(tmp_name) / "bin"
+        write_stub_gh(bin_dir)
+        # JSON true is an int subclass in Python: alone it must not
+        # read as lesson 1. Its lesson text differs from the reply's
+        # so a grouped check is tellable from a stand-alone one.
+        reply = '{"checks": [{"check": "Guard the child process.", '
+        reply += '"members": [true]}]}'
+        with ModelServer([reply]) as server:
+            out = run_tool(["cluster", str(data_dir), "--base",
+                            server.base, "--model", "m", "--chunk", "2"],
+                           bin_dir, data_dir)
+            if out.returncode != 0:
+                fail(failures, "cluster: the run failed", out.stderr)
+                return
+        found = json.loads(
+            (data_dir / "checks.json").read_text()).get("correctness", [])
+        if any(c["check"] == "Guard the child process." for c in found):
+            fail(failures, "cluster: a bool member read as a lesson "
+                 "number", str(found))
+
+
+def case_a_textless_check_counts_its_members_as_left_out(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        data_dir = Path(tmp_name) / "data"
+        data_dir.mkdir()
+        write_cluster_data(data_dir, [(8, "2026-11-20T00:00:00Z"),
+                                      (9, "2026-11-21T00:00:00Z")],
+                           [lesson_row(8), lesson_row(9)])
+        bin_dir = Path(tmp_name) / "bin"
+        write_stub_gh(bin_dir)
+        # The members stand alone as lessons; they count as left out.
+        reply = json.dumps({"checks": [{"check": 5, "members": [0, 1]}]})
+        with ModelServer([reply]) as server:
+            out = run_tool(["cluster", str(data_dir), "--base",
+                            server.base, "--model", "m", "--chunk", "2"],
+                           bin_dir, data_dir)
+            if out.returncode != 0:
+                fail(failures, "cluster: the run failed", out.stderr)
+                return
+            if "2 lesson(s) were left out" not in out.stderr:
+                fail(failures, "cluster: the textless check's members "
+                      "were not counted left out", out.stderr)
+
+
+def case_the_gate_selects_every_file_the_suite_reads(
+        failures: list[str]) -> None:
+    import tomllib
+    gate_path = REPO_ROOT / "gates.d" / "review-loops-tests.toml"
+    with gate_path.open("rb") as fh:
+        gates = tomllib.load(fh)
+    when = next((g["when"] for g in gates.get("gates", [])
+                 if g.get("name") == "review-loops tests"), None)
+    if when is None:
+        fail(failures, "gate: no 'review-loops tests' gate")
+        return
+    pattern = re.compile(when)
+    for path in (TOOL, REPO_ROOT / "lib" / "review_loops.py",
+                 REPO_ROOT / "lib" / "review_threads.py",
+                 Path(__file__).resolve(), FIXTURE):
+        if not pattern.search(str(path.relative_to(REPO_ROOT))):
+            fail(failures, "gate: the when pattern skips a file the "
+                  "suite reads", str(path))
 
 
 def pr_record(number: int, *, state: str, merged: str | None,
@@ -1055,6 +1310,14 @@ CASES = (
     case_label_keeps_the_lessons_end_to_end,
     case_a_check_without_text_keeps_its_members,
     case_a_chunk_without_json_stands_alone,
+    case_a_wrong_shape_reply_is_retried,
+    case_a_wrong_shape_reply_twice_stands_alone,
+    case_a_reply_that_leaves_lessons_out_is_reported,
+    case_a_merge_pass_leaves_a_check_out_unchanging_the_count,
+    case_a_repeated_member_groups_its_lesson_once,
+    case_a_bool_member_is_not_a_lesson_number,
+    case_a_textless_check_counts_its_members_as_left_out,
+    case_the_gate_selects_every_file_the_suite_reads,
     case_an_unreachable_endpoint_fails_the_run,
     case_the_holdout_drops_what_it_cannot_date,
     case_the_round_table_counts_exactly,

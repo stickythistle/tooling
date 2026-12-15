@@ -582,62 +582,92 @@ def cmd_label(data: Path, base: str, model: str, jobs: int,
 
 CLUSTER_SYSTEM = (
     "You merge code-review lessons into canonical review checks.\n"
-    "Input: numbered lessons, all in one category. Output JSON only:\n"
+    "Input: numbered lessons, all in one category, each written about "
+    "one specific change. Output JSON only:\n"
     '{"checks":[{"check": one imperative sentence a reviewer can verify '
     'in any repo, "members":[lesson numbers]}]}\n'
-    "Merge lessons that a single check would catch. Keep distinct "
-    "failure modes apart. Every lesson number appears in exactly one "
-    "check.")
+    "A check names the general failure mode, not the specific feature, "
+    "file or value in any one lesson: \"a changed branch has a test "
+    "that reaches it\", not \"the pagination test mutates rows\". "
+    "Merge every lesson that the same general check would catch; a "
+    "check with one member is rare. Every lesson number appears in "
+    "exactly one check.")
+
+# A chunk whose reply yields no usable group is tried this many times
+# before its lessons stand alone.
+GROUP_ATTEMPTS = 2
 
 
 def _group(base: str, model: str, items: list, chunk: int,
-           enable_thinking: bool = False) -> tuple[list, int]:
-    """Cluster (text, payload) pairs into (check, payloads) groups,
-    and say how many chunks failed: a textless check, a wrong or
-    missing lesson number, and an object-free reply each fall back to
-    single-member checks.
+           enable_thinking: bool = False,
+           count_left_out: bool = False) -> tuple[list, int, int]:
+    """Cluster (text, payload) pairs into (check, payloads) groups.
+
+    A reply with no valid group is tried GROUP_ATTEMPTS times, then
+    its lessons stand alone and the chunk counts failed. With
+    count_left_out, the lessons that stand alone count as left out.
     """
     parts = [items[i:i + chunk] for i in range(0, len(items), chunk)]
 
-    def one(part: list) -> tuple[list, bool]:
-        try:
-            reply = ask_model(
-                base, model, CLUSTER_SYSTEM,
-                "\n".join(f"{i}. {t}" for i, (t, _) in enumerate(part)),
-                16000, enable_thinking)
-        except (LoopError, json.JSONDecodeError):
-            # A connection failure raises and fails the run: standing
-            # the lessons alone over a dead endpoint would report a
-            # malformed reply that never happened.
-            return [(t, p) for t, p in part], True
+    def group_once(part: list) -> tuple[list, set, set]:
+        reply = ask_model(
+            base, model, CLUSTER_SYSTEM,
+            "\n".join(f"{i}. {t}" for i, (t, _) in enumerate(part)),
+            16000, enable_thinking)
         checks = (reply.get("checks")
                   if isinstance(reply, dict) else None) or []
         checks = [c for c in checks if isinstance(c, dict)]
         seen: set = set()
+        covered: set = set()
         groups: list = []
         for check in checks:
             members = check.get("members")
-            members = [m for m in (members if isinstance(members, list) else [])
-                       if isinstance(m, int)
-                       and 0 <= m < len(part) and m not in seen]
+            # dict.fromkeys drops a repeat within the check; bool is
+            # an int subclass, and JSON true is no lesson number.
+            members = list(dict.fromkeys(
+                m for m in (members if isinstance(members, list) else [])
+                if isinstance(m, int) and not isinstance(m, bool)
+                and 0 <= m < len(part) and m not in seen))
             seen.update(members)
             if not members:
                 continue
             if isinstance(check.get("check"), str) and check["check"]:
+                covered.update(members)
                 groups.append((check["check"],
                                [p for i in members
                                 for p in part[i][1]]))
             else:
                 groups += [(part[i][0], part[i][1]) for i in members]
-        groups += [(part[i][0], part[i][1])
-                   for i in range(len(part)) if i not in seen]
-        return groups, False
+        return groups, seen, covered
+
+    def one(part: list) -> tuple[list, bool, int]:
+        for _attempt in range(GROUP_ATTEMPTS):
+            try:
+                groups, seen, covered = group_once(part)
+            # Only a malformed reply is retried. A connection failure
+            # raises and fails the run: standing the lessons alone over
+            # a dead endpoint would report a malformed reply that never
+            # happened.
+            except (LoopError, json.JSONDecodeError):
+                continue
+            if groups:
+                left = 0
+                if count_left_out:
+                    left = sum(len(part[i][1])
+                               for i in range(len(part))
+                               if i not in covered)
+                return (groups + [(part[i][0], part[i][1])
+                                  for i in range(len(part))
+                                  if i not in seen],
+                        False, left)
+        return [(t, p) for t, p in part], True, 0
 
     with cf.ThreadPoolExecutor(3) as pool:
         results = list(pool.map(one, parts))
-    groups = [g for result, _failed in results for g in result]
-    failed = sum(1 for _groups, failed in results if failed)
-    return groups, failed
+    groups = [g for result, _failed, _left in results for g in result]
+    failed = sum(1 for _groups, failed, _left in results if failed)
+    left_out = sum(left for _groups, _failed, left in results)
+    return groups, failed, left_out
 
 
 def cmd_cluster(data: Path, base: str, model: str, chunk: int,
@@ -670,21 +700,27 @@ def cmd_cluster(data: Path, base: str, model: str, chunk: int,
                        evidence=lesson.get("evidence", ""))]))
     result = {}
     failed_chunks = 0
+    lessons_left_out = 0
     for category, items in sorted(by.items()):
-        groups, failed = _group(base, model, items, chunk,
-                                enable_thinking)
+        groups, failed, left = _group(base, model, items, chunk,
+                                      enable_thinking,
+                                      count_left_out=True)
         failed_chunks += failed
+        lessons_left_out += left
         while len(groups) > chunk:
             before = len(groups)
-            groups, failed = _group(base, model, groups, chunk,
-                                    enable_thinking)
+            groups, failed, left = _group(base, model, groups, chunk,
+                                          enable_thinking)
             failed_chunks += failed
+            lessons_left_out += left
             if len(groups) >= before:
                 break
         if len(groups) > 1:
-            groups, failed = _group(base, model, groups, max(len(groups), 1),
-                                    enable_thinking)
+            groups, failed, left = _group(
+                base, model, groups, max(len(groups), 1),
+                enable_thinking)
             failed_chunks += failed
+            lessons_left_out += left
         checks = []
         for check, members in groups:
             prs = {(m["repo"], m["pr"]) for m in members}
@@ -707,9 +743,10 @@ def cmd_cluster(data: Path, base: str, model: str, chunk: int,
               f"-> {len(checks)} checks", flush=True)
     path = data / CHECKS
     path.write_text(json.dumps(result, indent=1) + "\n")
-    if failed_chunks:
-        print(f"review-loops cluster: {failed_chunks} chunk(s) replied "
-              f"with no JSON object; their lessons stand alone",
+    if failed_chunks or lessons_left_out:
+        print(f"review-loops cluster: {failed_chunks} chunk(s) failed to "
+              f"group and {lessons_left_out} lesson(s) were left out of "
+              f"their checks; these lessons stand alone",
               file=sys.stderr)
     print(f"review-loops cluster: -> {path}")
     return 0
