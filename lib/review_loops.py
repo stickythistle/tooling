@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures as cf
+import hashlib
 import json
 import os
 import re
@@ -593,9 +594,10 @@ CLUSTER_SYSTEM = (
     "check with one member is rare. Every lesson number appears in "
     "exactly one check.")
 
-# A chunk whose reply yields no usable group is tried this many times
-# before its lessons stand alone.
-GROUP_ATTEMPTS = 2
+# A reply of the wrong shape is tried this many times before the
+# caller gives up on it: a chunk's lessons stand alone, a scored pull
+# request is skipped.
+REPLY_ATTEMPTS = 2
 
 
 def _group(base: str, model: str, items: list, chunk: int,
@@ -603,7 +605,7 @@ def _group(base: str, model: str, items: list, chunk: int,
            count_left_out: bool = False) -> tuple[list, int, int]:
     """Cluster (text, payload) pairs into (check, payloads) groups.
 
-    A reply with no valid group is tried GROUP_ATTEMPTS times, then
+    A reply with no valid group is tried REPLY_ATTEMPTS times, then
     its lessons stand alone and the chunk counts failed. With
     count_left_out, the lessons that stand alone count as left out.
     """
@@ -641,7 +643,7 @@ def _group(base: str, model: str, items: list, chunk: int,
         return groups, seen, covered
 
     def one(part: list) -> tuple[list, bool, int]:
-        for _attempt in range(GROUP_ATTEMPTS):
+        for _attempt in range(REPLY_ATTEMPTS):
             try:
                 groups, seen, covered = group_once(part)
             # Only a malformed reply is retried. A connection failure
@@ -752,6 +754,521 @@ def cmd_cluster(data: Path, base: str, model: str, chunk: int,
     return 0
 
 
+# ----- score ---------------------------------------------------------------
+
+# The diff cap: enough for a large pull request's diff, bounded so one
+# pull request cannot spend an unbounded prompt.
+DIFF_CHARS = 400_000
+
+# GitHub caps a compare at 300 files, and a file whose patch it omits
+# may hold more; either marks the diff as capped.
+COMPARE_FILE_CAP = 300
+
+# The reply shape both runs are asked for, so the only difference
+# between a skill run and a baseline run is the instruction above it.
+FINDINGS_SHAPE = ('Reply with JSON only: {"findings": [{"path": P, '
+                  '"line": L, "severity": S, "text": T}]}.')
+
+# The baseline instruction: one sentence asking for problems of the
+# named kinds, in the reply shape the skill run uses. The categories
+# slot is named, not positional, so the reply shape's braces stand.
+BASELINE_INSTRUCTION = (
+    "Review this diff for problems of these kinds: {categories}. "
+    + FINDINGS_SHAPE)
+
+
+def baseline_instruction(categories: list[str]) -> str:
+    """The baseline system prompt: the categories slot filled, in the
+    sorted order the run key hashes."""
+    return BASELINE_INSTRUCTION.replace(
+        "{categories}", ", ".join(sorted(categories)))
+
+
+RAISED_SHAPE = ('Reply with JSON only: {"raised": [{"run": R, '
+                '"ground_truth": [G, ...]}]}')
+
+JUDGE_SYSTEM = (
+    "You match findings from an automated review of a pull request "
+    "diff against the findings its reviewers raised.\n"
+    + RAISED_SHAPE + "\n"
+    "- R numbers one of the review's findings; each G numbers one of "
+    "the reviewers' findings that R raises.\n"
+    "A run finding raises a reviewer finding only when it names the "
+    "same specific problem, in the same file whenever the reviewer "
+    "finding has a path. When a reviewer finding lists several "
+    "problems, a run finding raises it by naming one of them "
+    "specifically; a run finding that shares only the topic does not "
+    "count.\n"
+    'Return {"raised": []} when none match.')
+
+
+def skill_files(skill_dir: Path) -> list[Path]:
+    """The skill's content: SKILL.md plus every file under
+    `references/`, in a stable order."""
+    md = skill_dir / "SKILL.md"
+    if not md.is_file():
+        raise LoopError(f"the skill directory {skill_dir} has no "
+                        "SKILL.md")
+    files = [md]
+    refs = skill_dir / "references"
+    if refs.is_dir():
+        files += sorted((p for p in refs.rglob("*") if p.is_file()),
+                        key=str)
+    return files
+
+
+def skill_digest(skill_dir: Path) -> str:
+    """A hash of the skill's content. A rerun with the same skill skips
+    its done rows; an edited file changes the hash, so an edited skill
+    scores again."""
+    digest = hashlib.sha256()
+    for path in skill_files(skill_dir):
+        digest.update(str(path.relative_to(skill_dir)).encode())
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()[:16]
+
+
+def skill_text(skill_dir: Path) -> str:
+    """The system prompt of a skill run: every content file, each under
+    its own heading."""
+    parts = []
+    for path in skill_files(skill_dir):
+        rel = path.relative_to(skill_dir)
+        parts.append(f"### {rel}\n{path.read_text(errors='replace')}")
+    return "\n\n".join(parts)
+
+
+def first_review_head(repo: str, number: str, author: str) -> str:
+    """The commit the first review by somebody else was submitted
+    against. The fetched review nodes lack it; the REST reviews carry
+    it. An implementer's own review starts nothing, and one without a
+    submission time cannot claim to be first.
+    """
+    owner, _, name = repo.partition("/")
+    entries = gh_json(
+        ["api", f"repos/{owner}/{name}/pulls/{number}/reviews"])
+    others = []
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            when = entry.get("submitted_at")
+            user = entry.get("user")
+            login = user.get("login") if isinstance(user, dict) else None
+            commit = entry.get("commit_id")
+            if isinstance(when, str) and when and login \
+                    and login != author and isinstance(commit, str) \
+                    and commit:
+                others.append((when, commit))
+    if not others:
+        raise LoopError(f"{repo}#{number}: no first review carries a "
+                        "commit")
+    return min(others)[1]
+
+
+def pr_base_sha(repo: str, number: str) -> str:
+    """The commit the pull request's base stood at; a compare against
+    it works after the base branch is deleted."""
+    owner, _, name = repo.partition("/")
+    payload = gh_json(["api", f"repos/{owner}/{name}/pulls/{number}"])
+    sha = dig(payload, "base", "sha")
+    if not isinstance(sha, str) or not sha:
+        raise LoopError(f"{repo}#{number}: the pull request carries no "
+                        "base sha")
+    return sha
+
+
+def compare_diff(repo: str, base_ref: str,
+                 head: str) -> tuple[str, set[str], bool]:
+    """The pull request's diff against its base, from the compare
+    endpoint; the endpoint fails on a commit GitHub has dropped, and
+    the caller skips the pull request. 300 files or a missing patch
+    mark the diff capped.
+    """
+    owner, _, name = repo.partition("/")
+    payload = gh_json(
+        ["api", f"repos/{owner}/{name}/compare/{base_ref}...{head}"])
+    files = payload.get("files") if isinstance(payload, dict) else None
+    files = [f for f in files if isinstance(f, dict)] \
+        if isinstance(files, list) else []
+    capped = len(files) >= COMPARE_FILE_CAP
+    parts = []
+    names = set()
+    for entry in files:
+        filename = str(entry.get("filename") or "")
+        names.add(filename)
+        patch = entry.get("patch")
+        if not isinstance(patch, str):
+            capped = True
+            patch = "(no patch)"
+        parts.append(f"--- a/{filename}\n+++ b/{filename}\n{patch}")
+    return "\n".join(parts), names, capped
+
+
+def clean_run_findings(raw: object) -> list[dict] | None:
+    """The findings a skill or baseline reply carries, or None when the
+    reply departs from the shape the prompt asked for."""
+    if not isinstance(raw, dict) \
+            or not isinstance(raw.get("findings"), list):
+        return None
+    rows = []
+    for entry in raw["findings"]:
+        if not isinstance(entry, dict) \
+                or not str(entry.get("text") or "").strip():
+            return None
+        line = entry.get("line")
+        rows.append({
+            "path": str(entry.get("path") or ""),
+            "line": line if isinstance(line, int) else None,
+            "severity": str(entry.get("severity") or ""),
+            "text": str(entry.get("text") or ""),
+        })
+    return rows
+
+
+def clean_raised(raw: object, n_run: int,
+                 n_truth: int) -> list[tuple[int, int]] | None:
+    """The (run finding, reviewer finding) pairs a judge reply names, or
+    None when any number is out of range or of the wrong type."""
+    if not isinstance(raw, dict) \
+            or not isinstance(raw.get("raised"), list):
+        return None
+    pairs = []
+    for match in raw["raised"]:
+        if not isinstance(match, dict):
+            return None
+        run = match.get("run")
+        truth = match.get("ground_truth")
+        if not isinstance(run, int) or isinstance(run, bool) \
+                or not 0 <= run < n_run:
+            return None
+        if not isinstance(truth, list):
+            return None
+        for gt in truth:
+            if not isinstance(gt, int) or isinstance(gt, bool) \
+                    or not 0 <= gt < n_truth:
+                return None
+            pairs.append((run, gt))
+    return pairs
+
+
+def _ask_shaped(base: str, model: str, system: str, user: str,
+                clean) -> list | None:
+    """One reply, retried once when it is the wrong shape; None when it
+    stays wrong.
+
+    A connection failure is no shape fault: it propagates and fails the
+    run, as in cluster.
+    """
+    for _attempt in range(REPLY_ATTEMPTS):
+        try:
+            rows = clean(ask_model(base, model, system, user, 6000))
+        except (LoopError, json.JSONDecodeError):
+            continue
+        if rows is not None:
+            return rows
+    return None
+
+
+# The judge prompt's layout, hashed into the run key: a change to the
+# way findings are shown must not reprint old numbers.
+JUDGE_PROMPT_LAYOUT = ("Reviewer findings, then Review findings, each "
+                       "numbered; a reviewer finding as "
+                       "'{i}. [round {round}, {categories}] {path} "
+                       "{text}', a run finding as "
+                       "'{i}. {path}:{line} {text}'.")
+
+
+def judge_prompt(entries: list[dict], findings: list[dict]) -> str:
+    """What the judge reads for one run: every reviewer finding on the
+    pull request and the run's, each numbered."""
+    lines = ["Reviewer findings:"]
+    for i, entry in enumerate(entries):
+        cats = "/".join(entry.get("categories") or [])
+        where = entry.get("path") or ""
+        lines.append(f"{i}. [round {entry['round']}, {cats}] "
+                     + (f"{where} " if where else "")
+                     + entry["text"])
+    lines.append("Review findings:")
+    for i, finding in enumerate(findings):
+        where = finding["path"]
+        if finding["line"] is not None:
+            where = f"{where}:{finding['line']}"
+        lines.append(f"{i}. {where} {finding['text']}")
+    return "\n".join(lines)
+
+
+def interleave(selected: list[tuple]) -> list[tuple]:
+    """Round-robin the selection across repositories, each repo's pull
+    requests in number order.
+
+    A limited run then reaches every repository in turn.
+    """
+    by_repo: dict[str, list] = collections.defaultdict(list)
+    for key in selected:
+        by_repo[key[0]].append(key)
+    order: list[tuple] = []
+    while any(by_repo.values()):
+        for repo in sorted(by_repo):
+            if by_repo[repo]:
+                order.append(by_repo[repo].pop(0))
+    return order
+
+
+def run_key(skill_hash: str, model: str, judge: str,
+            categories: list[str], merged_after: str,
+            diff_chars: int) -> str:
+    """The hash of one run's configuration and prompts, so a changed
+    configuration or prompt scores again."""
+    blob = json.dumps({"skill": skill_hash, "model": model,
+                       "judge_model": judge,
+                       "categories": sorted(categories),
+                       "merged_after": merged_after,
+                       "diff_chars": diff_chars,
+                       "baseline": baseline_instruction(categories),
+                       "judge_system": JUDGE_SYSTEM,
+                       "judge_layout": JUDGE_PROMPT_LAYOUT,
+                       "shape": FINDINGS_SHAPE}, sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def cmd_score(data: Path, skill_dir: Path, categories: list[str],
+              merged_after: str, base: str, model: str,
+              judge_model: str | None, limit: int | None,
+              diff_chars: int) -> int:
+    """Score a review skill on pull requests merged after the holdout
+    date.
+
+    Skill and baseline review the diff at the first-review head; a
+    judge says which reviewer findings each raised. Rows are keyed by
+    the run configuration.
+    """
+    skill_dir = Path(skill_dir)
+    if not categories:
+        raise LoopError("no categories were named")
+    digest = skill_digest(skill_dir)
+    judge = judge_model or model
+    run = run_key(digest, model, judge, categories, merged_after,
+                  diff_chars)
+    name = skill_dir.name
+    out = data / f"score-{name}.jsonl"
+    unmatched_path = data / f"score-{name}-unmatched.jsonl"
+    done = {row.get("key") for row in _read_jsonl(out)}
+    pr_by_key = {_pr_key(pr): pr for pr in _read_jsonl(data / PRS)}
+    changes = {key: _changes_times(pr) for key, pr in pr_by_key.items()}
+
+    # Every finding on a holdout pull request that carries a lesson,
+    # labelled with its categories and round. The judge sees them all,
+    # so a finding raised under another category is no false finding;
+    # recall counts in-category non-nit entries.
+    lesson_rows = collections.defaultdict(list)
+    for row in _read_jsonl(data / LESSONS):
+        lesson_rows[str(row.get("key", ""))].append(row)
+    wanted = set(categories)
+    entries_by_pr: dict[tuple, list] = collections.defaultdict(list)
+    later: set = set()
+    for finding in _read_jsonl(data / FINDINGS):
+        key = str(finding.get("key") or "")
+        repo = str(finding.get("repo") or "")
+        pr = str(finding.get("pr") or "")
+        if str(finding.get("state") or "") != "MERGED" \
+                or not str(finding.get("merged_at") or ""):
+            continue
+        if str(finding["merged_at"]) < merged_after:
+            continue
+        cats: set[str] = set()
+        rules: list[str] = []
+        in_scope = False
+        for row in lesson_rows.get(key, []):
+            for lesson in row.get("lessons", []):
+                if not isinstance(lesson, dict):
+                    continue
+                cats.add(str(lesson.get("category") or "other"))
+                if lesson.get("severity") != "nit":
+                    rules.append(str(lesson.get("rule") or ""))
+                    if lesson.get("category") in wanted:
+                        in_scope = True
+        if not cats and not rules:
+            continue
+        rnd = finding_round(changes.get((repo, pr), []),
+                            str(finding.get("created_at") or ""))
+        entries_by_pr[(repo, pr)].append({
+            "round": rnd, "key": key, "path": str(finding.get("path") or ""),
+            "categories": sorted(cats), "in_scope": in_scope,
+            "text": (str(finding.get("body") or "")[:600]
+                     + (" Lesson: " + "; ".join(rules) if rules else ""))})
+        if rnd >= 2 and in_scope:
+            later.add((repo, pr))
+
+    selected = interleave(sorted(later, key=lambda k: (
+        k[0], int(k[1]) if k[1].isdigit() else 0)))
+    todo = [k for k in selected
+            if f"{run}/{k[0]}#{k[1]}" not in done]
+    done_count = len(selected) - len(todo)
+    pending = todo[:limit] if limit is not None else todo
+    print(f"review-loops score: {len(selected)} selected, "
+          f"{len(pending)} to score ({done_count} "
+          f"done for run {run})", flush=True)
+
+    baseline_system = baseline_instruction(categories)
+    skill_system = skill_text(skill_dir) + "\n\n" + FINDINGS_SHAPE
+    skipped: dict[str, int] = collections.Counter()
+
+    def drop(repo: str, pr: str, reason: str) -> None:
+        """Name the pull request and the reason on stdout, as the run
+        drops it."""
+        print(f"review-loops score: skipped {repo}#{pr}: {reason}")
+
+    for repo, pr in pending:
+        row_key = f"{run}/{repo}#{pr}"
+        author = _login(pr_by_key.get((repo, pr), {}))
+        try:
+            head = first_review_head(repo, pr, author)
+        except LoopError:
+            drop(repo, pr, "no first-review commit")
+            skipped["no first-review commit"] += 1
+            continue
+        try:
+            base_ref = pr_base_sha(repo, pr)
+            diff, files, compare_capped = compare_diff(
+                repo, base_ref, head)
+        except LoopError:
+            drop(repo, pr, "missing commit")
+            skipped["missing commit"] += 1
+            continue
+        # A finding counts present when its path is among the compared
+        # files; a review-body finding lacks a path and is always
+        # present.
+        entries = entries_by_pr[(repo, pr)]
+        for entry in entries:
+            entry["present"] = (not entry["path"]) \
+                or entry["path"] in files
+        was_capped = len(diff) > diff_chars or compare_capped
+        shown = diff[:diff_chars]
+        skill_findings = _ask_shaped(
+            base, model, skill_system, shown, clean_run_findings)
+        if skill_findings is None:
+            drop(repo, pr, "wrong-shape skill reply")
+            skipped["wrong-shape skill reply"] += 1
+            continue
+        baseline_findings = _ask_shaped(
+            base, model, baseline_system, shown, clean_run_findings)
+        if baseline_findings is None:
+            drop(repo, pr, "wrong-shape baseline reply")
+            skipped["wrong-shape baseline reply"] += 1
+            continue
+        skill_pairs = _ask_shaped(
+            base, judge, JUDGE_SYSTEM,
+            judge_prompt(entries, skill_findings),
+            lambda raw: clean_raised(raw, len(skill_findings),
+                                     len(entries)))
+        if skill_pairs is None:
+            drop(repo, pr, "wrong-shape judge reply")
+            skipped["wrong-shape judge reply"] += 1
+            continue
+        baseline_pairs = _ask_shaped(
+            base, judge, JUDGE_SYSTEM,
+            judge_prompt(entries, baseline_findings),
+            lambda raw: clean_raised(raw, len(baseline_findings),
+                                     len(entries)))
+        if baseline_pairs is None:
+            drop(repo, pr, "wrong-shape judge reply")
+            skipped["wrong-shape judge reply"] += 1
+            continue
+
+        matched = {pair[0] for pair in skill_pairs}
+        unmatched = [i for i in range(len(skill_findings))
+                     if i not in matched]
+        # The unmatched rows ride with the row, so an endpoint failure
+        # later cannot lose them for a pull request marked done.
+        _append_jsonl(out, [{
+            "key": row_key, "run": run, "skill": digest,
+            "skill_name": name, "model": model, "judge_model": judge,
+            "categories": sorted(categories),
+            "merged_after": merged_after, "diff_chars": diff_chars,
+            "repo": repo, "pr": pr, "head": head,
+            "diff_size": len(diff), "capped": was_capped,
+            "skill_findings": skill_findings,
+            "baseline_findings": baseline_findings,
+            "ground_truth": entries,
+            "skill_matches": [list(pair) for pair in skill_pairs],
+            "baseline_matches": [list(pair) for pair in baseline_pairs],
+            "unmatched": unmatched,
+        }])
+        if unmatched:
+            _append_jsonl(unmatched_path, [
+                {"key": row_key, "repo": repo, "pr": pr,
+                 "finding": skill_findings[i]} for i in unmatched])
+        print(f"review-loops score: {repo}#{pr} scored"
+              f"{', capped' if was_capped else ''}", flush=True)
+
+    # The summary reads the rows of this run configuration among the
+    # current selection: a resumed run reports the whole run, and a row
+    # outside the selection stays out.
+    selected_set = set(selected)
+    rows = [row for row in _read_jsonl(out)
+            if row.get("run") == run
+            and (row.get("repo"), row.get("pr")) in selected_set]
+    # Per bucket: total, raised by the skill, raised by the baseline.
+    # Inline and review-body findings measure apart; a body carries no
+    # path to place in the diff.
+    totals = {kind: {"later": [0, 0, 0], "round1": [0, 0, 0]}
+              for kind in ("inline", "body")}
+    capped = unmatched_count = absent = 0
+    for row in rows:
+        capped += bool(row.get("capped"))
+        unmatched_count += len(row.get("unmatched") or [])
+        raised = {"skill": {pair[1] for pair in row.get("skill_matches")
+                            or []},
+                  "baseline": {pair[1]
+                               for pair in row.get("baseline_matches")
+                               or []}}
+        for i, entry in enumerate(row.get("ground_truth") or []):
+            if not entry.get("in_scope"):
+                continue
+            kind = "body" if not entry.get("path") else "inline"
+            if kind == "inline" and not entry.get("present", True):
+                absent += 1
+                continue
+            bucket = totals[kind]["later"] \
+                if entry.get("round", 1) >= 2 else totals[kind]["round1"]
+            bucket[0] += 1
+            bucket[1] += i in raised["skill"]
+            bucket[2] += i in raised["baseline"]
+
+    def pct(part: int, total: int) -> float:
+        return 100 * part / total if total else 0.0
+
+    def recall_line(who: str, kind: str, skill: bool) -> str:
+        late = totals[kind]["later"]
+        first = totals[kind]["round1"]
+        part = late[1] if skill else late[2]
+        part1 = first[1] if skill else first[2]
+        return (f"review-loops score: {who} {kind} later-round recall "
+                f"{part}/{late[0]} ({pct(part, late[0]):.1f}%), "
+                f"round-1 {part1}/{first[0]} "
+                f"({pct(part1, first[0]):.1f}%)")
+
+    late, first = totals["inline"]["later"], totals["inline"]["round1"]
+    lift = pct(late[1], late[0]) - pct(late[2], late[0])
+    reasons = "; ".join(f"{n} {why}" for why, n in skipped.most_common())
+    print(f"review-loops score: {len(rows)} of {len(selected)} selected "
+          f"scored, "
+          f"{sum(skipped.values())} skipped"
+          f"{' (' + reasons + ')' if reasons else ''}, {capped} capped, "
+          f"{absent} absent from the diff")
+    print(recall_line("skill", "inline", True))
+    print(recall_line("skill", "body", True))
+    print(recall_line("baseline", "inline", False))
+    print(recall_line("baseline", "body", False))
+    print(f"review-loops score: lift {lift:+.1f} pp inline later-round")
+    print(f"review-loops score: {unmatched_count} unmatched "
+          f"findings -> {unmatched_path}")
+    print(f"review-loops score: -> {out}")
+    return 0
+
+
 # ----- stats ---------------------------------------------------------------
 
 def _when(value: str) -> datetime | None:
@@ -824,6 +1341,12 @@ def _changes_times(pr: dict) -> list[str]:
         and r.get("submittedAt") and _login(r) not in ("", author))
 
 
+def finding_round(changes: list[str], created_at: str) -> int:
+    """The round a finding arrived in: N when N-1 changes-requested
+    reviews came before it."""
+    return 1 + sum(1 for t in changes if created_at and t < created_at)
+
+
 def round_table(prs: list[dict], lessons: list[dict],
                 findings: list[dict]) -> dict:
     """Lesson categories by review round: which defects first passes
@@ -843,7 +1366,7 @@ def round_table(prs: list[dict], lessons: list[dict],
             continue
         created = str(finding.get("created_at") or "")
         times = changes.get((finding.get("repo"), finding.get("pr")), [])
-        number = 1 + sum(1 for t in times if created and t < created)
+        number = finding_round(times, created)
         for lesson in row.get("lessons", []):
             if not isinstance(lesson, dict) \
                     or lesson.get("severity") == "nit":

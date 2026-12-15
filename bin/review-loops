@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The review-loop pipeline over a data directory the operator names:
-fetch, findings, label, cluster and stats, each runnable alone.
+fetch, findings, label, cluster, score and stats, each runnable alone.
 
 `label` and `cluster` take `--base` and `--model` as required
 arguments; the library holds defaults for neither. The pipeline is
@@ -53,6 +53,31 @@ def main() -> int:
     p.add_argument("--thinking", action="store_true",
                    help="let the model think before answering")
 
+    p = sub.add_parser(
+        "score", help="score a review skill on the held-out looped "
+                      "pull requests")
+    p.add_argument("data", help="the data directory")
+    p.add_argument("--skill", required=True,
+                   help="the skill directory, holding SKILL.md and "
+                        "references/")
+    p.add_argument("--categories", required=True,
+                   help="comma-separated lesson categories")
+    p.add_argument("--merged-after", required=True,
+                   help="ISO date; score pull requests merged on or "
+                        "after it (the holdout)")
+    p.add_argument("--base", required=True,
+                   help="the chat-completions base URL")
+    p.add_argument("--model", required=True, help="the model to ask")
+    p.add_argument("--judge-model",
+                   help="the model to match findings with (default: "
+                        "--model)")
+    p.add_argument("--limit", type=int,
+                   help="max pull requests scored this run")
+    p.add_argument("--diff-chars", type=int,
+                   default=review_loops.DIFF_CHARS,
+                   help=f"the diff cap in characters (default "
+                        f"{review_loops.DIFF_CHARS})")
+
     p = sub.add_parser("stats", help="print the loop and round metrics")
     p.add_argument("data", help="the data directory")
 
@@ -72,6 +97,13 @@ def main() -> int:
                                             args.chunk,
                                             args.merged_before,
                                             args.thinking)
+        if args.cmd == "score":
+            return review_loops.cmd_score(
+                data, Path(args.skill),
+                [c.strip() for c in args.categories.split(",")
+                 if c.strip()],
+                args.merged_after, args.base, args.model,
+                args.judge_model, args.limit, args.diff_chars)
         if args.cmd == "stats":
             return review_loops.cmd_stats(data)
     except review_loops.LoopError as exc:
