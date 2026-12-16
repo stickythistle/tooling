@@ -802,6 +802,7 @@ class Env:
         install_lane_agent(self.bin)
         write_stub_harness(self.bin, "hermes-stub")
         write_stub_harness(self.bin, "pi-stub")
+        write_stub_harness(self.bin, "claude-stub")
         self.write_config(self.default_config())
         self.start_keeper()
 
@@ -811,17 +812,20 @@ class Env:
             "tmux_session": "0",
             "worktree_root": str(self.worktree_root),
             "ready_seconds": 0,
-            "pools": {"minimax": 4, "logan": 2},
+            "pools": {"minimax": 4, "logan": 2, "claude": 4},
             "profiles": {
                 "minimax": {"pool": "minimax", "cost": 1, "model": "MiniMax"},
                 "flashnext512": {"pool": "logan", "cost": 2,
                                  "model": "flash-next-512k"},
+                "opus": {"pool": "claude", "cost": 1, "model": "Opus 5.5"},
             },
             "harnesses": {
                 "hermes": {"launch": "hermes-stub -p {profile} "
                                      "--session {session}"},
                 "pi": {"launch": "pi-stub {window} {profile} "
                                  "--session {session}"},
+                "claude": {"launch": "claude-stub {window} {profile} "
+                                     "--session {session}"},
             },
             "repos": {REPO: {"clone": str(self.clone)}},
         }
@@ -1619,31 +1623,95 @@ PI_FLOOD = """\
 ⚕ MiniMax-M3 · 42%
 """
 
+CLAUDE_BUSY = """\
+● Reading the brief.
+✽ Sprouting… (1s · ↓ 52 tokens)
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  [Opus 5.5]
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt
+"""
+
+CLAUDE_IDLE = """\
+● Reading the brief.
+✻ Cogitated for 2s · done 9:07 AM
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  [Opus 5.5]
+  ⏵⏵ auto mode on (shift+tab to cycle)
+"""
+
+CLAUDE_APPROVAL = """\
+ Accessing workspace:
+ /home/user/wt/tooling-357
+ Quick safety check: Is this a project you created or one you trust?
+ ❯ No, exit
+   Yes, I trust this folder
+ enter to confirm · esc to cancel
+"""
+
+CLAUDE_FALLBACK = """\
+● Reading the brief.
+✽ Sprouting… (1s · ↓ 52 tokens)
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  [Sonnet 5.5]
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt
+"""
+
+CLAUDE_QUOTED_INTERRUPT = """\
+● The brief explains that a busy lane prints esc to interrupt
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  [Opus 5.5]
+  ⏵⏵ auto mode on (shift+tab to cycle)
+"""
+
+CLAUDE_QUOTED_DIALOG = """\
+● The brief explains that a dialog ends enter to confirm · esc to cancel
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  [Opus 5.5]
+  ⏵⏵ auto mode on (shift+tab to cycle)
+"""
+
 
 def test_states(env: Env) -> list[str]:
     """A lane's state is what its pane says."""
     cfg = env.default_config()
     cfg["pools"]["minimax"] = 20
+    cfg["pools"]["claude"] = 20
     env.write_config(cfg)
     cases = [
-        ("hermes", HERMES_IDLE, "idle"),
-        ("hermes", HERMES_BUSY, "busy"),
-        ("hermes", HERMES_BUDGET, "budget"),
-        ("hermes", HERMES_APPROVAL, "approval"),
-        ("hermes", HERMES_FALLBACK, "fallback"),
-        ("hermes", HERMES_FLOOD, "flood"),
-        ("hermes", HERMES_ONE_FLOOD_LINE, "idle"),
-        ("pi", PI_CODE, "idle"),
-        ("pi", PI_IDLE, "idle"),
-        ("pi", PI_BUSY, "busy"),
-        ("pi", PI_FALLBACK, "fallback"),
-        ("pi", PI_FLOOD, "flood"),
+        ("hermes", "minimax", HERMES_IDLE, "idle"),
+        ("hermes", "minimax", HERMES_BUSY, "busy"),
+        ("hermes", "minimax", HERMES_BUDGET, "budget"),
+        ("hermes", "minimax", HERMES_APPROVAL, "approval"),
+        ("hermes", "minimax", HERMES_FALLBACK, "fallback"),
+        ("hermes", "minimax", HERMES_FLOOD, "flood"),
+        ("hermes", "minimax", HERMES_ONE_FLOOD_LINE, "idle"),
+        ("pi", "minimax", PI_CODE, "idle"),
+        ("pi", "minimax", PI_IDLE, "idle"),
+        ("pi", "minimax", PI_BUSY, "busy"),
+        ("pi", "minimax", PI_FALLBACK, "fallback"),
+        ("pi", "minimax", PI_FLOOD, "flood"),
+        ("claude", "opus", CLAUDE_BUSY, "busy"),
+        ("claude", "opus", CLAUDE_IDLE, "idle"),
+        ("claude", "opus", CLAUDE_APPROVAL, "approval"),
+        ("claude", "opus", CLAUDE_FALLBACK, "fallback"),
+        ("claude", "opus", CLAUDE_QUOTED_INTERRUPT, "idle"),
+        ("claude", "opus", CLAUDE_QUOTED_DIALOG, "idle"),
     ]
     failures = []
-    for number, (harness, pane, expected) in enumerate(cases):
+    for number, (harness, profile, pane, expected) in enumerate(cases):
         issue = 300 + number
         window = f"tooling-{issue}"
-        result = env.spawn(issue, harness=harness)
+        result = env.spawn(issue, harness=harness, profile=profile)
         if result.returncode != 0:
             failures.append(f"states: the {harness} spawn failed: "
                             f"{result.stderr.strip()!r}")
@@ -1658,6 +1726,40 @@ def test_states(env: Env) -> list[str]:
             failures.append(f"states: the {harness} lane reads "
                             f"{lease['state']!r} rather than {expected!r} "
                             f"for this pane:\n{pane}")
+    return failures
+
+
+def captures_of(env: Env, window: str) -> int:
+    """How many times a window was captured."""
+    return sum(1 for line in env.log("tmux.log").splitlines()
+               if "capture-pane" in line and f":{window}" in line)
+
+
+def test_claude_reads_one_capture(env: Env) -> list[str]:
+    """A claude lane is read from one capture, and a pi lane from two.
+
+    The claude marker stays on screen for the whole turn, so one
+    capture tells a busy lane from an idle one.
+    """
+    failures = []
+    claude = env.spawn(401, harness="claude", profile="opus")
+    if claude.returncode != 0:
+        return [f"claude capture: the claude spawn failed: "
+                f"{claude.stderr.strip()!r}"]
+    pi = env.spawn(402, harness="pi")
+    if pi.returncode != 0:
+        return [f"claude capture: the pi spawn failed: {pi.stderr.strip()!r}"]
+    env.set_pane("tooling-401", CLAUDE_BUSY)
+    env.set_pane("tooling-402", PI_BUSY)
+    env.run("list", "--json", "--all")
+    reads = {window: captures_of(env, window)
+             for window in ("tooling-401", "tooling-402")}
+    if reads["tooling-401"] != 1:
+        failures.append(f"claude capture: the claude lane was captured "
+                        f"{reads['tooling-401']} times rather than once")
+    if reads["tooling-402"] != 2:
+        failures.append(f"claude capture: the pi lane was captured "
+                        f"{reads['tooling-402']} times rather than twice")
     return failures
 
 
@@ -7463,6 +7565,7 @@ CASES = [
     ("order", test_order),
     ("stopped", test_stopped),
     ("states", test_states),
+    ("claude-captures", test_claude_reads_one_capture),
     ("release-twice", test_release_twice),
     ("set-state-released", test_set_state_released),
     ("finish-merged", test_finish_merged),
