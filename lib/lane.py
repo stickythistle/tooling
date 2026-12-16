@@ -85,6 +85,12 @@ APPROVAL_LINE = "Allow once"
 # The spinner pi prints while it works.
 WORKING_LINE = "Working"
 
+# The dialog claude prints while it waits for an answer.
+CLAUDE_DIALOG_LINE = "enter to confirm · esc to"
+
+# The marker claude prints while it works.
+CLAUDE_WORKING_LINE = "esc to interrupt"
+
 # How many lines at the bottom of a pane carry the harness's status line,
 # and so the model the lane runs on. The prompt and its rules sit below
 # it, so the window is wider than the prompt's own.
@@ -874,8 +880,8 @@ def parse_quotas(raw: dict, path: Path,
     Only a pool with a table is metered. The key is read from the env file
     named here, on this host: the keeper is given the numbers.
 
-    Claude's quota is the one that names no pool: the plan belongs to the
-    coordinator, and no lane draws from it.
+    Claude's quota reads no key of its own: its plan caps the claude
+    pool, and its token is the login Claude Code keeps.
     """
     quotas = {}
     for name, body in section(raw, "quota", path).items():
@@ -1765,9 +1771,9 @@ def pane_state(harness: str, profile: str, model: str,
                captures: list[str]) -> str:
     """What a lane's pane says about it.
 
-    A flood and a dialog waiting for an answer come first, then a lane
-    that stopped working, then one on the wrong model, and only then
-    whether it is waiting.
+    A flood and a pane with nothing on it come first, for every
+    harness. Then the harness reads its own: claude's dialog and
+    footer, pi's spinner, and hermes's prompt.
     """
     if is_flood(captures[-1]):
         return "flood"
@@ -1776,6 +1782,16 @@ def pane_state(harness: str, profile: str, model: str,
         # The pane has nothing on it: the harness has not drawn yet, and
         # a pane that says nothing says nothing about the model.
         return "busy"
+    if harness == "claude":
+        # The markers sit on the last line: a transcript that quotes
+        # them is a lane talking, not the harness working.
+        last = tail(lines, 1)
+        if any(CLAUDE_DIALOG_LINE in line for line in last):
+            return "approval"
+        if not model_in_footer(lines, model):
+            return "fallback"
+        working = any(CLAUDE_WORKING_LINE in line for line in last)
+        return "busy" if working else "idle"
     if harness == "pi":
         working = any(
             WORKING_LINE in line

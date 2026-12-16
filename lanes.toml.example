@@ -33,6 +33,7 @@ tools = "~/agent-tools"
 [pools]
 minimax = 4
 logan = 2
+claude = 4
 
 [profiles.minimax]
 pool = "minimax"
@@ -46,6 +47,16 @@ model = "flash-next-512k"
 # The model's context window, in tokens: what the fill divides by.
 context_window = 512000
 
+[profiles.opus]
+pool = "claude"
+cost = 1
+model = "Opus 5.5"          # the text the status line prints
+
+[profiles.sonnet]
+pool = "claude"
+cost = 1
+model = "Sonnet 5.5"
+
 # What the provider caps a pool at. `provider` is `zai`, `minimax` or
 # `claude`; `env_file` and `key_var` name the plan key the lane proxies
 # already use. `lane report` reads it here, and posts the percentage
@@ -55,9 +66,9 @@ provider = "minimax"
 env_file = "~/.config/provider/minimax.env"
 key_var = "MINIMAX_API_KEY"
 
-# The claude quota names no pool: the plan is the coordinator's, and no
-# lane draws from it. Its token is the login Claude Code keeps, and it
-# is read when the plan is fetched.
+# The claude plan caps the claude pool, and its meter is drawn under
+# that pool. Its token is the login Claude Code keeps, and it is read
+# when the plan is fetched.
 [quota.claude]
 provider = "claude"
 credentials_file = "~/.claude/.credentials.json"
@@ -72,6 +83,9 @@ launch = "~/.local/bin/hermes chat -p {profile} --continue {session} --create-if
 # The launcher's first argument is the session id, which it passes to
 # `pi --session-id`.
 launch = "~/pi-lane/pi-lane.sh {session} {profile}"
+
+[harnesses.claude]
+launch = "~/claude-lane/claude-lane.sh {window} {profile} {session}"
 
 [repos."stickythistle/tooling"]
 clone = "~/tooling-fixpr"
