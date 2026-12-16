@@ -23,6 +23,7 @@ fake its way through.
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -4394,6 +4395,173 @@ def test_report_progress(env: Env) -> list[str]:
     return failures
 
 
+def claude_log_lines(now: float) -> list[str]:
+    """A Claude Code log: a response split across a thinking record, a
+    text record and two tool calls, all one id and one usage, then a
+    second response."""
+    def stamp(seconds_ago: float) -> str:
+        return datetime.fromtimestamp(now - seconds_ago,
+                                      timezone.utc).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z")
+
+    first = {"input_tokens": 5, "cache_creation_input_tokens": 100,
+             "cache_read_input_tokens": 400, "output_tokens": 20}
+    second = {"input_tokens": 7, "cache_creation_input_tokens": 3,
+              "cache_read_input_tokens": 900, "output_tokens": 40}
+
+    def record(response: str, part: dict, usage: dict, ago: float) -> str:
+        return json.dumps({"type": "assistant", "timestamp": stamp(ago),
+                           "message": {"id": response, "role": "assistant",
+                                       "content": [part], "usage": usage}})
+
+    return [
+        json.dumps({"type": "user", "message": {"role": "user",
+                                                 "content": "go"}}),
+        record("msg_1", {"type": "thinking", "thinking": "hm"}, first, 300),
+        record("msg_1", {"type": "text", "text": "ok"}, first, 299),
+        record("msg_1", {"type": "tool_use", "name": "Bash", "input": {}},
+               first, 298),
+        record("msg_1", {"type": "tool_use", "name": "Read", "input": {}},
+               first, 297),
+        record("msg_2", {"type": "tool_use", "name": "Bash", "input": {}},
+               second, 60),
+    ]
+
+
+def test_claude_log_progress(env: Env) -> list[str]:
+    """Turns are responses, tool calls are `tool_use` parts, and usage
+    maps onto the keeper's keys."""
+    failures = []
+    log = env.tmp / "session.jsonl"
+    log.write_text("".join(line + "\n"
+                           for line in claude_log_lines(time.time())))
+    saved = os.environ.get("XDG_STATE_HOME")
+    os.environ["XDG_STATE_HOME"] = str(env.tmp / "state")
+    try:
+        stats = lane.log_progress(log, 2000, time.time(),
+                                  lane._count_claude_log)
+    finally:
+        if saved is None:
+            del os.environ["XDG_STATE_HOME"]
+        else:
+            os.environ["XDG_STATE_HOME"] = saved
+    if stats["turns"] != 2:
+        failures.append(f"claude log: turns read {stats['turns']!r}")
+    if stats["tool_calls"] != {"Bash": 2, "Read": 1}:
+        failures.append(f"claude log: tool calls read {stats['tool_calls']!r}")
+    if stats["last_tool"] != "Bash":
+        failures.append(f"claude log: last tool reads {stats['last_tool']!r}")
+    if stats["tokens"] != {"input": 10, "output": 40, "cache_read": 900}:
+        failures.append(f"claude log: tokens read {stats['tokens']!r}")
+    if stats["context_fill"] != 47:
+        failures.append(f"claude log: fill reads {stats['context_fill']!r}")
+    return failures
+
+
+def test_claude_log_cursor_splits_a_response(env: Env) -> list[str]:
+    """A run that stops between two records of one response leaves the
+    next run to count the rest of it without a second turn."""
+    failures = []
+    lines = claude_log_lines(time.time())
+    log = env.tmp / "session.jsonl"
+    # The first run ends after the response's second record.
+    log.write_text("".join(line + "\n" for line in lines[:3]))
+    saved = os.environ.get("XDG_STATE_HOME")
+    os.environ["XDG_STATE_HOME"] = str(env.tmp / "state")
+    try:
+        first = lane.log_progress(log, 2000, time.time(),
+                                  lane._count_claude_log)
+        with open(log, "a") as handle:
+            handle.write("".join(line + "\n" for line in lines[3:]))
+        second = lane.log_progress(log, 2000, time.time(),
+                                   lane._count_claude_log)
+    finally:
+        if saved is None:
+            del os.environ["XDG_STATE_HOME"]
+        else:
+            os.environ["XDG_STATE_HOME"] = saved
+    if first["turns"] != 1:
+        failures.append(f"claude cursor: first run read {first['turns']!r}")
+    if second["turns"] != 2:
+        failures.append(f"claude cursor: second run read "
+                        f"{second['turns']!r}")
+    if second["tool_calls"] != {"Bash": 2, "Read": 1}:
+        failures.append(f"claude cursor: tool calls read "
+                        f"{second['tool_calls']!r}")
+    return failures
+
+
+def test_claude_lease_progress(env: Env) -> list[str]:
+    """A claude lease as the keeper holds it names its log by the
+    harness session, not by the coordinator that claimed it."""
+    failures = []
+    session = "0123456789abcdef0123456789abcdef"
+    worktree = env.tmp / "wt" / "tooling-9"
+    worktree.mkdir(parents=True)
+    env.cfg["profiles"]["opus"]["context_window"] = 2000
+    env.write_config(env.cfg)
+    directory = (env.tmp / "projects"
+                 / re.sub(r"[^A-Za-z0-9]", "-", str(worktree)))
+    directory.mkdir(parents=True)
+    (directory / "01234567-89ab-cdef-0123-456789abcdef.jsonl").write_text(
+        "".join(line + "\n" for line in claude_log_lines(time.time())))
+    lease = {"harness": "claude", "profile": "opus",
+             "worktree": str(worktree), "session": "claudeagent-x",
+             "harness_session": session}
+    saved = (lane.CLAUDE_SESSIONS_DIR, os.environ.get("XDG_STATE_HOME"))
+    lane.CLAUDE_SESSIONS_DIR = str(env.tmp / "projects")
+    os.environ["XDG_STATE_HOME"] = str(env.tmp / "state")
+    try:
+        stats = lane.lease_progress(lane.Local(), lease,
+                                    lane.load_config(env.config), None,
+                                    time.time())
+    finally:
+        lane.CLAUDE_SESSIONS_DIR = saved[0]
+        if saved[1] is None:
+            del os.environ["XDG_STATE_HOME"]
+        else:
+            os.environ["XDG_STATE_HOME"] = saved[1]
+    if stats.get("turns") != 2:
+        failures.append(f"claude lease: turns read {stats.get('turns')!r}")
+    if stats.get("context_fill") != 47:
+        failures.append(f"claude lease: fill reads "
+                        f"{stats.get('context_fill')!r}")
+    return failures
+
+
+def test_claude_log_path(env: Env) -> list[str]:
+    """The log is named by the worktree and the dashed session id, as
+    the launcher files it, and a log not written yet is None."""
+    failures = []
+    session = "0123456789abcdef0123456789abcdef"
+    worktree = "/home/u/wt/tooling_3.63"
+    directory = (env.home / "claude-lane" / "config" / "projects"
+                 / "-home-u-wt-tooling-3-63")
+    saved = os.environ.get("HOME")
+    os.environ["HOME"] = str(env.home)
+    try:
+        if lane.claude_session_log(worktree, session) is not None:
+            failures.append("claude path: a missing log was named")
+        directory.mkdir(parents=True)
+        log = directory / "01234567-89ab-cdef-0123-456789abcdef.jsonl"
+        log.write_text("")
+        if lane.claude_session_log(worktree, session) != log:
+            failures.append(f"claude path: read "
+                            f"{lane.claude_session_log(worktree, session)!r}")
+        if lane.claude_session_log(worktree, "") is not None:
+            failures.append("claude path: an empty session named a log")
+    finally:
+        if saved is None:
+            del os.environ["HOME"]
+        else:
+            os.environ["HOME"] = saved
+    empty = lane.log_progress(None, 2000, time.time(),
+                              lane._count_claude_log)
+    if any(value is not None for value in empty.values()):
+        failures.append(f"claude path: a missing log reports {empty!r}")
+    return failures
+
+
 def test_report_log_cursor(env: Env) -> list[str]:
     """The log counts are cumulative, kept in a cursor between runs.
 
@@ -7666,6 +7834,10 @@ CASES = [
     ("tools-shell-chars", test_tools_a_shell_would_read_is_refused),
     ("report-progress", test_report_progress),
     ("report-log-cursor", test_report_log_cursor),
+    ("claude-log-progress", test_claude_log_progress),
+    ("claude-log-cursor", test_claude_log_cursor_splits_a_response),
+    ("claude-lease-progress", test_claude_lease_progress),
+    ("claude-log-path", test_claude_log_path),
     ("report-progress-missing", test_report_progress_missing),
     ("report-quota-windows", test_report_quota_windows),
     ("report-quota-unknown", test_report_quota_unknown_window),

@@ -51,11 +51,13 @@ context_window = 512000
 pool = "claude"
 cost = 1
 model = "Opus 5.5"          # the text the status line prints
+context_window = 1000000
 
 [profiles.sonnet]
 pool = "claude"
 cost = 1
 model = "Sonnet 5.5"
+context_window = 1000000
 
 # What the provider caps a pool at. `provider` is `zai`, `minimax` or
 # `claude`; `env_file` and `key_var` name the plan key the lane proxies
