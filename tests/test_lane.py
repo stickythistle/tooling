@@ -1680,6 +1680,33 @@ CLAUDE_QUOTED_DIALOG = """\
   ⏵⏵ auto mode on (shift+tab to cycle)
 """
 
+CLAUDE_BUSY_NOTICE = """\
+────────────────────────────────────────────────────────────────────── cl-t357 ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  [Opus 5.5]
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt
+                                        ✔ Update installed · /restart to apply
+"""
+
+CLAUDE_IDLE_NOTICE = """\
+────────────────────────────────────────────────────────────────────── cl-t357 ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  [Opus 5.5]
+  ⏵⏵ auto mode on (shift+tab to cycle)
+                                        ✔ Update installed · /restart to apply
+"""
+
+CLAUDE_QUOTED_MODEL = """\
+● The brief explains that the model is Opus 5.5
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  [Sonnet 5.5]
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt
+"""
+
 
 def test_states(env: Env) -> list[str]:
     """A lane's state is what its pane says."""
@@ -1706,6 +1733,9 @@ def test_states(env: Env) -> list[str]:
         ("claude", "opus", CLAUDE_FALLBACK, "fallback"),
         ("claude", "opus", CLAUDE_QUOTED_INTERRUPT, "idle"),
         ("claude", "opus", CLAUDE_QUOTED_DIALOG, "idle"),
+        ("claude", "opus", CLAUDE_BUSY_NOTICE, "busy"),
+        ("claude", "opus", CLAUDE_IDLE_NOTICE, "idle"),
+        ("claude", "opus", CLAUDE_QUOTED_MODEL, "fallback"),
     ]
     failures = []
     for number, (harness, profile, pane, expected) in enumerate(cases):

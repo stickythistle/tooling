@@ -91,6 +91,9 @@ CLAUDE_DIALOG_LINE = "enter to confirm · esc to"
 # The marker claude prints while it works.
 CLAUDE_WORKING_LINE = "esc to interrupt"
 
+# A rule is the horizontal that closes a pane's input box.
+RULE_LINE = re.compile(r"─+")
+
 # How many lines at the bottom of a pane carry the harness's status line,
 # and so the model the lane runs on. The prompt and its rules sit below
 # it, so the window is wider than the prompt's own.
@@ -1746,6 +1749,18 @@ def tail(lines: list[str], count: int) -> list[str]:
     return [line for line in lines if line.strip()][-count:]
 
 
+def footer(lines: list[str]) -> list[str]:
+    """The lines below the last rule: the harness's own footer.
+
+    A rule is where the pane's input box is closed, and the transcript
+    sits above it. A pane with no rule falls back to its last line.
+    """
+    for index in range(len(lines) - 1, -1, -1):
+        if RULE_LINE.fullmatch(lines[index].strip()):
+            return [line for line in lines[index + 1:] if line.strip()]
+    return tail(lines, 1)
+
+
 def model_in_footer(lines: list[str], model: str) -> bool:
     """Whether the pane's status line names the profile's model.
 
@@ -1783,14 +1798,14 @@ def pane_state(harness: str, profile: str, model: str,
         # a pane that says nothing says nothing about the model.
         return "busy"
     if harness == "claude":
-        # The markers sit on the last line: a transcript that quotes
-        # them is a lane talking, not the harness working.
-        last = tail(lines, 1)
-        if any(CLAUDE_DIALOG_LINE in line for line in last):
+        # The markers sit in the footer: a transcript that quotes them
+        # is a lane talking, not the harness working.
+        foot = footer(lines)
+        if any(CLAUDE_DIALOG_LINE in line for line in foot):
             return "approval"
-        if not model_in_footer(lines, model):
+        if not model_in_footer(foot, model):
             return "fallback"
-        working = any(CLAUDE_WORKING_LINE in line for line in last)
+        working = any(CLAUDE_WORKING_LINE in line for line in foot)
         return "busy" if working else "idle"
     if harness == "pi":
         working = any(
