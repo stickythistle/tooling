@@ -3234,6 +3234,10 @@ def finish_merged(client: KeeperClient, agent: Agent, cfg: Config,
 # files, and reading them costs no model tokens.
 SESSIONS_DIR = "~/pi-lane/config/sessions"
 
+# Where Claude Code keeps its session logs: `CLAUDE_CONFIG_DIR/projects`
+# of the Claude lane's launcher.
+CLAUDE_SESSIONS_DIR = "~/claude-lane/config/projects"
+
 # Where the reporter keeps its place in each session log, and the
 # counts it has already made: one JSON file per log. The reporter is a
 # systemd oneshot, so an in-process cache starts empty on every tick.
@@ -3248,6 +3252,21 @@ def session_log_dir(worktree: str) -> Path:
     stripped = re.sub(r"^[/\\]", "", worktree)
     return Path(os.path.expanduser(SESSIONS_DIR)).expanduser() / (
         "--" + re.sub(r"[/\\:]", "-", stripped) + "--")
+
+
+def claude_session_log(worktree: str, session: str) -> Path | None:
+    """The log a Claude lane writes, or None until the file exists.
+
+    The directory is the worktree with every non-alphanumeric turned
+    into a dash; the file is the session id as a dashed UUID.
+    """
+    if not re.fullmatch(r"[0-9a-f]{32}", session):
+        return None
+    dashed = "-".join((session[:8], session[8:12], session[12:16],
+                       session[16:20], session[20:]))
+    log = (Path(os.path.expanduser(CLAUDE_SESSIONS_DIR))
+           / re.sub(r"[^A-Za-z0-9]", "-", worktree) / f"{dashed}.jsonl")
+    return log if log.is_file() else None
 
 
 def newest_session_log(worktree: str) -> Path | None:
@@ -3362,12 +3381,72 @@ def _count_log(path: Path, offset: int, counts: dict) -> int:
     return offset
 
 
+def _count_claude_log(path: Path, offset: int, counts: dict) -> int:
+    """`_count_log` for Claude Code, which repeats one response's id and
+    usage on each of its records. The last id rides in the counts, so a
+    response split across two runs is one turn.
+    """
+    def number(source: dict, key: str) -> int:
+        value = source.get(key)
+        return value if isinstance(value, int) \
+            and not isinstance(value, bool) else 0
+
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(offset)
+            for raw in handle:
+                if not raw.endswith(b"\n"):
+                    break
+                offset += len(raw)
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) \
+                        or record.get("type") != "assistant":
+                    continue
+                message = record.get("message")
+                if not isinstance(message, dict):
+                    continue
+                response = message.get("id")
+                if not isinstance(response, str) \
+                        or response != counts.get("last_message_id"):
+                    counts["turns"] = counts.get("turns", 0) + 1
+                if isinstance(response, str):
+                    counts["last_message_id"] = response
+                stamp = _epoch(record.get("timestamp"))
+                content = message.get("content")
+                if isinstance(content, list):
+                    for part in content:
+                        if not isinstance(part, dict) \
+                                or part.get("type") != "tool_use":
+                            continue
+                        name = str(part.get("name") or "?")
+                        calls = counts.setdefault("tool_calls", {})
+                        calls[name] = calls.get(name, 0) + 1
+                        counts["last_tool"] = name
+                        counts["last_tool_at"] = stamp
+                usage = message.get("usage")
+                if isinstance(usage, dict):
+                    fresh = number(usage, "input_tokens")
+                    created = number(usage, "cache_creation_input_tokens")
+                    read = number(usage, "cache_read_input_tokens")
+                    output = number(usage, "output_tokens")
+                    counts["usage"] = {
+                        "input": fresh + created, "output": output,
+                        "cacheRead": read,
+                        "totalTokens": fresh + created + read + output}
+    except OSError:
+        return offset
+    return offset
+
+
 def log_progress(path: Path | None, context_window: int,
-                 moment: float) -> dict:
+                 moment: float, count=_count_log) -> dict:
     """What the session log says about a lane, and how full its
     context is. The counts are cumulative, kept in a cursor between
     runs, because the reporter starts empty. A log shorter than the
-    offset was replaced.
+    offset was replaced. `count` reads the harness's log format.
     """
     stats = {"turns": None, "tool_calls": None, "last_tool": None,
              "last_tool_age": None, "tokens": None, "context_fill": None}
@@ -3385,7 +3464,7 @@ def log_progress(path: Path | None, context_window: int,
         cursor = {}
         offset = 0
     counts = {key: value for key, value in cursor.items() if key != "offset"}
-    offset = _count_log(path, offset, counts)
+    offset = count(path, offset, counts)
     _write_cursor(cursor_path, {"offset": offset, **counts})
     stats["turns"] = counts.get("turns")
     calls = counts.get("tool_calls")
@@ -3488,18 +3567,26 @@ def lease_progress(runner: Local, lease: dict, cfg: Config,
                    pr_number: int | None, moment: float) -> dict | None:
     """One lane's progress, from the git, the log and the pull request.
     Each source is read on its own, and a missing one leaves its part
-    empty. Only the pi harness writes a session log the reader knows.
+    empty. Only the pi and claude harnesses write a session log the reader knows.
     """
     stats: dict = {}
     stats.update(git_progress(runner, str(lease.get("worktree") or ""),
                               str(lease.get("base_sha") or ""), moment))
-    if lease.get("harness") == "pi":
+    harness = lease.get("harness")
+    worktree = str(lease.get("worktree") or "")
+    if harness in ("pi", "claude"):
         try:
             window = cfg.profile(str(lease.get("profile") or "")).context_window
         except Refusal:
             window = 0
-        stats.update(log_progress(newest_session_log(
-            str(lease.get("worktree") or "")), window, moment))
+        if harness == "pi":
+            stats.update(log_progress(newest_session_log(worktree), window,
+                                      moment))
+        else:
+            stats.update(log_progress(
+                claude_session_log(
+                    worktree, str(lease.get("harness_session") or "")),
+                window, moment, _count_claude_log))
     else:
         stats.update({"turns": None, "tool_calls": None, "last_tool": None,
                       "last_tool_age": None, "tokens": None,
