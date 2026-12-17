@@ -3336,11 +3336,27 @@ def _write_cursor(path: Path, cursor: dict) -> None:
         pass  # a cursor that cannot be written costs a reread, not a report
 
 
+def number(source: dict, key: str) -> int:
+    value = source.get(key)
+    return value if isinstance(value, int) \
+        and not isinstance(value, bool) else 0
+
+
+def _add_total(counts: dict, input_: int, output: int, read: int) -> None:
+    """Add one response's usage to the running total. `usage` stays the
+    last response's, which context fill reads."""
+    total = counts.setdefault("total", {})
+    for key, value in (("input", input_), ("output", output),
+                       ("cache_read", read)):
+        total[key] = total.get(key, 0) + value
+
+
 def _count_log(path: Path, offset: int, counts: dict) -> int:
     """Read a session log from `offset` on, adding to the counts, and
     say where the complete lines end. A last line without its newline
     awaits the next run, and an unreadable line is skipped.
     """
+    counts.setdefault("total", {})
     try:
         with open(path, "rb") as handle:
             handle.seek(offset)
@@ -3374,8 +3390,12 @@ def _count_log(path: Path, offset: int, counts: dict) -> int:
                         calls[name] = calls.get(name, 0) + 1
                         counts["last_tool"] = name
                         counts["last_tool_at"] = stamp
-                if isinstance(message.get("usage"), dict):
-                    counts["usage"] = message["usage"]
+                usage = message.get("usage")
+                if isinstance(usage, dict):
+                    counts["usage"] = usage
+                    _add_total(counts, number(usage, "input"),
+                               number(usage, "output"),
+                               number(usage, "cacheRead"))
     except OSError:
         return offset
     return offset
@@ -3384,13 +3404,9 @@ def _count_log(path: Path, offset: int, counts: dict) -> int:
 def _count_claude_log(path: Path, offset: int, counts: dict) -> int:
     """`_count_log` for Claude Code, which repeats one response's id and
     usage on each of its records. The last id rides in the counts, so a
-    response split across two runs is one turn.
+    response split across two runs is one turn, and its usage adds once.
     """
-    def number(source: dict, key: str) -> int:
-        value = source.get(key)
-        return value if isinstance(value, int) \
-            and not isinstance(value, bool) else 0
-
+    counts.setdefault("total", {})
     try:
         with open(path, "rb") as handle:
             handle.seek(offset)
@@ -3409,8 +3425,9 @@ def _count_claude_log(path: Path, offset: int, counts: dict) -> int:
                 if not isinstance(message, dict):
                     continue
                 response = message.get("id")
-                if not isinstance(response, str) \
-                        or response != counts.get("last_message_id"):
+                first_record = not isinstance(response, str) \
+                    or response != counts.get("last_message_id")
+                if first_record:
                     counts["turns"] = counts.get("turns", 0) + 1
                 if isinstance(response, str):
                     counts["last_message_id"] = response
@@ -3436,6 +3453,8 @@ def _count_claude_log(path: Path, offset: int, counts: dict) -> int:
                         "input": fresh + created, "output": output,
                         "cacheRead": read,
                         "totalTokens": fresh + created + read + output}
+                    if first_record:
+                        _add_total(counts, fresh + created, output, read)
     except OSError:
         return offset
     return offset
@@ -3463,6 +3482,11 @@ def log_progress(path: Path | None, context_window: int,
         # A log that stops short of the offset was replaced.
         cursor = {}
         offset = 0
+    if not isinstance(cursor.get("total"), dict):
+        # A cursor written before the running total was kept would give
+        # a partial one; recounting from the start gives a whole one.
+        cursor = {}
+        offset = 0
     counts = {key: value for key, value in cursor.items() if key != "offset"}
     offset = count(path, offset, counts)
     _write_cursor(cursor_path, {"offset": offset, **counts})
@@ -3476,12 +3500,14 @@ def log_progress(path: Path | None, context_window: int,
         stats["last_tool_age"] = int(max(0.0, moment - last_tool_at))
     usage = counts.get("usage")
     if isinstance(usage, dict):
+        spent = counts["total"]
+
         def _tokens(key: str) -> int:
-            value = usage.get(key)
+            value = spent.get(key)
             return value if isinstance(value, int) else 0
         stats["tokens"] = {"input": _tokens("input"),
                            "output": _tokens("output"),
-                           "cache_read": _tokens("cacheRead")}
+                           "cache_read": _tokens("cache_read")}
         total = usage.get("totalTokens")
         if isinstance(total, int) and context_window > 0:
             # Computed apart from the cursor: a profile without a

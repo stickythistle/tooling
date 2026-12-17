@@ -4384,7 +4384,7 @@ def test_report_progress(env: Env) -> list[str]:
         failures.append(f"report progress: the last commit's age reads "
                         f"{commit_age!r}")
     tokens = stats.get("tokens")
-    if tokens != {"input": 1000, "output": 500, "cache_read": 250}:
+    if tokens != {"input": 1300, "output": 600, "cache_read": 300}:
         failures.append(f"report progress: the tokens read {tokens!r}")
     if stats.get("context_fill") != 25:
         failures.append(f"report progress: the context fill reads "
@@ -4451,7 +4451,7 @@ def test_claude_log_progress(env: Env) -> list[str]:
         failures.append(f"claude log: tool calls read {stats['tool_calls']!r}")
     if stats["last_tool"] != "Bash":
         failures.append(f"claude log: last tool reads {stats['last_tool']!r}")
-    if stats["tokens"] != {"input": 10, "output": 40, "cache_read": 900}:
+    if stats["tokens"] != {"input": 115, "output": 60, "cache_read": 1300}:
         failures.append(f"claude log: tokens read {stats['tokens']!r}")
     if stats["context_fill"] != 47:
         failures.append(f"claude log: fill reads {stats['context_fill']!r}")
@@ -4488,6 +4488,89 @@ def test_claude_log_cursor_splits_a_response(env: Env) -> list[str]:
     if second["tool_calls"] != {"Bash": 2, "Read": 1}:
         failures.append(f"claude cursor: tool calls read "
                         f"{second['tool_calls']!r}")
+    return failures
+
+
+def progress_in(env: Env, log: Path, count=lane._count_log) -> dict:
+    """One `log_progress` run against the test's own cursor directory."""
+    saved = os.environ.get("XDG_STATE_HOME")
+    os.environ["XDG_STATE_HOME"] = str(env.tmp / "state")
+    try:
+        return lane.log_progress(log, 2000, time.time(), count)
+    finally:
+        if saved is None:
+            del os.environ["XDG_STATE_HOME"]
+        else:
+            os.environ["XDG_STATE_HOME"] = saved
+
+
+def test_pi_log_total(env: Env) -> list[str]:
+    """Tokens sum every response; context fill follows the last."""
+    log = env.tmp / "session.jsonl"
+    log.write_text("".join(json.dumps({
+        "type": "message", "message": {"role": "assistant", "content": [],
+                                       "usage": usage}}) + "\n"
+        for usage in ({"input": 10, "output": 1, "cacheRead": 5,
+                       "totalTokens": 16},
+                      {"input": 20, "output": 2, "cacheRead": 6,
+                       "totalTokens": 28},
+                      {"input": 30, "output": 3, "cacheRead": 7,
+                       "totalTokens": 1000})))
+    stats = progress_in(env, log)
+    failures = []
+    if stats["tokens"] != {"input": 60, "output": 6, "cache_read": 18}:
+        failures.append(f"pi total: tokens read {stats['tokens']!r}")
+    if stats["context_fill"] != 50:
+        failures.append(f"pi total: fill reads {stats['context_fill']!r}")
+    return failures
+
+
+def test_claude_log_total_adds_a_response_once(env: Env) -> list[str]:
+    """A response split across records adds once, in one run or across
+    two, and the two give the same total."""
+    failures = []
+    lines = claude_log_lines(time.time())
+    whole = env.tmp / "whole.jsonl"
+    whole.write_text("".join(line + "\n" for line in lines))
+    want = progress_in(env, whole, lane._count_claude_log)["tokens"]
+    if want != {"input": 115, "output": 60, "cache_read": 1300}:
+        failures.append(f"claude total: one run reads {want!r}")
+    split = env.tmp / "split.jsonl"
+    split.write_text("".join(line + "\n" for line in lines[:3]))
+    progress_in(env, split, lane._count_claude_log)
+    with open(split, "a") as handle:
+        handle.write("".join(line + "\n" for line in lines[3:]))
+    got = progress_in(env, split, lane._count_claude_log)["tokens"]
+    if got != want:
+        failures.append(f"claude total: two runs read {got!r} "
+                        f"rather than {want!r}")
+    return failures
+
+
+def test_log_cursor_without_a_total_recounts(env: Env) -> list[str]:
+    """A cursor from before the total was kept would give a partial
+    total, so the log is counted again from its start."""
+    failures = []
+    log = env.tmp / "session.jsonl"
+    log.write_text("".join(line + "\n"
+                           for line in claude_log_lines(time.time())))
+    saved = os.environ.get("XDG_STATE_HOME")
+    os.environ["XDG_STATE_HOME"] = str(env.tmp / "state")
+    try:
+        lane._write_cursor(lane._cursor_path(log), {
+            "offset": log.stat().st_size, "turns": 2, "last_message_id":
+            "msg_2", "usage": {"input": 10, "output": 40, "cacheRead": 900,
+                               "totalTokens": 953}})
+    finally:
+        if saved is None:
+            del os.environ["XDG_STATE_HOME"]
+        else:
+            os.environ["XDG_STATE_HOME"] = saved
+    stats = progress_in(env, log, lane._count_claude_log)
+    if stats["turns"] != 2:
+        failures.append(f"old cursor: turns read {stats['turns']!r}")
+    if stats["tokens"] != {"input": 115, "output": 60, "cache_read": 1300}:
+        failures.append(f"old cursor: tokens read {stats['tokens']!r}")
     return failures
 
 
@@ -7836,6 +7919,9 @@ CASES = [
     ("report-log-cursor", test_report_log_cursor),
     ("claude-log-progress", test_claude_log_progress),
     ("claude-log-cursor", test_claude_log_cursor_splits_a_response),
+    ("pi-log-total", test_pi_log_total),
+    ("claude-log-total", test_claude_log_total_adds_a_response_once),
+    ("log-cursor-no-total", test_log_cursor_without_a_total_recounts),
     ("claude-lease-progress", test_claude_lease_progress),
     ("claude-log-path", test_claude_log_path),
     ("report-progress-missing", test_report_progress_missing),
