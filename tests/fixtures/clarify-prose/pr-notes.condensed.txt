@@ -1,0 +1,4 @@
+
+# What the change does
+
+The state of the pull request is read by the reviewer and the findings that are still open are shown by the coordinator, so the author sees what to answer.

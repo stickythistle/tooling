@@ -1,0 +1,9 @@
+
+---
+name: example-skill
+description: Reads the state of a lane and reports it.
+---
+
+# Example skill
+
+The tests of the lane are run by the gate and the last line of the output is written to the state file of the lane.

@@ -1,0 +1,50 @@
+# What clarify-prose and condense-prose have to agree on.
+#
+# One file holds both lists. A second copy of either would drift, and the
+# drift would show as a clarification that condense cuts.
+
+# The most a clarification may grow a block, measured on the fixture corpus
+# in tests/fixtures/clarify-prose. It also bounds what a shape can excuse: a
+# block may not set aside more than this share of its own words.
+ceiling = 0.20
+
+# A class is an addition a check requires. The `shape` is what the sentence
+# looks like once the addition is in it, and condense recognises a
+# check-required sentence by that shape alone.
+
+# No marker goes into the text. The prose is product prose, and a marker in
+# it is tooling markup a reader never asked for.
+
+# `title` is what a reader calls the class, and `check` is the id of the
+# check in references/checks.md that requires it.
+
+# A term the reader meets first, defined in the sentence that uses it.
+[[class]]
+id = "define-term"
+title = "Define a term on first use"
+check = "T2"
+shape = '^(?:(?:[-*+]|\d+[.)])\s+)?(?:An?|The)\s+[A-Za-z][\w-]*(?:\s+[A-Za-z][\w-]*){0,2}\s+(?:is|are|means|refers\s+to)\s+(?:a|an|the|any|one|each)\b'
+
+# An abbreviation the reader meets first, written out with the short form.
+# The short form is the shape's first group, so the checker reads it.
+[[class]]
+id = "expand-abbreviation"
+title = "Expand an abbreviation on first use"
+check = "T3"
+shape = '\b[A-Za-z][A-Za-z0-9&/.-]*(?:[\s-][A-Za-z0-9&/.-]+){0,5}\s+\(([A-Z][A-Z0-9&/.-]{1,9})\)'
+
+# The actor of the action, named where the reader meets the action. A short
+# sentence in the active voice, with no clause joining two ideas.
+[[class]]
+id = "name-actor"
+title = "Name the actor"
+check = "A1"
+shape = '^(?:(?:[-*+]|\d+[.)])\s+)?(?!.*\b(?:is|are|was|were|be|been|being)\s+(?:\w+ly\s+)?\w+(?:ed|en)\b)(?:\S+\s+){0,19}\S+$'
+
+# One idea in one sentence, where the sentence used to hold two. A sentence
+# within the word limit that joins no two ideas with "and".
+[[class]]
+id = "split-sentence"
+title = "Split a sentence that holds more than one idea"
+check = "S2"
+shape = '^(?!(?:\S+\s+)*\band\b)(?:\S+\s+){0,24}\S+$'
