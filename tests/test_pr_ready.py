@@ -148,6 +148,30 @@ def write_stub_gh(bin_dir: Path, data_dir: Path) -> None:
         "        jq -r '.baseRefOid // \" \"' \"$STUB_DATA/pr_view.json\"\n"
         "      fi\n"
         "      ;;\n"
+        "    *\"actions/jobs/\"*)\n"
+        "    # args: api repos/{owner}/{repo}/actions/jobs/ID --jq EXPR\n"
+        "    # The job's own state comes from $STUB_DATA/job_ID.json; a\n"
+        "    # missing file is a job the stub cannot fetch, which pr-ready\n"
+        "    # must read as running, not as stale.\n"
+        "    job_id=\"${2##*/}\"\n"
+        "    if [ ! -e \"$STUB_DATA/job_$job_id.json\" ]; then\n"
+        "      echo \"gh: could not fetch job $job_id (simulated)\" >&2\n"
+        "      exit 1\n"
+        "    fi\n"
+        "    jq_expr=\"\"\n"
+        "    prev=\"\"\n"
+        "    for arg in \"$@\"; do\n"
+        "      case \"$prev\" in\n"
+        "        --jq) jq_expr=\"$arg\" ;;\n"
+        "      esac\n"
+        "      prev=\"$arg\"\n"
+        "    done\n"
+        "    if [ -n \"$jq_expr\" ]; then\n"
+        "      jq -r \"$jq_expr\" \"$STUB_DATA/job_$job_id.json\"\n"
+        "    else\n"
+        "      cat \"$STUB_DATA/job_$job_id.json\"\n"
+        "    fi\n"
+        "    ;;\n"
         "    *)\n"
         "    # args: api repos/{owner}/{repo}/actions/workflows [--paginate] --jq EXPR\n"
         "    # The registered paths come from a file, one per line, so a\n"
@@ -332,6 +356,22 @@ def install_fixtures(data_dir: Path, scenario: str, oid: str,
                     data_dir / "run_5001.json")
         shutil.copy(FIXTURES / "gh_run_view_mixed_5002.json",
                     data_dir / "run_5002.json")
+    elif scenario == "stale_run":
+        # A check run still pending after its workflow job completed.
+        shutil.copy(FIXTURES / "gh_pr_checks_pending.json",
+                    data_dir / "pr_checks.json")
+        shutil.copy(FIXTURES / "gh_job_completed.json",
+                    data_dir / "job_6002.json")
+    elif scenario == "job_running":
+        shutil.copy(FIXTURES / "gh_pr_checks_pending.json",
+                    data_dir / "pr_checks.json")
+        shutil.copy(FIXTURES / "gh_job_in_progress.json",
+                    data_dir / "job_6002.json")
+    elif scenario == "job_unreadable":
+        # A pending check whose job state cannot be read: no job
+        # file, so the stub's fetch of it fails.
+        shutil.copy(FIXTURES / "gh_pr_checks_pending.json",
+                    data_dir / "pr_checks.json")
     else:
         raise AssertionError(f"unknown scenario: {scenario}")
 
@@ -637,6 +677,95 @@ def main() -> int:
                 failures.append(
                     "job absent from run: called `gh pr ready`"
                 )
+
+            # Scenario 5b: a check run still pending after its
+            # workflow job completed is stale. Refuse, but name it
+            # as stale and say to re-run the job, not as if CI were
+            # still running.
+            data = tmp / "data_stale_run"
+            data.mkdir()
+            install_fixtures(data, "stale_run", oid, branch)
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode == 0:
+                failures.append(
+                    f"stale_run should refuse (exit 1): "
+                    f"rc={r.returncode}"
+                )
+            else:
+                msg = r.stderr
+                if "stale" not in msg:
+                    failures.append(
+                        f"stale_run reason did not name the check run "
+                        f"as stale: {msg!r}"
+                    )
+                if "detect-changed-paths" not in msg:
+                    failures.append(
+                        f"stale_run reason did not name the check run: "
+                        f"{msg!r}"
+                    )
+                if "re-run" not in msg:
+                    failures.append(
+                        f"stale_run reason did not say to re-run the "
+                        f"job: {msg!r}"
+                    )
+                if "still running" in msg:
+                    failures.append(
+                        f"stale_run framed the stale run as CI still "
+                        f"running: {msg!r}"
+                    )
+                if (data / "ready_called").exists():
+                    failures.append(
+                        "stale_run promoted after refusing"
+                    )
+
+            # Scenario 5c: a pending check whose job is genuinely
+            # still running stays running: refuse, not stale.
+            data = tmp / "data_job_running"
+            data.mkdir()
+            install_fixtures(data, "job_running", oid, branch)
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode == 0:
+                failures.append(
+                    f"job_running should refuse (exit 1): "
+                    f"rc={r.returncode}"
+                )
+            else:
+                msg = r.stderr
+                if "still running" not in msg:
+                    failures.append(
+                        f"job_running reason did not treat the job as "
+                        f"still running: {msg!r}"
+                    )
+                if "stale" in msg:
+                    failures.append(
+                        f"job_running named the running job stale: "
+                        f"{msg!r}"
+                    )
+
+            # Scenario 5d: a pending check whose job state cannot be
+            # read stays running. Unproven staleness must not read
+            # as a pass.
+            data = tmp / "data_job_unreadable"
+            data.mkdir()
+            install_fixtures(data, "job_unreadable", oid, branch)
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode == 0:
+                failures.append(
+                    f"job_unreadable should refuse (exit 1): "
+                    f"rc={r.returncode}"
+                )
+            else:
+                msg = r.stderr
+                if "still running" not in msg:
+                    failures.append(
+                        f"job_unreadable reason did not treat the "
+                        f"unreadable job as running: {msg!r}"
+                    )
+                if "stale" in msg:
+                    failures.append(
+                        f"job_unreadable named the unreadable job "
+                        f"stale: {msg!r}"
+                    )
 
             # Scenario 6: the PR is already ready. The script documents
             # re-running as a no-op, and posting another annotation on

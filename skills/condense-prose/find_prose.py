@@ -182,6 +182,9 @@ class Block:
     # the added lines of a block decide whether it is oversize, so the
     # words of each line have to be countable on their own.
     parts: list[tuple[int, str]] = field(default_factory=list)
+    # Findings only the block's inherited lines carry, under `--diff`:
+    # reported as pre-existing, never findings that fail a run.
+    pre_existing: list[str] = field(default_factory=list)
 
     @property
     def words(self) -> int:
@@ -190,9 +193,7 @@ class Block:
     def added_words(self, added: set[int]) -> int:
         """The words this block contributes from the lines the diff added.
 
-        A block that grew by a paragraph is judged on that paragraph: the
-        lines it already had stay available to the other checks, but they
-        do not count toward size.
+        A block that grew by a paragraph is judged on that paragraph.
         """
         return sum(
             len(text.split()) for line, text in self.parts if line in added
@@ -575,7 +576,27 @@ def identifiers(code: str) -> set[str]:
     return parts - STOPWORDS
 
 
-def restated_in_raise(block: Block, raised: str) -> bool:
+def text_findings(text: str, kind: str, raised: str, code: set[str]) -> list[str]:
+    """Findings this prose carries on its own words."""
+    found: list[str] = []
+    if PROVENANCE.search(text):
+        found.append("provenance")
+    if ROADMAP.search(text):
+        found.append("roadmap")
+    if NEGATIVE_SPACE.search(text):
+        found.append("negative-space")
+    if raised and restated_in_raise(text, raised):
+        found.append("enforced-in-raise")
+    if kind == "list-item" and TRAILING_CLAUSE.search(text):
+        found.append("trailing-clause")
+    if kind == "comment" and len(text.split()) <= 15 and code:
+        words = {w.lower() for w in WORD.findall(text)} - STOPWORDS
+        if overlap(words, code) >= 0.6:
+            found.append("echoes-code")
+    return found
+
+
+def restated_in_raise(text: str, raised: str) -> bool:
     """True when one sentence of the block says what a raise in the same file says.
 
     A shared backticked token alone is a coincidence — the docstring of a helper
@@ -584,7 +605,7 @@ def restated_in_raise(block: Block, raised: str) -> bool:
     raised_words = stems(raised)
     if len(raised_words) < 3:
         return False
-    for sentence in re.split(r"(?<=[.;:])\s+", block.text):
+    for sentence in re.split(r"(?<=[.;:])\s+", text):
         quoted = {
             (m.group(1) or m.group(2)).strip() for m in BACKTICKED.finditer(sentence)
         }
@@ -651,28 +672,41 @@ def collect(
             if (block.kind != "table" and not in_test
                     and block.words > min_words):
                 # Under `--diff` the size is what the diff wrote: a block
-                # that grew by a paragraph is judged on that paragraph, and
-                # the lines it inherited stay available to the other
-                # checks below.
+                # that grew by a paragraph is judged on that paragraph.
                 size = block.words
                 if added is not None:
                     size = block.added_words(added.get(block.path, set()))
                 if size - exempt_words(block.protected, size) > min_words:
                     block.findings.append("oversize")
-            if PROVENANCE.search(block.text):
-                block.findings.append("provenance")
-            if ROADMAP.search(block.text):
-                block.findings.append("roadmap")
-            if NEGATIVE_SPACE.search(block.text):
-                block.findings.append("negative-space")
-            if raised and restated_in_raise(block, raised):
-                block.findings.append("enforced-in-raise")
-            if block.kind == "list-item" and TRAILING_CLAUSE.search(block.text):
-                block.findings.append("trailing-clause")
-            if block.kind == "comment" and block.words <= 15:
-                code = identifiers(next_code_line(lines, block))
-                if code and overlap(block.content_words, code) >= 0.6:
-                    block.findings.append("echoes-code")
+            # A block the diff partly changed is judged on the lines
+            # the diff wrote; findings only its inherited lines carry
+            # are pre-existing. Once the diff's words are at least
+            # half the block's, it is the diff's own prose, judged
+            # whole.
+            own_text = ""
+            if added is not None:
+                own = [
+                    text
+                    for line, text in block.parts
+                    if line in added.get(block.path, set())
+                ]
+                if own and len(own) < len(block.parts):
+                    own_words = sum(len(text.split()) for text in own)
+                    if own_words * 2 < block.words:
+                        own_text = " ".join(own)
+            code = (
+                identifiers(next_code_line(lines, block))
+                if block.kind == "comment"
+                else set()
+            )
+            judged = own_text if own_text else block.text
+            block.findings += text_findings(judged, block.kind, raised, code)
+            if own_text:
+                whole = set(text_findings(block.text, block.kind, raised, code))
+                block.pre_existing = sorted(
+                    whole - set(block.findings),
+                    key=lambda f: FINDING_ORDER.index(f),
+                )
             if block.kind == "table":
                 judged = table_rows(block)
                 if touched is not None:
@@ -780,6 +814,25 @@ def report(blocks: list[Block], groups: list[list[Block]]) -> None:
             print(f"  {block.preview()}")
             print()
 
+    # Findings only inherited lines carry are context for the change,
+    # not a reason to refuse it.
+    pre = [b for b in blocks if b.pre_existing]
+    if pre:
+        print(
+            "pre-existing: these findings sit on lines the diff did not "
+            "change; they do not fail the run."
+        )
+        for block in pre:
+            tags = ",".join(block.pre_existing)
+            note = f" [{','.join(block.context)}]" if block.context else ""
+            also = " (also flagged above)" if block.findings else ""
+            print(
+                f"{tags}{note}{also}: {block.path}:{block.line} "
+                f"({block.words} words, {block.kind})"
+            )
+            print(f"  {block.preview()}")
+            print()
+
     words = sum(b.words for b in flagged)
     print(
         f"{len(flagged)} of {len(blocks)} prose blocks flagged, {words} words in play."
@@ -850,6 +903,7 @@ def main() -> int:
                     "words": b.words,
                     "findings": b.findings,
                     "context": b.context,
+                    "pre_existing": b.pre_existing,
                     "text": b.text,
                 }
                 for b in blocks
