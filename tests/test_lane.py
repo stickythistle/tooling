@@ -175,6 +175,11 @@ send-keys)
     done
     if [ "$literal" = 1 ]; then
         printf 'launch %s\n' "$text" >> "$STUB_DATA/steps.log"
+        # Held with the window open and the start not yet recorded.
+        if [ -f "$STUB_DATA/hold_launch" ]; then
+            rm -f "$STUB_DATA/hold_launch"
+            while [ ! -f "$STUB_DATA/release_launch" ]; do sleep 0.05; done
+        fi
         if [ -f "$STUB_DATA/kill_on_launch" ]; then
             kill -TERM $PPID
             exit 143
@@ -7558,6 +7563,142 @@ def test_stop_before_the_completion(env: Env) -> list[str]:
     return failures
 
 
+def held_spawn(env: Env, hold: str, *extra: str) -> subprocess.Popen | None:
+    """A pi spawn of issue 5, waiting at the stub's `hold` file."""
+    (env.data / hold).write_text("")
+    spawned = subprocess.Popen(
+        [str(env.lane), "spawn", "--repo", REPO, "--issue", "5", "--harness",
+         "pi", "--profile", "minimax", "--session", "coord-a", *extra],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=env.env())
+    deadline = time.time() + 30
+    while time.time() < deadline and (env.data / hold).exists():
+        time.sleep(0.05)
+    if (env.data / hold).exists():
+        spawned.kill()
+        spawned.communicate()
+        return None
+    return spawned
+
+
+def test_report_during_the_start(env: Env) -> list[str]:
+    """A report that lands mid-start leaves the lease busy.
+
+    Before the window opens the pane reads as gone, and after it the
+    pane reads idle: either state, posted, made the start's `opened`
+    refuse.
+    """
+    failures = []
+    for hold, release in (("hold_new_window", "release_new_window"),
+                          ("hold_launch", "release_launch")):
+        world = env.sibling(hold)
+        token = world.tmp / "reporter-token"
+        token.write_text(f"{TOKENS['reporter']}\n")
+        token.chmod(0o600)
+        reporter = world.tmp / "reporter.toml"
+        reporter.write_text(config_text(world.cfg, world.keeper_url,
+                                        str(token)))
+        spawned = held_spawn(world, hold)
+        if spawned is None:
+            failures.append(f"report mid-start ({hold}): the spawn never "
+                            "reached the hold")
+            continue
+        world.set_pane("tooling-5", PI_IDLE)
+        reported = world.run("report", extra={"LANE_CONFIG": str(reporter)})
+        if reported.returncode != 0:
+            failures.append(f"report mid-start ({hold}): the report failed: "
+                            f"{reported.stderr.strip()!r}")
+        row = lease_row(world, 1)
+        if row.get("state") != "busy":
+            failures.append(f"report mid-start ({hold}): the lease reads "
+                            f"{row.get('state')!r} rather than 'busy'")
+        (world.data / release).write_text("")
+        _, err = spawned.communicate(timeout=60)
+        if spawned.returncode != 0:
+            failures.append(f"report mid-start ({hold}): the spawn failed: "
+                            f"{err.strip()!r}")
+        row = lease_row(world, 1)
+        if row.get("state") != "busy" or not row.get("window_opened_at"):
+            failures.append(f"report mid-start ({hold}): the start did not "
+                            f"finish: {row!r}")
+        world.stop_keeper()
+    return failures
+
+
+def test_report_leaves_a_resumed_lane(env: Env) -> list[str]:
+    """A report that read a stopped lane leaves it alone once resumed.
+
+    The report reads the leases and then asks tmux about the window; a
+    resume in between opens a new one, and the report's `stopped` was
+    about the old.
+    """
+    failures = []
+    if env.spawn(1).returncode != 0:
+        return ["report across a resume: the spawn failed"]
+    stop_lane(env, 1)
+    token = env.tmp / "reporter-token"
+    token.write_text(f"{TOKENS['reporter']}\n")
+    token.chmod(0o600)
+    reporter = env.tmp / "reporter.toml"
+    reporter.write_text(config_text(env.cfg, env.keeper_url, str(token)))
+    (env.data / "hold_list_windows").write_text("")
+    report = subprocess.Popen(
+        [str(env.lane), "report"], stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True,
+        env=env.env({"LANE_CONFIG": str(reporter)}))
+    deadline = time.time() + 30
+    while time.time() < deadline and (env.data / "hold_list_windows").exists():
+        time.sleep(0.05)
+    resumed = env.run("resume", "1")
+    (env.data / "release_list_windows").write_text("")
+    _, err = report.communicate(timeout=60)
+    if resumed.returncode != 0:
+        return [f"report across a resume: the resume failed: "
+                f"{resumed.stderr.strip()!r}"]
+    if report.returncode != 0:
+        failures.append(f"report across a resume: the report failed: "
+                        f"{err.strip()!r}")
+    row = lease_row(env, 1)
+    if row.get("state") != "busy":
+        failures.append(f"report across a resume: the lease reads "
+                        f"{row.get('state')!r} rather than 'busy'")
+    return failures
+
+
+def test_start_failing_after_its_window(env: Env) -> list[str]:
+    """A start that fails after its window opened takes back all it made.
+
+    The lease goes, so the issue can be spawned again, and the window,
+    worktree and branch the start cut go with it.
+    """
+    failures = []
+    brief = brief_file(env)
+    spawned = held_spawn(env, "hold_launch", "--brief", str(brief))
+    if spawned is None:
+        return ["failed start: the spawn never reached the hold"]
+    brief.unlink()
+    (env.data / "release_launch").write_text("")
+    _, err = spawned.communicate(timeout=60)
+    if spawned.returncode == 0:
+        failures.append("failed start: the spawn reported success")
+    elif "brief" not in err:
+        failures.append(f"failed start: the failure names no brief: "
+                        f"{err.strip()!r}")
+    if keeper_now(env):
+        failures.append(f"failed start: a lease survived: {keeper_now(env)!r}")
+    if "tooling-5" in (env.sockets / "windows").read_text():
+        failures.append("failed start: the window was left open")
+    if (env.worktree_root / "tooling-5").exists():
+        failures.append("failed start: the worktree was left behind")
+    if branch_exists(env, lease_branch(5, 1)):
+        failures.append("failed start: the branch was left behind")
+    again = env.spawn(5)
+    if again.returncode != 0:
+        failures.append(f"failed start: the issue stayed leased: "
+                        f"{again.stderr.strip()!r}")
+    return failures
+
+
 def test_release_frees_an_incomplete_lease(env: Env) -> list[str]:
     """A release closes the window of an incomplete lease and frees the
     unit."""
@@ -8130,6 +8271,9 @@ CASES = [
     ("completed-start", test_completed_start_is_left_alone),
     ("completion-race", test_completion_between_the_lookup_and_the_stop),
     ("stop-before-completion", test_stop_before_the_completion),
+    ("report-during-the-start", test_report_during_the_start),
+    ("report-leaves-a-resumed-lane", test_report_leaves_a_resumed_lane),
+    ("start-failing-after-its-window", test_start_failing_after_its_window),
     ("release-frees-an-incomplete-lease", test_release_frees_an_incomplete_lease),
     ("renamed-window", test_renamed_window_lets_the_recovery_stop_the_lease),
     ("batch-after-the-recovery", test_batch_carries_on_after_the_recovery),
