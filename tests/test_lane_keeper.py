@@ -2457,7 +2457,9 @@ def test_slot_squares(world: World) -> list[str]:
 
 
 def test_full_pool_no_warning(world: World) -> list[str]:
-    """A full pool carries no warning, amber, or red class anywhere in its row."""
+    """A full pool's row draws what a half pool's row draws: the same
+    markup apart from the counts, and no rule paints its row or a slot
+    in it with anything but the accent."""
     failures = []
     world.keeper.settings = replace(
         world.settings,
@@ -2486,51 +2488,81 @@ def test_full_pool_no_warning(world: World) -> list[str]:
     if status != 200:
         return [f"full pool: GET / answered {status}"]
     now = now_of(page)
-    full_classes = None
-    half_classes = None
-    for line in now.split("<div class=\"pool\""):
+    rows = {}
+    for line in now.split('<div class="pool'):
         # Only the pool row itself: the quota rows and tables follow it.
         div_end = line.find("></div>")
         if div_end < 0:
             continue
         div = line[:div_end + 6]
-        if 'style=' in div and ('2 / 2' in div or '1 / 2' in div):
-            failures.append(f"pool row carries an inline style: {div!r}")
-        all_classes = set()
+        for name in ("full", "half"):
+            if f'<span class="name">{name}</span>' in div:
+                rows[name] = div
+    if set(rows) != {"full", "half"}:
+        return [f"full pool: could not find full and half rows: "
+                f"{sorted(rows)}"]
+    for name, div in rows.items():
+        if 'style=' in div:
+            failures.append(f"full pool: the {name} row carries an "
+                            f"inline style: {div!r}")
+    # With the names, counts and aria labels masked, what is left is the
+    # markup the two rows draw. It may differ only in the filled state:
+    # every square of the full row filled, one of the half row's.
+    def masked(div: str) -> str:
+        div = re.sub(r'aria-label="[^"]*"', '', div)
+        return re.sub(r'>([^<]+)<', '><', div)
+
+    full_row = masked(rows["full"])
+    half_row = masked(rows["half"])
+    bare = lambda m: m.replace('class="slot slot-filled"', 'class="slot"')
+    if bare(full_row) != bare(half_row):
+        failures.append(
+            f"full pool: the rows differ beyond the filled state: "
+            f"{full_row!r} vs {half_row!r}")
+    if full_row.count('class="slot slot-filled"') != 2:
+        failures.append(f"full pool: the full row is not fully filled: "
+                        f"{full_row!r}")
+    if half_row.count('class="slot slot-filled"') != 1:
+        failures.append(f"full pool: the half row is not half filled: "
+                        f"{half_row!r}")
+    # Every rule that selects the row or a slot in it draws only the
+    # accent, however the colour is spelled or in which property it sits.
+    accents = {"#2b5fd9", "#7ea6ff"}
+    # Words that shape a row or a slot without spelling a colour.
+    plain = {"inline", "block", "flex", "center", "solid", "dashed",
+             "dotted", "none", "transparent", "currentcolor", "inherit",
+             "initial", "unset", "revert", "important"}
+    row_classes = {"pool"}
+    for div in rows.values():
         for match in re.findall(r'class="([^"]+)"', div):
-            all_classes.update(match.split())
-        if '2 / 2' in div:
-            full_classes = all_classes
-        elif '1 / 2' in div:
-            half_classes = all_classes
-    if full_classes is None or half_classes is None:
-        failures.append("full pool: could not find full and half rows")
-        return failures
-    # A full pool must not add a class of its own for a rule to colour.
-    expected = {"name", "slots", "slot", "slot-filled", "muted"}
-    if full_classes != expected:
-        failures.append(f"full pool: unexpected classes {full_classes}")
-    if half_classes != expected:
-        failures.append(f"half pool: unexpected classes {half_classes}")
-    # A full pool's squares look like any other pool's: every colour a
-    # slot rule sets is the accent, light or dark.
-    accent = re.compile(r'#2b5fd9|#7ea6ff', re.I)
-    not_colour = re.compile(
-        r'(?<![\w#-])\d+(?:\.\d+)?(?:px|em|rem|%)?(?![\w-])'
-        r'|\b(?:solid|dashed|dotted|none)\b', re.I)
+            row_classes.update(match.split())
     style = page.split('<style>')[1].split('</style>')[0]
-    for sel, decls in re.findall(r'([^{}]*)\{([^{}]*)\}', style):
-        if 'slot' not in sel:
+    for sel, decls in re.findall(r'([^{}]+)\{([^{}]*)\}', style):
+        # A :has() clause may still match the row, so read past it; a
+        # class the rows never carry makes the rule inert and it is
+        # skipped.
+        while ":has(" in sel:
+            sel = re.sub(r":has\([^()]*\)", '', sel)
+        classes = set(re.findall(r'\.([\w-]+)', sel))
+        if not classes & {"pool", "slot", "slot-filled"}:
             continue
-        for prop, value in re.findall(r'([\w-]+)\s*:\s*([^;]+)', decls):
-            prop = prop.lower()
-            if not (prop.startswith(("background", "border", "outline"))
-                    or prop in ("color", "box-shadow", "fill", "stroke")):
-                continue
-            rest = not_colour.sub("", accent.sub("", value)).strip()
-            if rest:
-                failures.append(f"full pool: {sel.strip()} sets "
-                                f"{prop}: {value.strip()}")
+        if not classes <= row_classes:
+            continue
+        for _, value in re.findall(r'([\w-]+)\s*:\s*([^;]+)', decls):
+            value = value.lower()
+            bad = next((h for h in re.findall(r'#[0-9a-f]{3,8}', value)
+                        if h not in accents), None)
+            if bad is None and re.search(r'\brgba?\(|\bhsla?\(', value):
+                bad = "an rgb()/hsl() colour"
+            words = set(re.findall(
+                r'[a-z]{2,}',
+                re.sub(r'#[0-9a-f]{3,8}|[\d.]+[a-z%]*', ' ', value)))
+            if bad is None and words - plain:
+                bad = sorted(words - plain)[0]
+            if bad:
+                failures.append(
+                    f"full pool: {sel.strip()} draws {bad} on the row "
+                    f"or a slot: {{{value.strip()}}}")
     return failures
 
 
