@@ -1,0 +1,8 @@
+# The clarify-prose skill, its checker, and the protected class both skills
+# read. The `when` names the skill files, the fixtures and both scripts, so a
+# change to any of them runs the suite.
+
+[[gates]]
+name = "clarify-prose tests"
+when = '^(skills/clarify-prose/SKILL\.md|skills/clarify-prose/find_unclear\.py|skills/clarify-prose/references/checks\.md|skills/clarify-prose/references/protected\.toml|skills/condense-prose/find_prose\.py|skills/condense-prose/SKILL\.md|tests/fixtures/clarify-prose/[^/]+|tests/test_clarify_prose\.py|tests/mutation_clarify_prose_protection\.sh)$'
+run = "python3 tests/test_clarify_prose.py"

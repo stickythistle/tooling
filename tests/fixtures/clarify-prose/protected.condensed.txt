@@ -1,0 +1,4 @@
+
+# The verdict of a lane
+
+The gate of that lane runs every test that the pull request touched, and it reports the last line of the output of the run as the verdict that the reviewer reads before the lane moves on.

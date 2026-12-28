@@ -28,6 +28,18 @@ prose, and the finder treats it as such: an `oversize` flag on a skill file
 is a question about whether a rule can lose its example, not an instruction
 to shorten it.
 
+**A check-required addition cannot be cut, in any file.** `clarify-prose`
+runs after this one and rewrites the sentences a check required, so the
+words a check asked for are still there when this pass reads the diff.
+
+A sentence that matches one of those shapes stays, and its words are set
+aside from the size limit: a clarification that was cut was no
+clarification.
+
+The classes it adds and the shape each one has are in
+`skills/clarify-prose/references/protected.toml`. That file is the only list
+of them, and both skills read it.
+
 **If a flagged block has none of those to remove, it stays, and you report it
 as kept.** Say which block and why you kept it. A block you left alone
 because it was protected is a result; a block you left alone because you ran

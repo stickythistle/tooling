@@ -11,10 +11,12 @@ import argparse
 import ast
 import io
 import json
+import math
 import re
 import subprocess
 import sys
 import tokenize
+import tomllib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
@@ -103,6 +105,46 @@ WORD = re.compile(r"[A-Za-z][A-Za-z0-9_]+")
 # finding.
 SKILL_FILE = re.compile(r"(^|/)skills/[^/]+/SKILL\.md$")
 
+# The additions a check requires. One file, shared with clarify-prose: a
+# second copy of the list would drift, and the drift would show as a
+# clarification this finder reports as a cut.
+PROTECTED = (
+    Path(__file__).resolve().parent.parent
+    / "clarify-prose"
+    / "references"
+    / "protected.toml"
+)
+
+
+def protected_doc() -> dict:
+    """The file both skills read. Without it, the finder protects nothing."""
+    try:
+        with PROTECTED.open("rb") as fh:
+            return tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+PROTECTED_DOC = protected_doc()
+# The classes of addition a check requires, by class id.
+CLASSES = {
+    entry["id"]: entry
+    for entry in PROTECTED_DOC.get("class", [])
+    if entry.get("id") and entry.get("shape")
+}
+# The most a clarification may grow a block. It bounds what a shape can
+# excuse: a block may not excuse more than this share of its own words.
+CEILING = float(PROTECTED_DOC.get("ceiling") or 0)
+
+# A sentence ends at a full stop, a question mark or an exclamation mark. A
+# full stop after an initial or a name ("U.S.", "e.g.") leaves the sentence
+# open.
+SENTENCE_END = re.compile(r"[.!?]+[\"')\]]*\s+")
+NOT_A_SENTENCE_END = re.compile(
+    r"(?:[A-Za-z]|[A-Za-z]\.[A-Za-z](?:\.[A-Za-z])?|e\.g|i\.e|etc|vs|cf|fig|no)$",
+    re.IGNORECASE,
+)
+
 # A test file's prose states the case: what it sets up and the response
 # shape it pins. Cutting it to 40 words cuts the fact the test exists for.
 # Every other finding still applies there.
@@ -133,6 +175,8 @@ class Block:
     # read, so they travel with the block, but they are not findings
     # themselves and a count of findings ignores them.
     context: list[str] = field(default_factory=list)
+    # The words a check required, which a condense pass must not cut.
+    protected: int = 0
     # The block's lines as they contribute to its text: `(line, text)` for
     # each one, with the comment marker already stripped. Under `--diff`
     # the added lines of a block decide whether it is oversize, so the
@@ -169,6 +213,71 @@ class Block:
 
 def run(cmd: list[str]) -> str:
     return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+
+
+def joined(parts: list[tuple[int, str]]) -> tuple[str, list[int]]:
+    """A block's lines as one string, with the line each character came from."""
+    chunks: list[str] = []
+    owner: list[int] = []
+    for line, text in parts:
+        if chunks:
+            chunks.append(" ")
+            owner.append(line)
+        chunks.append(text)
+        owner.extend([line] * len(text))
+    return "".join(chunks), owner
+
+
+def sentence_spans(text: str) -> list[tuple[int, int]]:
+    """The spans of the sentences in a text."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for match in SENTENCE_END.finditer(text):
+        if NOT_A_SENTENCE_END.search(text[start : match.start()].rstrip()):
+            continue
+        spans.append((start, match.end()))
+        start = match.end()
+    if text[start:].strip():
+        spans.append((start, len(text)))
+    return spans
+
+
+def protected_sentences(
+    parts: list[tuple[int, str]], added: set[int] | None
+) -> int:
+    """The words of the sentences a check required.
+
+    A sentence a check required is recognised by its shape: the classes live
+    in the file clarify-prose reads. The count is of the words on the lines a
+    diff added.
+    """
+    if not CLASSES or not parts:
+        return 0
+    text, owner = joined(parts)
+    count = 0
+    for start, end in sentence_spans(text):
+        sentence = text[start:end].strip()
+        if not sentence:
+            continue
+        if not any(re.search(cls["shape"], sentence) for cls in CLASSES.values()):
+            continue
+        for word in re.finditer(r"\S+", sentence):
+            if added is not None and owner[start + word.start()] not in added:
+                continue
+            count += 1
+    return count
+
+
+def exempt_words(protected: int, total: int) -> int:
+    """The words a check required that the size limit sets aside.
+
+    A clarification may grow a block by at most the ceiling, so the words it
+    adds may not be more than that share of the block.
+    """
+    if protected <= 0:
+        return 0
+    allowed = math.ceil(CEILING * max(total, 0))
+    return min(protected, allowed)
 
 
 def changed_lines(
@@ -532,6 +641,11 @@ def collect(
         for block in found:
             if in_skill:
                 block.context.append("skill-file")
+            # The words a check required are set aside from the size limit.
+            block.protected = protected_sentences(
+                block.parts,
+                added.get(block.path, set()) if added is not None else None,
+            )
             # A table's length comes from its row count, so no table is
             # oversize. The per-row checks below still apply to it.
             if (block.kind != "table" and not in_test
@@ -543,7 +657,7 @@ def collect(
                 size = block.words
                 if added is not None:
                     size = block.added_words(added.get(block.path, set()))
-                if size > min_words:
+                if size - exempt_words(block.protected, size) > min_words:
                     block.findings.append("oversize")
             if PROVENANCE.search(block.text):
                 block.findings.append("provenance")

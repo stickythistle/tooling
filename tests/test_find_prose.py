@@ -1259,6 +1259,25 @@ def case_tests_like_path_is_still_oversize(failures: list[str]) -> None:
                  f"findings={[(b['path'], b['findings']) for b in blocks]}")
 
 
+def case_protected_addition_is_not_cut(failures: list[str]) -> None:
+    """A sentence a check required is never reported for being long.
+
+    The protected fixture's block is over the limit only because of the
+    addition `clarify-prose` made. A finder that skips the protected class
+    reports it as oversize, and a condense pass cuts it.
+    """
+    fixture = (REPO_ROOT / "tests" / "fixtures" / "clarify-prose"
+               / "protected.clarified.md")
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        (cwd / "protected.md").write_text(fixture.read_text())
+        proc = run_find_prose("protected.md", cwd=cwd)
+        blocks = blocks_for(proc)
+        if blocks:
+            fail(failures, "protected: the finder reports a sentence a check required",
+                 f"{[(b['path'], b['findings']) for b in blocks]}")
+
+
 def main() -> int:
     failures: list[str] = []
     case_rust_extension_in_prose_set(failures)
@@ -1298,6 +1317,7 @@ def main() -> int:
     case_bin_script_docstring_is_still_oversize(failures)
     case_test_file_negative_space_is_still_flagged(failures)
     case_tests_like_path_is_still_oversize(failures)
+    case_protected_addition_is_not_cut(failures)
 
     if failures:
         print("FAIL", file=sys.stderr)
