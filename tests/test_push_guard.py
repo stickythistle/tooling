@@ -68,14 +68,17 @@ def env_with_identity(extra=None):
     return {k: v for k, v in e.items() if v is not None}
 
 
-def init_repo(parent):
+def init_repo(parent, object_format=None):
     """Make a fresh non-bare repo with one base commit. Returns the repo
     path."""
     repo = parent / "repo"
     if repo.exists():
         shutil.rmtree(repo)
     repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
+    args = ["init", "-q", "-b", "main"]
+    if object_format:
+        args += ["--object-format", object_format]
+    git(repo, *args)
     git(repo, "config", "user.email", "t@t")
     git(repo, "config", "user.name", "t")
     (repo / "base.txt").write_text("base\n")
@@ -88,14 +91,17 @@ def head_of(repo):
     return git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-def setup_remote(repo):
+def setup_remote(repo, object_format=None):
     """Create a bare remote, wire it up, push main, and populate
     refs/remotes/origin/main. Returns the bare repo path."""
     remote = repo.parent / "remote.git"
     if remote.exists():
         shutil.rmtree(remote)
     remote.mkdir()
-    git(remote, "init", "-q", "--bare", "-b", "main")
+    args = ["init", "-q", "--bare", "-b", "main"]
+    if object_format:
+        args += ["--object-format", object_format]
+    git(remote, *args)
     git(repo, "remote", "add", "origin", str(remote))
     git(repo, "push", "-q", "origin", "main:main")
     git(repo, "update-ref",
@@ -648,6 +654,56 @@ def case_harmless_pushes_pass(failures):
         stdin_text = line_new + line_del + line_main
         r = run_guard(stdin_text, cwd=repo)
         assert_rc("harmless pushes exit", 0, r, failures)
+
+
+def case_sha256_branch_deletion_passes(failures):
+    """Deleting a remote branch in a SHA-256 repository passes: the local
+    sha is the all-zeros id, 64 long, and a guard that only knows 40
+    zeros scans the deletion as a push and refuses it."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        repo = init_repo(tmp, object_format="sha256")
+        setup_remote(repo, object_format="sha256")
+
+        git(repo, "checkout", "-q", "-b", "feat")
+        (repo / "feat.txt").write_text("feat\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "feat on top")
+        pushed_sha = head_of(repo)
+        git(repo, "push", "-q", "origin", "feat")
+        git(repo, "update-ref", "refs/remotes/origin/feat", pushed_sha)
+
+        # The deletion line git sends: local sha all zeros.
+        line = push_line("refs/heads/feat", "0" * 64,
+                         "refs/heads/feat", pushed_sha)
+        r = run_guard(line, cwd=repo)
+
+        assert_rc("sha256 deletion passes", 0, r, failures)
+
+
+def case_sha256_first_push_takes_new_branch_path(failures):
+    """A first push of a new branch in a SHA-256 repository takes the
+    new-branch path: the remote sha is the all-zeros id, 64 long, so
+    there is nothing to compare against and the guard passes quietly.
+    Matching only the 40-zero id leaves the remote sha unknown."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        repo = init_repo(tmp, object_format="sha256")
+        setup_remote(repo, object_format="sha256")
+
+        git(repo, "checkout", "-q", "-b", "fresh")
+        (repo / "fresh.txt").write_text("fresh\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "fresh work")
+        fresh_sha = head_of(repo)
+
+        line = push_line("refs/heads/fresh", fresh_sha,
+                         "refs/heads/fresh", "0" * 64)
+        r = run_guard(line, cwd=repo)
+
+        assert_rc("sha256 new branch passes", 0, r, failures)
+        assert_not_in("sha256 new branch warns of nothing",
+                      "not found locally", r.stderr, failures)
 
 
 def case_head_as_source_refused(failures):
@@ -1931,6 +1987,10 @@ def main():
     case_file_added_twice_on_main_not_flagged(failures)
     case_deleted_path_with_space_refused_whole(failures)
     case_harmless_pushes_pass(failures)
+    # The same two shapes in a SHA-256 repository, whose zero id is 64
+    # zeros long.
+    case_sha256_branch_deletion_passes(failures)
+    case_sha256_first_push_takes_new_branch_path(failures)
     case_head_as_source_refused(failures)
     case_sha_as_source_refused(failures)
     case_end_to_end_push_refused(failures)

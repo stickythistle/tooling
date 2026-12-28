@@ -58,7 +58,11 @@ else
 	note "no local tracking ref for $BASE; skipping the shape checks"
 fi
 
-ZERO=0000000000000000000000000000000000000000
+# A ref git creates or deletes carries the all-zeros id; its length
+# follows the repository's object format (40 in SHA-1, 64 in SHA-256).
+is_zero_sha() {
+	[ -n "$1" ] && [ -z "${1//0/}" ]
+}
 FAIL=0
 ANY_REF=0
 
@@ -231,7 +235,7 @@ scan_commits_for_secrets() {
 		return 1
 	fi
 
-	if [ "$remote_sha" = "$ZERO" ]; then
+	if is_zero_sha "$remote_sha"; then
 		log_opts="$resolved --not --remotes=$REMOTE"
 	elif git rev-parse --verify --quiet "$remote_sha^{commit}" >/dev/null; then
 		log_opts="$remote_sha..$resolved"
@@ -277,7 +281,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 	ANY_REF=1
 
 	# Skip ref deletions: local sha is all zeros.
-	if [ "$local_sha" = "$ZERO" ]; then
+	if is_zero_sha "$local_sha"; then
 		continue
 	fi
 
@@ -368,7 +372,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 
 	# The checks below compare against the branch's previous push, so a
 	# new branch has nothing to compare against.
-	if [ "$remote_sha" = "$ZERO" ]; then
+	if is_zero_sha "$remote_sha"; then
 		continue
 	fi
 
