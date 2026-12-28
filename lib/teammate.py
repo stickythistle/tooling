@@ -819,6 +819,38 @@ def check(args) -> int:
                 + ", ".join(f"{c['path']}:{c.get('line', '?')}" for c in comments))
         return 0
 
+    # A comment-free repository: the review goes back to the caller, off
+    # the pull request. Findings still refuse the check, holding the PR
+    # in draft until they are answered.
+    if binding.comment_free_repo(args.repo):
+        print(json.dumps({"body": body, "comments": comments}, indent=2))
+        record_run({
+            "repo": args.repo,
+            "pr": args.pr,
+            "head_sha": args.head,
+            "id": f"teammate-{args.head[:12]}",
+            "kind": "teammate_run",
+            "author": "",
+            "created_at": now_iso(),
+            "html_url": "",
+            "body": "",
+            "defect_class": "",
+            "loop_stage": "teammate",
+            "model": teammate.model,
+            "backend": teammate.backend,
+            "implementer_model": args.implementer_model,
+            "reviewer_model": binding.owner_model,
+            "findings": len(findings),
+            "posted": 0,
+        })
+        print(f"teammate: {args.repo} is comment-free; the review is above "
+              f"and nothing was posted at {args.head[:7]}")
+        if located:
+            raise Refusal(
+                f"the teammate raised {plural(len(located), 'finding')} to answer: "
+                + ", ".join(f"{c['path']}:{c.get('line', '?')}" for c in comments))
+        return 0
+
     review = post_review(args.repo, args.pr, args.head, body, comments)
     record_run({
         "repo": args.repo,

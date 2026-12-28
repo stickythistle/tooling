@@ -19,6 +19,18 @@
 logins = ["example-lane"]
 identity = { name = "example-lane", email = "lane@example.invalid" }
 
+# A repository held to its own implementer logins: the list replaces
+# [implementer] logins there, so a public repository can show one
+# implementer account.
+[implementer.logins_by_repo]
+"example-org/public-repo" = ["example-human"]
+
+# The repositories where no tool posts to a pull request: the PR itself
+# (title, body, commits) and the owner's approval are all that appear on
+# it, and everything a tool would post stays local.
+[policy]
+comment_free = ["example-org/public-repo"]
+
 # A repository whose commits must carry another identity. A repository that
 # asks for a DCO sign-off needs the sign-off to match the author, so the
 # human who signs it is named here.

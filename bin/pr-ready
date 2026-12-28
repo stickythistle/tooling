@@ -105,6 +105,37 @@ SRC=$(cd "${WORKTREE:-$PWD}" && git rev-parse --show-toplevel)
 # the same way. Standing anywhere else silently asks about another repository.
 cd "$SRC"
 
+# The repository this PR lives in, and whether it is comment-free: one
+# where no tool posts to a PR. A repository or binding this cannot read
+# refuses: the policy is unknown.
+if ! REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner); then
+	echo "pr-ready: could not tell which repository this pull request is in" >&2
+	exit 1
+fi
+if [ -z "$REPO" ]; then
+	echo "pr-ready: gh named no repository for this pull request" >&2
+	exit 1
+fi
+repo_is_comment_free() { # -> 0 comment-free, 1 ordinary, 2 unreadable
+	local COMMENT_FREE IMPLEMENTER_LOGINS LANE_GIT_NAME LANE_GIT_EMAIL bindings
+	if ! bindings=$(python3 "$LIB/roles.py" shell "$REPO"); then
+		echo "pr-ready: the role binding for $REPO could not be read" >&2
+		return 2
+	fi
+	eval "$bindings"
+	# The logins travel out; the rest of the binding stays local.
+	PR_READY_IMPLEMENTER_LOGINS=$IMPLEMENTER_LOGINS
+	[[ "${COMMENT_FREE:-}" == true ]] && return 0
+	return 1
+}
+COMMENT_FREE=0
+if repo_is_comment_free; then
+	COMMENT_FREE=1
+else
+	rc=$?
+	[ "$rc" -eq 1 ] || exit 1
+fi
+
 FAILED=()
 NEVER_STARTED=()
 refuse() { FAILED+=("$1"); }
@@ -396,10 +427,6 @@ fi
 # everything else is green: the model it spends is the operator's.
 if [ "$TEAMMATE" -eq 1 ]; then
 	echo "==> teammate check" >&2
-	REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner) || {
-		refuse "could not tell which repository this pull request is in"
-		report
-	}
 	TEAM_ERR=$(mktemp -t pr-ready-teammate-err-XXXXXX)
 	TEAM_ARGS=(check --repo "$REPO" --pr "$PR" --worktree "$SRC"
 		--head "$HEAD_OID" --base "$BASE_REF"
@@ -429,6 +456,24 @@ if [ "$CHECK" -eq 1 ]; then
 	exit 0
 fi
 
+# The login this run would act as has to be one of the repository's
+# implementers: a lane's window missing its gh config directory would
+# otherwise promote the PR as the general login. Logins are
+# case-insensitive on GitHub, so compare case-folded.
+if ! login=$(gh api user --jq .login); then
+	echo "pr-ready: could not read the gh login" >&2
+	exit 1
+fi
+login_ok=0
+for bound in $PR_READY_IMPLEMENTER_LOGINS; do
+	[ "$(printf '%s' "$bound" | tr '[:upper:]' '[:lower:]')" = \
+		"$(printf '%s' "$login" | tr '[:upper:]' '[:lower:]')" ] && login_ok=1
+done
+if [ "$login_ok" -ne 1 ]; then
+	echo "pr-ready: $login is not an implementer for $REPO; the role binding names '$PR_READY_IMPLEMENTER_LOGINS' there" >&2
+	exit 1
+fi
+
 [ "$IS_DRAFT" = "true" ] || exit 0
 
 # Part of promoting, so it sits below the test for whether promoting is what
@@ -439,7 +484,15 @@ fi
 # sha, and which CI checks did not produce evidence. --no-verify means the
 # annotation must say no local gates ran, because none did.
 if [ ${#NEVER_STARTED[@]} -gt 0 ]; then
-	ANNOTATION=$(mktemp -t pr-ready-annotate-XXXXXX)
+	if [ "$COMMENT_FREE" -eq 1 ]; then
+		# A comment-free repository: the annotation stays off the PR, in
+		# the run directory, and the path tells the caller where it is.
+		RUN_DIR="${AGENT_STATE_DIR:-$HOME/.local/state/agent-tools}/pr-ready"
+		mkdir -p "$RUN_DIR"
+		ANNOTATION="$RUN_DIR/pr-$PR-annotation.md"
+	else
+		ANNOTATION=$(mktemp -t pr-ready-annotate-XXXXXX)
+	fi
 	{
 		echo "pr-ready promoted this PR. The following CI check(s) reported"
 		echo "zero steps and no log -- the runner did not produce evidence"
@@ -453,8 +506,12 @@ if [ ${#NEVER_STARTED[@]} -gt 0 ]; then
 			echo "Local gates run: none (--no-verify was passed)."
 		fi
 	} >"$ANNOTATION"
-	gh pr comment "$PR" --body-file "$ANNOTATION" >&2
-	rm -f "$ANNOTATION"
+	if [ "$COMMENT_FREE" -eq 1 ]; then
+		echo "$ANNOTATION"
+	else
+		gh pr comment "$PR" --body-file "$ANNOTATION" >&2
+		rm -f "$ANNOTATION"
+	fi
 fi
 
 gh pr ready "$PR"

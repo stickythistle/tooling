@@ -174,22 +174,45 @@ fi
 echo "$$" >"$RUNNING"
 trap 'rm -f "$RUNNING"' EXIT
 
+# The repository's binding: who may implement, and whether it is
+# comment-free. Read before any write; a binding this cannot read
+# refuses the round.
+COMMENT_FREE_REPO=0
+if ! comment_free_bindings=$(roles_bindings "$REPO"); then
+	echo "agent-fix-pr: the role binding for $REPO could not be read" >&2
+	exit 2
+fi
+# The eval sets the binding's variables for the whole script: the
+# comment-free flag and the repository's implementer logins are read
+# below.
+eval "$comment_free_bindings"
+[[ "${COMMENT_FREE:-}" == true ]] && COMMENT_FREE_REPO=1
+
+
 pr_json=$(gh pr view "$PR" --repo "$REPO" --json headRefName,headRefOid,body,state)
 HEAD_BRANCH=$(jq -r .headRefName <<<"$pr_json")
 PR_HEAD=$(jq -r .headRefOid <<<"$pr_json")
 [[ $(jq -r .state <<<"$pr_json") == OPEN ]] || { echo "PR #$PR is not open" >&2; exit 2; }
 
-# The owner reviews; an implementer must be another account. Read before
-# any write: a round must never post without knowing who it posts as.
-# Logins are case-insensitive on GitHub, so compare case-folded.
+# The login this round would act as has to be one of the repository's
+# implementers; the owner reviews. Logins are case-insensitive on GitHub,
+# so compare case-folded.
 owner_fold() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
 OWNER_SEGMENT=${REPO%%/*}
 if ! login=$(gh api user --jq .login 2>&1); then
 	echo "agent-fix-pr: could not read the gh login: ${login:-no output}" >&2
 	exit 2
 fi
-if [[ $(owner_fold "$login") == "$(owner_fold "$OWNER_SEGMENT")" ]]; then
-	echo "agent-fix-pr: $login owns $REPO; the owner reviews, an implementer must be another account" >&2
+login_ok=0
+for bound in $IMPLEMENTER_LOGINS; do
+	[[ $(owner_fold "$bound") == $(owner_fold "$login") ]] && login_ok=1
+done
+if [[ $login_ok -ne 1 ]]; then
+	if [[ $(owner_fold "$login") == $(owner_fold "$OWNER_SEGMENT") ]]; then
+		echo "agent-fix-pr: $login owns $REPO; the owner reviews, an implementer must be another account" >&2
+	else
+		echo "agent-fix-pr: $login is not an implementer for $REPO; the role binding names '${IMPLEMENTER_LOGINS}' there" >&2
+	fi
 	exit 2
 fi
 
@@ -452,7 +475,9 @@ $(loop_marker answer)" >/dev/null &&
 replied=0
 known_ids=${KNOWN_IDS:-["review"]}
 body_bodies=()
-if [[ ("$pushed" == true || "$verdict" == answered) && -s "$REPLIES" ]]; then
+if [[ $COMMENT_FREE_REPO -eq 1 && -s "$REPLIES" ]]; then
+	echo "$REPO is comment-free: the lane's replies stay in $REPLIES and nothing is posted" >&2
+elif [[ ("$pushed" == true || "$verdict" == answered) && -s "$REPLIES" ]]; then
 	while IFS= read -r entry; do
 		id=$(jq -r '.comment_id // empty | tostring' <<<"$entry" 2>/dev/null || true)
 		body=$(jq -r '.body // empty | strings' <<<"$entry" 2>/dev/null || true)
@@ -499,7 +524,16 @@ fi
 
 handover=""
 [[ -n "$WORK" && -s "$WORK/HANDOVER.md" ]] && handover=$(cat "$WORK/HANDOVER.md")
-gh pr comment "$PR" --repo "$REPO" --body "$(cat <<EOF
+if [[ $COMMENT_FREE_REPO -eq 1 ]]; then
+	# The round's summary stays out of the PR: the ledger line below and
+	# this log carry it.
+	cat >&2 <<EOF
+Review round $ROUND${RESUME_TAG:+ (resumed)} (review $REVIEW): **$verdict**, ${START:0:7} → ${END:0:7}, gate $gate.
+
+${handover:-No handover was written.}
+EOF
+else
+	gh pr comment "$PR" --repo "$REPO" --body "$(cat <<EOF
 Review round $ROUND${RESUME_TAG:+ (resumed)} (review $REVIEW): **$verdict**, ${START:0:7} → ${END:0:7}, gate $gate.
 
 ${handover:-No handover was written.}
@@ -507,6 +541,7 @@ ${handover:-No handover was written.}
 $(loop_marker status)
 EOF
 )" >/dev/null || echo "could not comment on PR #$PR" >&2
+fi
 
 # Coalesced for a single append.
 jq -cn --argjson round "$ROUND" --arg review "$REVIEW" --arg start "$START" --arg end "$END" \

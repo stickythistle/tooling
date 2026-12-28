@@ -20,6 +20,9 @@ Three contracts are pinned here:
 - `gh_as implementer api` is for the repository its endpoint names. `gh api`
   takes no `-R`, so the path is the only thing that says which repository
   the call acts on.
+- A repository the binding holds to its own logins allows only them, and
+  a comment-free repository refuses every posting call: the PR and the
+  owner's approval are all that appear on it.
 
 Run directly: `python3 tests/test_credential_free_lanes.py`.
 """
@@ -187,7 +190,7 @@ def test_gh_as_does_not_put_the_token_on_the_command_line():
         tmp = Path(t)
         gh = tmp / "gh"
         # A gh stub that reports its own argv.
-        gh.write_text(textwrap.dedent("""\
+        (tmp / "gh").write_text(textwrap.dedent("""\
             #!/usr/bin/env bash
             if [[ "$1" == "api" && "$2" == "user" ]]; then
                 echo "${STUB_LOGIN:-implementer-login}"
@@ -287,6 +290,505 @@ def test_gh_as_refuses_when_no_implementer_login_is_configured():
             f"gh_as ran with no implementer login configured: "
             f"stdout={result.stdout!r} stderr={result.stderr!r}")
         assert "implementer login" in result.stderr, result.stderr
+
+
+def test_gh_as_keeps_the_callers_gh_config_dir_when_the_role_has_none():
+    # With no credentials named for the role, the call runs with the
+    # caller's GH_CONFIG_DIR -- the one a lane's window sets. An empty
+    # value would read as unset, and the call would act as the ambient
+    # login the check never saw.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        seen = tmp / "seen"
+        env = gh_env(tmp)
+        # gh_env wrote the suite's stub; this case needs one that records
+        # the config directory it was handed.
+        (tmp / "gh").write_text(textwrap.dedent("""\
+            #!/usr/bin/env bash
+            if [[ "$1" == "api" && "$2" == "user" ]]; then
+                echo "${STUB_LOGIN:-implementer-login}"
+                echo "config_dir=${GH_CONFIG_DIR:-<unset>}" >> "$SEEN"
+                exit 0
+            fi
+            if [[ "$1" == "repo" && "$2" == "view" ]]; then
+                echo "${STUB_REPO-example-org/tooling}"
+                exit 0
+            fi
+            echo "config_dir=${GH_CONFIG_DIR:-<unset>}" >> "$SEEN"
+            echo "ran"
+            """))
+        (tmp / "gh").chmod(0o755)
+        env["PATH"] = f"{tmp}:{os.environ.get('PATH', '')}"
+        env["SEEN"] = str(seen)
+        env["GH_CONFIG_DIR"] = str(tmp / "the-lanes-dir")
+        env.pop("GH_IMPLEMENTER_CONFIG_DIR", None)
+        env.pop("GH_IMPLEMENTER_TOKEN", None)
+        result = bash("gh_as implementer api orgs", env=env)
+        assert result.returncode == 0, (
+            f"gh_as refused a call under the caller's config dir: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+        lines = seen.read_text().splitlines()
+        wanted = f"config_dir={tmp / 'the-lanes-dir'}"
+        assert len(lines) == 2 and lines[0] == wanted and lines[1] == wanted, (
+            f"the login call and the real call saw different config "
+            f"directories: {lines}")
+
+
+def test_gh_as_refuses_an_api_post_with_fields_and_no_method():
+    # gh sends POST when fields are given, so a comment-free repository
+    # refuses the call with no -X on it.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        result = bash(
+            "gh_as implementer api "
+            "repos/example-org/tooling/issues/5/comments "
+            "-f body=hello", env=env)
+        assert result.returncode != 0, (
+            f"gh_as posted with fields and no method: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+        assert "comment_free" in result.stderr, result.stderr
+
+
+def test_gh_as_refuses_an_api_post_whose_flags_come_first():
+    # A flag's value before the endpoint is a value, not the endpoint.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        for call in (
+                "api -H 'Accept: application/vnd.github+json' -X POST "
+                "repos/example-org/tooling/issues/5/comments",
+                "api --jq .id -X POST "
+                "repos/example-org/tooling/pulls/5/comments/9/replies"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as posted ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+            assert "comment_free" in result.stderr, result.stderr
+
+
+def test_gh_as_refuses_a_graphql_mutation_in_a_comment_free_repository():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        result = bash(
+            "gh_as implementer api graphql "
+            "-f 'query=mutation { addComment(input: {}) { body } }' "
+            "-f owner=example-org -f name=tooling", env=env)
+        assert result.returncode != 0, (
+            f"gh_as ran a graphql mutation: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+        assert "graphql" in result.stderr, result.stderr
+        # A query is refused too: graphql always sends a query field, so
+        # the allowlist -- a GET with no fields -- never covers it.
+        result = bash(
+            "gh_as implementer api graphql "
+            "-f 'query=query { viewer { login } }' "
+            "-f owner=example-org -f name=tooling", env=env)
+        assert result.returncode != 0, (
+            f"gh_as ran a graphql query: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def test_gh_as_refuses_an_api_post_with_a_query_string_or_trailing_slash():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        for call in (
+                "api -X POST 'repos/example-org/tooling/issues/5/comments"
+                "?per_page=1' -f body=hello",
+                "api -X PUT repos/example-org/tooling/pulls/5/comments/9/"
+                "replies/"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as posted ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def test_gh_as_refuses_a_lowercase_post_method():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        result = bash(
+            "gh_as implementer api -X post "
+            "repos/example-org/tooling/issues/5/comments -f body=hello",
+            env=env)
+        assert result.returncode != 0, (
+            f"gh_as posted a lowercase method: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def test_gh_as_refuses_a_close_or_reopen_with_a_comment():
+    # `pr close`, `pr reopen` and `issue close` post a comment when they
+    # are given one; without one they only change the state.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        for call in ("pr close 5 -c 'done'",
+                     "pr reopen 5 --comment 'back'",
+                     "issue close 7 --comment 'done'"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as closed with a comment ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+            assert "comment_free" in result.stderr, result.stderr
+        result = bash("gh_as implementer pr close 5", env=env)
+        assert result.returncode != 0, (
+            f"gh_as closed without a comment: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def comment_free_env(tmp: Path, **extra) -> dict:
+    """A gh environment whose repository is comment-free."""
+    env = gh_env(tmp, **extra)
+    env["ROLES_CONFIG"] = str(roles_file(
+        tmp / "roles.toml", logins=("implementer-login",),
+        comment_free=("example-org/tooling",)))
+    return env
+
+
+def test_gh_as_allows_the_reads_and_pr_writes_in_a_comment_free_repository():
+    # The allowlist: the reads the tools make there, and the pull
+    # request's own writes. Everything else is refused, so the whole
+    # allowed set is pinned at once.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        for call in (
+                "pr view 5", "pr list", "pr diff 5", "pr checks 5",
+                "pr status", "issue view 6", "issue list", "repo view",
+                "run view 2001", "run list",
+                "pr create --title x --body-file /dev/null",
+                "pr edit 5 --title x", "pr ready 5",
+                "api user",
+                "api repos/example-org/tooling/pulls/5",
+                "pr -R example-org/tooling view 5",
+                "pr --repo=example-org/tooling list"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode == 0, (
+                f"gh_as refused an allowed call ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def test_gh_as_refuses_a_flag_before_the_subcommand():
+    # The subcommand is found after gh's flags, so a -R before it
+    # leaves a comment or a review in plain sight.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        for call in (
+                "pr -R example-org/tooling comment 1 -b x",
+                "pr --repo=example-org/tooling review 1 --approve",
+                "issue -R example-org/tooling comment 1 -b x",
+                "pr -b x -R example-org/tooling comment 1"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as posted behind a flag ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+            assert "comment_free" in result.stderr, result.stderr
+
+
+def test_gh_as_refuses_any_flag_before_the_subcommand_but_repo():
+    # gh takes the next argument as the value of a flag with no table
+    # at the `pr`/`issue` level, so before the subcommand the repo
+    # flags alone are allowed, in every spelling.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        for call in (
+                "pr -F view comment 1",
+                "pr --body-file view comment 1",
+                "issue -F view comment 1",
+                "issue --body-file view comment 1",
+                "pr -b x view 5",
+                "issue -t x list"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as ran a call behind an unknown flag ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+            assert "comment_free" in result.stderr, result.stderr
+        for call in (
+                "pr -R example-org/tooling view 5",
+                "pr --repo example-org/tooling view 5",
+                "pr --repo=example-org/tooling view 5",
+                "pr -Rexample-org/tooling view 5",
+                "issue -R example-org/tooling list"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode == 0, (
+                f"gh_as refused a repo flag before the subcommand "
+                f"({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def test_gh_as_refuses_the_api_flag_forms_the_scan_once_misread():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        for call in (
+                "api -p corsair -X POST "
+                "repos/example-org/tooling/issues/5/comments -f body=x",
+                "api --preview corsair -X POST "
+                "repos/example-org/tooling/issues/5/comments -f body=x",
+                "api -if body=x "
+                "repos/example-org/tooling/issues/5/comments",
+                "api -iX POST repos/example-org/tooling/issues/5/comments",
+                "api -X=post repos/example-org/tooling/issues/5/comments"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as posted through a misread flag ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+            assert "comment_free" in result.stderr, result.stderr
+        # A preview flag's value is skipped, so the endpoint after it is
+        # the one read: the call is checked against the repository it
+        # names, not the working directory's.
+        result = bash(
+            "gh_as implementer api --preview corsair -X POST "
+            "repos/example-org/tooling/issues/5/comments",
+            env=comment_free_env(tmp, STUB_REPO="example-org/other"))
+        assert result.returncode != 0, (
+            f"gh_as read a preview value as the endpoint: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+        assert "comment_free" in result.stderr, result.stderr
+
+
+def test_gh_as_refuses_every_graphql_form():
+    # graphql always sends a query field, so no graphql call is a GET
+    # with no fields: the leading slash, a file, a leading comment and
+    # a multi-operation document are all refused the same way.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        for call in (
+                "api /graphql -f query='{ viewer { login } }'",
+                "api graphql -F 'query=@query.graphql'",
+                "api graphql -f 'query=# a comment\nmutation { addComment }'",
+                "api graphql -f 'query=query A { x } mutation B { y }' "
+                "-f operationName=B",
+                "api https://api.github.com/graphql "
+                "-f query='{ viewer { login } }'"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as ran a graphql call ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+            assert "comment_free" in result.stderr, result.stderr
+
+
+def test_gh_as_refuses_edits_and_dismissals():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        for call in (
+                "api -X PATCH repos/example-org/tooling/issues/comments/5",
+                "api -X PATCH repos/example-org/tooling/pulls/comments/5",
+                "api -X PUT repos/example-org/tooling/pulls/reviews/5",
+                "api repos/example-org/tooling/pulls/reviews/5/dismissals "
+                "-f message=x"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as edited through the api ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+            assert "comment_free" in result.stderr, result.stderr
+
+
+def test_gh_as_refuses_a_call_it_cannot_place():
+    # Anything the scan cannot place -- an unknown command, a command
+    # with no subcommand it can find, close and reopen -- is refused.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp)
+        for call in ("label create lane:active",
+                     "pr close 1",
+                     "pr close 1 -cx",
+                     "pr close 1 -c=x",
+                     "issue reopen 1 -c x",
+                     "pr -R example-org/tooling",
+                     "api"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as ran a call it cannot place ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+            assert "comment_free" in result.stderr, result.stderr
+
+
+def test_gh_as_takes_the_repository_from_a_url_argument():
+    # A github.com URL names the repository the call is for, even when
+    # the working directory is another one: the binding that answers is
+    # the URL's, not the checkout's.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp, STUB_REPO="example-org/other")
+        result = bash(
+            "gh_as implementer pr comment "
+            "https://github.com/example-org/tooling/pull/1 -b x", env=env)
+        assert result.returncode != 0, (
+            f"gh_as posted through a URL argument: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+        assert "example-org/tooling" in result.stderr, result.stderr
+        assert "comment_free" in result.stderr, result.stderr
+        # An attached -R value names one the same way.
+        result = bash(
+            "gh_as implementer pr comment 1 -b x -Rexample-org/tooling",
+            env=env)
+        assert result.returncode != 0, (
+            f"gh_as posted through an attached -R: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def test_gh_as_takes_the_repository_from_an_api_url():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = comment_free_env(tmp, STUB_REPO="example-org/other")
+        result = bash(
+            "gh_as implementer api "
+            "https://api.github.com/repos/example-org/tooling/issues/1/"
+            "comments -f body=x", env=env)
+        assert result.returncode != 0, (
+            f"gh_as posted through an api URL: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+        assert "comment_free" in result.stderr, result.stderr
+        result = bash(
+            "gh_as implementer api "
+            "https://api.github.com/repos/example-org/tooling/issues/1/"
+            "comments", env=env)
+        assert result.returncode == 0, (
+            f"gh_as refused an api URL read: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def test_gh_as_refuses_arguments_naming_two_repositories():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = gh_env(tmp)
+        result = bash(
+            "gh_as implementer pr -R example-org/one view "
+            "https://github.com/example-org/two/pull/1", env=env)
+        assert result.returncode != 0, (
+            f"gh_as ran a call for two repositories: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+        assert "two repositories" in result.stderr, result.stderr
+        assert "example-org/one" in result.stderr, result.stderr
+        assert "example-org/two" in result.stderr, result.stderr
+        # The same repository twice is one repository.
+        result = bash(
+            "gh_as implementer pr -R example-org/tooling view "
+            "https://github.com/example-org/tooling/pull/1", env=env)
+        assert result.returncode == 0, (
+            f"gh_as refused a call naming one repository twice: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def test_gh_as_unsets_the_callers_tokens_on_the_config_dir_branch():
+    # gh prefers a token over the config dir, so the caller's tokens are
+    # unset on the call: it acts as the login the check saw, not as
+    # whatever token the environment carries.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        gh_dir = tmp / "gh-dir"
+        gh_dir.mkdir()
+        env = gh_env(tmp)
+        env["GH_IMPLEMENTER_CONFIG_DIR"] = str(gh_dir)
+        env["GH_TOKEN"] = "another-login-token"
+        result = bash("gh_as implementer api orgs", env=env)
+        assert result.returncode == 0, (
+            f"gh_as refused a call under the role's config dir: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+        assert "token=<unset>" in result.stdout, result.stdout
+        assert f"config_dir={gh_dir}" in result.stdout, result.stdout
+
+
+def test_gh_as_refuses_comment_posts_in_a_comment_free_repository():
+    # The repository's policy keeps every tool's words off its pull
+    # requests: the refusal names the repository and the policy.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = gh_env(tmp)
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles.toml", logins=("implementer-login",),
+            comment_free=("example-org/tooling",)))
+        for call in (
+                "pr comment 5 --body hello",
+                "issue comment 6 --body hello",
+                "api -X POST repos/example-org/tooling/issues/5/comments "
+                "-f body=hello"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as posted in a comment-free repository ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+            assert "example-org/tooling" in result.stderr, result.stderr
+            assert "comment_free" in result.stderr, result.stderr
+
+
+def test_gh_as_refuses_reviews_and_replies_in_a_comment_free_repository():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = gh_env(tmp)
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles.toml", logins=("implementer-login",),
+            comment_free=("example-org/tooling",)))
+        for call in (
+                "pr review 5 --approve",
+                "api -X PUT repos/example-org/tooling/pulls/5/comments/9/"
+                "replies",
+                "api --method POST repos/example-org/tooling/pulls/5/"
+                "reviews/3/events"):
+            result = bash(f"gh_as implementer {call}", env=env)
+            assert result.returncode != 0, (
+                f"gh_as posted in a comment-free repository ({call}): "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}")
+            assert "comment_free" in result.stderr, result.stderr
+
+
+def test_gh_as_allows_reads_in_a_comment_free_repository():
+    # Reads are how a tool learns what is on the pull request; only the
+    # posting is refused.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = gh_env(tmp)
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles.toml", logins=("implementer-login",),
+            comment_free=("example-org/tooling",)))
+        result = bash(
+            "gh_as implementer api "
+            "repos/example-org/tooling/issues/5/comments", env=env)
+        assert result.returncode == 0, (
+            f"gh_as refused a read in a comment-free repository: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def test_gh_as_allows_comment_posts_in_an_ordinary_repository():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = gh_env(tmp)
+        result = bash(
+            "gh_as implementer pr comment 5 --body hello", env=env)
+        assert result.returncode == 0, (
+            f"gh_as refused a comment in an ordinary repository: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def test_gh_as_holds_a_repository_to_its_own_implementer_logins():
+    # A repository named under logins_by_repo takes that list, so a login
+    # the general list allows is refused there, and the repository's own
+    # login is accepted.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        env = gh_env(tmp, STUB_LOGIN="solo-lane")
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles.toml", logins=("implementer-login", "other"),
+            logins_by_repo={"example-org/tooling": ("solo-lane",)}))
+        result = bash("gh_as implementer api user", env=env)
+        assert result.returncode == 0, (
+            f"gh_as refused the repository's own login: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+        env = gh_env(tmp, STUB_LOGIN="implementer-login")
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles.toml", logins=("implementer-login", "other"),
+            logins_by_repo={"example-org/tooling": ("solo-lane",)}))
+        result = bash("gh_as implementer api user", env=env)
+        assert result.returncode != 0, (
+            f"gh_as acted as a login the repository does not name: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}")
+        assert "example-org/tooling" in result.stderr, result.stderr
 
 
 def test_a_second_token_does_not_inherit_the_first_tokens_login():

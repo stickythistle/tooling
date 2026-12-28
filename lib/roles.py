@@ -75,6 +75,8 @@ class Roles:
     path: Path
     owners: dict[str, str]
     logins: tuple[str, ...]
+    logins_by_repo: dict[str, tuple[str, ...]]
+    comment_free: frozenset[str]
     identity: Identity
     identity_by_repo: dict[str, Identity]
     models: dict[str, str]
@@ -102,17 +104,24 @@ class Roles:
     def implementer_logins(self, repo: str) -> list[str]:
         """The logins the implementer role may act as, for `repo`.
 
-        The repository's owner reviews it, so the owner is left out of the
-        list here and stays in it for the repositories it owns none of.
+        A repository named under logins_by_repo takes that list in place
+        of the general one. The repository's owner reviews it, so the
+        owner is left out of the list here.
         """
         owner = self.owner_login(repo)
-        logins = [login for login in self.logins if login != owner]
+        named = self.logins_by_repo.get(repo.casefold())
+        source = list(named) if named is not None else list(self.logins)
+        logins = [login for login in source if login != owner]
         if not logins:
             raise Refusal(
                 "implementer",
                 f"{self.path}: no implementer login for {repo!r}: its owner "
                 f"{owner!r} is the only login")
         return logins
+
+    def comment_free_repo(self, repo: str) -> bool:
+        """Whether `repo` is comment-free: no tool posts to a PR in it."""
+        return repo.casefold() in self.comment_free
 
     def lane_identity(self, repo: str | None = None) -> Identity:
         """The identity a lane's commits must carry: the repository's own
@@ -241,6 +250,25 @@ def load(path: Path | None = None) -> Roles:
             raise Refusal("implementer",
                           f"{path}: [implementer] logins holds an empty login")
 
+    # A repository may hold the implementer to its own list: a public
+    # repository shows only its people, so its logins replace the general
+    # list there. Owner/name is case-insensitive on GitHub, so the keys
+    # are folded here and on every lookup.
+    logins_by_repo = {}
+    for repo, repo_logins in \
+            _table(implementer, "logins_by_repo", path).items():
+        if not isinstance(repo_logins, list):
+            raise Refusal(
+                "implementer",
+                f"{path}: [implementer.logins_by_repo] {repo!r} is not a list")
+        for login in repo_logins:
+            if not isinstance(login, str) or not login:
+                raise Refusal(
+                    "implementer",
+                    f"{path}: [implementer.logins_by_repo] {repo!r} holds an "
+                    "empty login")
+        logins_by_repo[repo.casefold()] = tuple(repo_logins)
+
     if "identity" not in implementer:
         raise Refusal("implementer",
                       f"{path}: [implementer] does not name an identity")
@@ -250,6 +278,22 @@ def load(path: Path | None = None) -> Roles:
     for repo, body in _table(implementer, "identity_by_repo", path).items():
         identity_by_repo[repo] = _identity(
             body, f"[implementer.identity_by_repo.{repo!r}]", path)
+
+    # The repositories where no tool posts to a PR: the people's words
+    # are the only words on it. Owner/name is case-insensitive on GitHub,
+    # so the keys are folded here and on every lookup.
+    comment_free: frozenset[str] = frozenset()
+    raw_policy = _table(raw, "policy", path)
+    raw_comment_free = raw_policy.get("comment_free", [])
+    if not isinstance(raw_comment_free, list):
+        raise Refusal("policy",
+                      f"{path}: [policy] comment_free is not a list")
+    for repo in raw_comment_free:
+        if not isinstance(repo, str) or not repo:
+            raise Refusal("policy",
+                          f"{path}: [policy] comment_free holds an empty "
+                          "repository")
+    comment_free = frozenset(repo.casefold() for repo in raw_comment_free)
 
     models = {}
     for model, family in _table(raw, "models", path).items():
@@ -328,6 +372,8 @@ def load(path: Path | None = None) -> Roles:
         path=path,
         owners=owners,
         logins=tuple(logins),
+        logins_by_repo=logins_by_repo,
+        comment_free=comment_free,
         identity=identity,
         identity_by_repo=identity_by_repo,
         models=models,
@@ -350,6 +396,11 @@ def implementer_logins(repo: str) -> list[str]:
     return load().implementer_logins(repo)
 
 
+def comment_free(repo: str) -> bool:
+    """Whether no tool posts to a PR in `repo`."""
+    return load().comment_free_repo(repo)
+
+
 def lane_identity(repo: str | None = None) -> Identity:
     """The identity a lane's commits must carry."""
     return load().lane_identity(repo)
@@ -369,13 +420,16 @@ def shell_assignments(roles: Roles, repo: str | None = None) -> str:
     """The bindings as shell assignments, quoted for `eval`.
 
     The three a bash caller needs: the implementer's logins for the
-    repository, and the name and email a lane's commits carry. The logins
-    are empty without a repository: nobody may act.
+    repository, the name and email a lane's commits carry, and whether
+    the repository is comment-free. The logins are empty without a
+    repository: nobody may act.
     """
     identity = roles.lane_identity(repo)
     logins = " ".join(roles.implementer_logins(repo) if repo else [])
+    free = "true" if repo and roles.comment_free_repo(repo) else ""
     return "\n".join([
         f"IMPLEMENTER_LOGINS={shlex.quote(logins)}",
+        f"COMMENT_FREE={shlex.quote(free)}",
         f"LANE_GIT_NAME={shlex.quote(identity.name)}",
         f"LANE_GIT_EMAIL={shlex.quote(identity.email)}",
     ])

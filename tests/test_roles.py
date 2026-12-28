@@ -14,6 +14,8 @@ What is pinned here:
 - the owners are mapped, never derived from the repository's name;
 - a repository may bind its own commit identity, and every other
   repository takes the default;
+- a repository may hold the implementer to its own logins, and the
+  comment-free repositories answer one question from the same file;
 - the teammate's candidates are the ones whose family differs from the
   implementer's, and the ones that also differ from the owner's come
   first;
@@ -191,6 +193,171 @@ FAMILIES = {"model-a": "a", "model-b": "b", "model-c": "c"}
 CANDIDATES = [{"backend": "pi:one", "model": "model-a"},
               {"backend": "pi:two", "model": "model-b"},
               {"backend": "pi:three", "model": "model-c"}]
+
+
+def case_a_repository_may_hold_the_implementer_to_its_own_logins(
+        failures: list[str]) -> None:
+    # A public repository shows only its people: the logins named for it
+    # replace the general list there, and every other repository keeps
+    # the general one.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        path = roles_file(tmp / "roles.toml", owners=OWNERS,
+                          logins=("harbord-st", "Jerhaad"),
+                          logins_by_repo={
+                              "Jerhaad/public": ("solo-lane", "Jerhaad")})
+        loaded = roles_module.load(path)
+        if loaded.implementer_logins("Jerhaad/public") != ["solo-lane"]:
+            fail(failures, "logins_by_repo: the repository's list",
+                 str(loaded.implementer_logins("Jerhaad/public")))
+        if loaded.implementer_logins("Jerhaad/other") != ["harbord-st"]:
+            fail(failures, "logins_by_repo: the other repositories",
+                 str(loaded.implementer_logins("Jerhaad/other")))
+
+
+def case_a_repository_whose_own_logins_hold_only_the_owner_refuses(
+        failures: list[str]) -> None:
+    # The per-repository list is refused the way the general one is: the
+    # owner reviews, and an owner-only list names nobody to implement.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        path = roles_file(tmp / "roles.toml", owners=OWNERS,
+                          logins=("harbord-st",),
+                          logins_by_repo={"Jerhaad/public": ("Jerhaad",)})
+        loaded = roles_module.load(path)
+        try:
+            loaded.implementer_logins("Jerhaad/public")
+        except roles_module.Refusal as exc:
+            if "Jerhaad/public" not in exc.detail:
+                fail(failures, "owner-only per-repo list: the refusal",
+                     exc.detail)
+            return
+        fail(failures, "owner-only per-repo list: it answered")
+
+
+def case_a_per_repository_login_list_that_is_not_a_list_is_refused(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        path = roles_file(tmp / "roles.toml")
+        path.write_text(path.read_text().replace(
+            "[implementer]\n",
+            '[implementer.logins_by_repo."Jerhaad/public"]\n'
+            'logins = "solo-lane"\n\n[implementer]\n', 1))
+        try:
+            roles_module.load(path)
+        except roles_module.Refusal as exc:
+            if "logins_by_repo" not in exc.detail:
+                fail(failures, "logins_by_repo not a list: the refusal",
+                     exc.detail)
+            return
+        fail(failures, "logins_by_repo not a list: it loaded")
+
+
+def case_a_per_repository_login_list_with_an_empty_login_is_refused(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        path = roles_file(tmp / "roles.toml",
+                          logins_by_repo={"Jerhaad/public": ("",)})
+        try:
+            roles_module.load(path)
+        except roles_module.Refusal as exc:
+            if "logins_by_repo" not in exc.detail:
+                fail(failures, "logins_by_repo empty login: the refusal",
+                     exc.detail)
+            return
+        fail(failures, "logins_by_repo empty login: it loaded")
+
+
+def case_the_comment_free_repositories_are_read_from_the_file(
+        failures: list[str]) -> None:
+    # The repositories the policy names are comment-free; every other
+    # one answers no.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        path = roles_file(tmp / "roles.toml",
+                          comment_free=("Jerhaad/public",))
+        loaded = roles_module.load(path)
+        if not loaded.comment_free_repo("Jerhaad/public"):
+            fail(failures, "comment_free: the named repository")
+        if loaded.comment_free_repo("Jerhaad/other"):
+            fail(failures, "comment_free: an unnamed repository")
+        if roles_module.comment_free.__name__ != "comment_free":
+            fail(failures, "comment_free: no module-level function")
+
+
+def case_a_comment_free_list_that_is_not_a_list_is_refused(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        path = roles_file(tmp / "roles.toml")
+        path.write_text(path.read_text() + '\n[policy]\ncomment_free = "x"\n')
+        try:
+            roles_module.load(path)
+        except roles_module.Refusal as exc:
+            if "comment_free" not in exc.detail:
+                fail(failures, "comment_free not a list: the refusal",
+                     exc.detail)
+            return
+        fail(failures, "comment_free not a list: it loaded")
+
+
+def case_a_comment_free_list_with_an_empty_repository_is_refused(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        path = roles_file(tmp / "roles.toml", comment_free=("",))
+        try:
+            roles_module.load(path)
+        except roles_module.Refusal as exc:
+            if "comment_free" not in exc.detail:
+                fail(failures, "comment_free empty repository: the refusal",
+                     exc.detail)
+            return
+        fail(failures, "comment_free empty repository: it loaded")
+
+
+def case_logins_by_repo_and_comment_free_match_case_insensitively(
+        failures: list[str]) -> None:
+    # Owner/name is case-insensitive on GitHub, so the keys fold on load
+    # and on lookup.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        path = roles_file(
+            tmp / "roles.toml", owners={"example-org": "the-owner"},
+            logins=("implementer",),
+            logins_by_repo={"Example-Org/Public": ("solo-lane",)},
+            comment_free=("example-org/PUBLIC",))
+        loaded = roles_module.load(path)
+        if loaded.implementer_logins("example-org/PUBLIC") != ["solo-lane"]:
+            fail(failures, "casefold: the logins",
+                 str(loaded.implementer_logins("example-org/PUBLIC")))
+        if not loaded.comment_free_repo("EXAMPLE-ORG/public"):
+            fail(failures, "casefold: comment_free")
+        if loaded.comment_free_repo("example-org/other"):
+            fail(failures, "casefold: an unnamed repository")
+
+
+def case_the_shell_assignments_name_comment_free_repositories(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        path = roles_file(tmp / "roles.toml",
+                          comment_free=("example-org/public",))
+        env = env_for(path)
+        for repo, wanted in (("example-org/public", "true"),
+                             ("example-org/other", "")):
+            result = subprocess.run(
+                ["python3", str(ROLES_PY), "shell", repo],
+                env=env, capture_output=True, text=True, timeout=60)
+            if result.returncode != 0:
+                fail(failures, "shell comment_free: it refused", result.stderr)
+                continue
+            if f"COMMENT_FREE='{wanted}'" not in result.stdout \
+                    and f"COMMENT_FREE={wanted}" not in result.stdout:
+                fail(failures, f"shell comment_free for {repo}",
+                     result.stdout)
 
 
 def case_the_candidates_are_ordered_by_family(failures: list[str]) -> None:
@@ -526,6 +693,15 @@ CASES = (
     case_the_owner_may_implement_on_another_repository,
     case_the_owner_is_not_an_implementer_on_its_own_repository,
     case_a_repository_whose_owner_is_the_only_login_refuses,
+    case_a_repository_may_hold_the_implementer_to_its_own_logins,
+    case_a_repository_whose_own_logins_hold_only_the_owner_refuses,
+    case_a_per_repository_login_list_that_is_not_a_list_is_refused,
+    case_a_per_repository_login_list_with_an_empty_login_is_refused,
+    case_the_comment_free_repositories_are_read_from_the_file,
+    case_a_comment_free_list_that_is_not_a_list_is_refused,
+    case_a_comment_free_list_with_an_empty_repository_is_refused,
+    case_the_shell_assignments_name_comment_free_repositories,
+    case_logins_by_repo_and_comment_free_match_case_insensitively,
     case_the_owner_is_mapped_and_never_derived,
     case_an_unmapped_owner_is_refused,
     case_a_repository_may_bind_its_own_identity,

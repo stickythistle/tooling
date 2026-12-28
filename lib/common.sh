@@ -374,7 +374,7 @@ repo_root() { (cd -- "${1:-$PWD}" && git rev-parse --show-toplevel); }
 lane_expected_identity() { # [repo] -> stdout: "<name>|<email>"
 	# The three assignments are declared local: the eval must not leave a
 	# role behind in the caller's scope.
-	local IMPLEMENTER_LOGINS LANE_GIT_NAME LANE_GIT_EMAIL
+	local IMPLEMENTER_LOGINS COMMENT_FREE LANE_GIT_NAME LANE_GIT_EMAIL
 	local bindings name email
 	if ! bindings=$(roles_bindings "$@"); then
 		return 1
@@ -863,6 +863,228 @@ hermes_query() {
 	return "$rc"
 }
 
+# The shape of one `api` call, shared by the repository check and the
+# comment-free check. Sets GH_API_ENDPOINT, GH_API_METHOD (POST when
+# fields or an input are given, as gh sends), GH_API_FIELDS, and
+# GH_API_INPUT (1 for an input file).
+gh_as_api_scan() { # <args after "api">
+	GH_API_ENDPOINT="" GH_API_METHOD="" GH_API_FIELDS=() GH_API_INPUT=0
+	local -a args=("$@")
+	local i arg letter
+	for ((i = 0; i < ${#args[@]}; i++)); do
+		arg="${args[$i]}"
+		case "$arg" in
+		--)
+			[ -z "$GH_API_ENDPOINT" ] \
+				&& GH_API_ENDPOINT="${args[$((i + 1))]:-}"
+			break
+			;;
+		--method=*) GH_API_METHOD="${arg#--method=}" ;;
+		--raw-field=* | --field=*) GH_API_FIELDS+=("${arg#*=}") ;;
+		--input=*) GH_API_INPUT=1 ;;
+		--raw-field | --field)
+			GH_API_FIELDS+=("${args[$((i + 1))]:-}")
+			i=$((i + 1))
+			;;
+		--method)
+			GH_API_METHOD="${args[$((i + 1))]:-}"
+			i=$((i + 1))
+			;;
+		--input)
+			GH_API_INPUT=1
+			i=$((i + 1))
+			;;
+		--header | --hostname | --jq | --template | --cache | --media-type | --preview)
+			i=$((i + 1))
+			;;
+		-?*)
+			# Short flags, combined or alone, with their value attached
+			# (`-fbody=x`, `-X=post`) or the next argument (`-X POST`).
+			local rest="${arg:1}" value
+			while [[ -n "$rest" ]]; do
+				letter="${rest:0:1}"
+				rest="${rest:1}"
+				value="${rest#=}"
+				case "$letter" in
+				X | f | F)
+					if [[ -n "$value" ]]; then
+						rest=""
+					else
+						value="${args[$((i + 1))]:-}"
+						i=$((i + 1))
+					fi
+					case "$letter" in
+					X) GH_API_METHOD="$value" ;;
+					f | F) GH_API_FIELDS+=("$value") ;;
+					esac
+					;;
+				H | p | q | t)
+					# A value-taking letter with nothing left takes the
+					# next argument; anything left is its value.
+					if [[ -z "$rest" ]]; then
+						i=$((i + 1))
+					else
+						rest=""
+					fi
+					;;
+				esac
+			done
+			;;
+		*)
+			[ -z "$GH_API_ENDPOINT" ] && GH_API_ENDPOINT="$arg"
+			;;
+		esac
+	done
+	if [[ -n "$GH_API_METHOD" ]]; then
+		GH_API_METHOD=$(printf '%s' "$GH_API_METHOD" \
+			| tr '[:lower:]' '[:upper:]')
+	elif [[ ${#GH_API_FIELDS[@]} -gt 0 || $GH_API_INPUT -eq 1 ]]; then
+		GH_API_METHOD=POST
+	else
+		GH_API_METHOD=GET
+	fi
+}
+
+# The repositories a call's arguments name, one OWNER/NAME per line: a
+# -R/--repo value (attached or separate), or a github.com or
+# api.github.com URL in the argument list.
+gh_as_arg_repos() { # <gh args...>
+	local -a args=("$@")
+	local i arg pending="" value owner
+	for ((i = 0; i < ${#args[@]}; i++)); do
+		arg="${args[$i]}"
+		if [[ -n "$pending" ]]; then
+			[[ "$pending" == repo ]] && printf '%s\n' "$arg"
+			pending=""
+			continue
+		fi
+		case "$arg" in
+		--) break ;;
+		-R | --repo) pending=repo ;;
+		-b | --body | -t | --title | -c | --comment) pending=value ;;
+		-R?*) printf '%s\n' "${arg#-R}" ;;
+		--repo=*) printf '%s\n' "${arg#--repo=}" ;;
+		-*) ;;
+		https://github.com/*)
+			value=${arg#https://github.com/}
+			owner=${value%%/*}
+			value=${value#*/}
+			case "$value" in
+			*/*) printf '%s/%s\n' "$owner" "${value%%/*}" ;;
+			esac
+			;;
+		https://api.github.com/repos/*)
+			value=${arg#https://api.github.com/repos/}
+			owner=${value%%/*}
+			value=${value#*/}
+			case "$value" in
+			*/*) printf '%s/%s\n' "$owner" "${value%%/*}" ;;
+			esac
+			;;
+		esac
+	done
+	return 0
+}
+
+# `gh_as_comment_free_allows <repo> <gh args...>` -- whether a call runs
+# in a comment-free repository. Allowed: the reads, the pull request's
+# own writes, and an `api` GET with no fields and no input. Everything
+# else, placed or not, is refused.
+gh_as_comment_free_allows() { # <repo> <gh args...>
+	local repo=$1
+	shift
+	local -a args=("$@")
+	local refused=""
+	case "${args[0]:-}" in
+	pr | issue | repo | run)
+		refused=$(gh_as_cf_subcommand "${args[0]}" "${args[@]:1}")
+		;;
+	api)
+		refused=$(gh_as_cf_api "${args[@]:1}")
+		;;
+	*)
+		refused="${args[0]:-gh}"
+		;;
+	esac
+	if [[ -z "$refused" ]]; then
+		return 0
+	fi
+	echo "gh_as: refusing '${refused}' for ${repo}: the repository is in [policy] comment_free in the role binding, and only its reads and the pull request's own writes may run there" >&2
+	return 1
+}
+
+# The subcommand of a non-`api` call. Only -R/--repo may come before
+# it; any other flag is refused with the subcommand this places.
+# Prints the refused call, or nothing when it is allowed.
+gh_as_cf_subcommand() { # <command> <args after it>
+	local command=$1
+	shift
+	local -a args=("$@")
+	local sub="" i arg
+	for ((i = 0; i < ${#args[@]}; i++)); do
+		arg="${args[$i]}"
+		case "$arg" in
+		--)
+			sub="${args[$((i + 1))]:-}"
+			break
+			;;
+		-R | --repo)
+			# The repository; its value is the next argument.
+			i=$((i + 1))
+			;;
+		-R?* | --repo=*)
+			# The repository, with its value attached.
+			;;
+		*)
+			# The first bare word is the subcommand. A flag there is
+			# refused with it: gh treats such a flag's value as the
+			# next argument, so what follows one is a guess.
+			sub="$arg"
+			break
+			;;
+		esac
+	done
+	if [[ -z "$sub" ]]; then
+		printf '%s (no subcommand this can place)' "$command"
+		return 1
+	fi
+	case "$command $sub" in
+	"pr view" | "pr list" | "pr diff" | "pr checks" | "pr status" | \
+		"pr create" | "pr edit" | "pr ready" | "issue view" | "issue list" | \
+		"repo view" | "run view" | "run list")
+		return 0
+		;;
+	esac
+	printf '%s %s' "$command" "$sub"
+	return 1
+}
+
+# The `api` call of the allowlist: a GET with no fields and no input,
+# and not graphql. Prints the refused call, or nothing when allowed.
+gh_as_cf_api() { # <args after "api">
+	gh_as_api_scan "$@"
+	local endpoint="$GH_API_ENDPOINT"
+	# A URL endpoint: its path is the endpoint.
+	case "$endpoint" in
+	http://*/* | https://*/*)
+		endpoint="/${endpoint#*://}"
+		endpoint="${endpoint#*/}"
+		;;
+	esac
+	case "/$endpoint" in
+	/graphql | */graphql)
+		printf 'graphql'
+		return 1
+		;;
+	esac
+	if [[ -z "$endpoint" || "$GH_API_METHOD" != GET \
+		|| ${#GH_API_FIELDS[@]} -gt 0 || $GH_API_INPUT -eq 1 ]]; then
+		printf '%s %s' "$GH_API_METHOD" "$GH_API_ENDPOINT"
+		return 1
+	fi
+	return 0
+}
+
 # `gh_as <role> <gh args...>` -- run gh as one of the loop's roles, for one call.
 #
 # The loop has two GitHub identities, and the two are different people: the
@@ -925,32 +1147,33 @@ gh_as() {
 	# The repository the call is for: the one its arguments name, else
 	# the one of the working directory. The implementer's logins are per
 	# repository, so a call that resolves no repository is refused; the
-	# unscoped list never answers it.
-	local repo="" arg
+	# unscoped list never answers it. Arguments name a repository with
+	# -R/--repo, a github.com or api.github.com URL, or an `api`
+	# endpoint's path; two different ones refuse, because the check
+	# would answer for one while the call acts on the other.
 	local -a gh_args=("$@")
-	local i
-	for ((i = 0; i < ${#gh_args[@]}; i++)); do
-		arg="${gh_args[$i]}"
-		case "$arg" in
-		-R | --repo)
-			i=$((i + 1))
-			repo="${gh_args[$i]:-}"
-			;;
-		--repo=*)
-			repo="${arg#--repo=}"
-			;;
-		esac
-	done
-	# `gh api` takes no -R: the repository it acts on is in its endpoint,
-	# and the endpoint is the call. A call in a checkout of another
-	# repository would be checked against the wrong one.
+	local -a named=()
+	local named_line
+	while IFS= read -r named_line; do
+		[[ -n "$named_line" ]] && named+=("$named_line")
+	done < <(gh_as_arg_repos "${gh_args[@]}")
 	if [[ "${gh_args[0]:-}" == "api" ]]; then
+		# `gh api` takes no -R: the repository it acts on is in its
+		# endpoint, and the endpoint is the call.
 		local api_repo
 		api_repo=$(gh_as_api_repo "${gh_args[@]:1}")
-		if [ -n "$api_repo" ]; then
-			repo="$api_repo"
-		fi
+		[[ -n "$api_repo" ]] && named+=("$api_repo")
 	fi
+	local repo="" seen=""
+	for named_line in "${named[@]}"; do
+		if [[ -z "$repo" ]]; then
+			repo="$named_line"
+			seen="${named_line,,}"
+		elif [[ "${named_line,,}" != "$seen" ]]; then
+			echo "gh_as: the arguments name two repositories, ${repo} and ${named_line}; a call is for one repository" >&2
+			return 1
+		fi
+	done
 	[ -n "$repo" ] || repo=$(gh_as_repo_view "$token" "$config_dir")
 	if [ -z "$repo" ]; then
 		echo "gh_as: cannot tell which repository this call is for; name it with -R or --repo, or run it in a checkout" >&2
@@ -958,7 +1181,7 @@ gh_as() {
 	fi
 
 	# The logins the role may act as, for that repository.
-	local IMPLEMENTER_LOGINS LANE_GIT_NAME LANE_GIT_EMAIL bindings
+	local IMPLEMENTER_LOGINS COMMENT_FREE LANE_GIT_NAME LANE_GIT_EMAIL bindings
 	if ! bindings=$(roles_bindings "$repo"); then
 		return 1
 	fi
@@ -978,12 +1201,25 @@ gh_as() {
 		return 1
 		;;
 	esac
+	# A comment-free repository takes no posting: the people's words are
+	# the only words on its pull requests.
+	if [[ "${COMMENT_FREE:-}" == true ]] \
+		&& ! gh_as_comment_free_allows "$repo" "${gh_args[@]}"; then
+		return 1
+	fi
 	if [[ -n "$token" ]]; then
 		# In the environment, not on the command line: argv is readable by
 		# every other process on the host.
 		GH_TOKEN="$token" gh "$@"
+	elif [[ -n "$config_dir" ]]; then
+		# gh prefers a token over the config dir, so the caller's tokens
+		# are unset: the call acts as the login the check saw.
+		env -u GH_TOKEN -u GITHUB_TOKEN \
+			GH_CONFIG_DIR="$config_dir" gh "$@"
 	else
-		GH_CONFIG_DIR="$config_dir" gh "$@"
+		# An empty GH_CONFIG_DIR would read as unset and drop the login
+		# the window set, so the variable is left as the caller has it.
+		gh "$@"
 	fi
 }
 
@@ -993,67 +1229,16 @@ gh_as() {
 # first argument that is neither a flag nor a flag's value. Prints
 # owner/name, or nothing.
 gh_as_api_repo() { # <args after "api">
-	local -a args=("$@")
-	local -a fields=()
-	local i arg endpoint="" field value
+	gh_as_api_scan "$@"
+	local endpoint="$GH_API_ENDPOINT" field value
+	# A URL endpoint: its path is the endpoint.
+	case "$endpoint" in
+	http://*/* | https://*/*)
+		endpoint="/${endpoint#*://}"
+		endpoint="${endpoint#*/}"
+		;;
+	esac
 	local path_re='^/?repos/([^/]+)/([^/]+)(/|$)'
-	for ((i = 0; i < ${#args[@]}; i++)); do
-		arg="${args[$i]}"
-		case "$arg" in
-		--)
-			if [ -z "$endpoint" ]; then
-				endpoint="${args[$((i + 1))]:-}"
-			fi
-			break
-			;;
-		--*=*)
-			# A long flag with its value attached.
-			case "${arg%%=*}" in
-			--raw-field | --field) fields+=("${arg#*=}") ;;
-			esac
-			continue
-			;;
-		--*)
-			# A long flag: the value, when it takes one, is the
-			# next argument.
-			case "$arg" in
-			--raw-field | --field)
-				fields+=("${args[$((i + 1))]:-}")
-				i=$((i + 1))
-				;;
-			--method | --header | --hostname | --input | --jq | --template | --cache | --media-type)
-				i=$((i + 1))
-				;;
-			esac
-			continue
-			;;
-		-?*)
-			# A short flag: its value is attached to it, or it is
-			# the next argument.
-			if [[ ${#arg} -gt 2 ]]; then
-				case "${arg:1:1}" in
-				f | F) fields+=("${arg:2}") ;;
-				esac
-				continue
-			fi
-			case "${arg:1:1}" in
-			f | F)
-				fields+=("${args[$((i + 1))]:-}")
-				i=$((i + 1))
-				;;
-			X | H | q | t) i=$((i + 1)) ;;
-			esac
-			continue
-			;;
-		*)
-			# The fields come after the endpoint, so the scan goes on.
-			if [ -z "$endpoint" ]; then
-				endpoint="$arg"
-			fi
-			continue
-			;;
-		esac
-	done
 	# A path names the repository: repos/OWNER/NAME, with or without a
 	# leading slash.
 	if [[ "$endpoint" =~ $path_re ]]; then
@@ -1064,7 +1249,7 @@ gh_as_api_repo() { # <args after "api">
 	# owner and the name.
 	if [[ "$endpoint" == "graphql" ]]; then
 		local owner="" name=""
-		for field in "${fields[@]}"; do
+		for field in "${GH_API_FIELDS[@]}"; do
 			value="${field#*=}"
 			case "${field%%=*}" in
 			owner) owner="$value" ;;

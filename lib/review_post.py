@@ -14,6 +14,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import roles  # noqa: E402
+
 EVENTS = ("REQUEST_CHANGES", "APPROVE", "COMMENT")
 REDACTION_MARKER = "*" * 3
 HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -330,6 +332,21 @@ def post(args: argparse.Namespace) -> None:
                             f"{finding['line']}: quote contains a redaction marker")
 
     body = read_body(args.body)
+    # A comment-free repository takes the owner's bare approval alone; a
+    # body or inline comments are words the policy keeps off the pull
+    # request. An unreadable binding is no policy: the review posts as
+    # before.
+    try:
+        comment_free = roles.load().comment_free_repo(args.repository)
+    except roles.Refusal as exc:
+        raise PostError(
+            f"the role binding could not be read, so whether "
+            f"{args.repository} is comment-free is unknown: {exc.detail}") \
+            from exc
+    if comment_free and (args.event != "APPROVE" or body.strip() or located):
+        raise PostError(
+            f"{args.repository} is comment-free: only an APPROVE with an "
+            "empty body and no inline comments may be posted there")
     if args.event == "APPROVE" and located:
         raise PostError("APPROVE cannot carry findings")
     if args.event == "REQUEST_CHANGES" and not located and not body.strip():

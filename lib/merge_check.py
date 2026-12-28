@@ -282,6 +282,63 @@ def check_threads_answered(threads: list) -> list[Failure]:
     return failures
 
 
+def check_comment_free(issue_comments: list, inline_comments: list,
+                        reviews: list, reviewer: str) -> list[Failure]:
+    """A comment-free pull request carries the owner's approval alone.
+
+    Any issue comment, inline comment or review other than that
+    APPROVED refuses. The first offending item, by its timestamp, is
+    named.
+    """
+    candidates: list[tuple[str, str]] = []
+
+    def entry_time(entry: dict) -> str:
+        for key in ("submitted_at", "created_at"):
+            value = entry.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return ""
+
+    def entry_login(entry: dict) -> str:
+        user = entry.get("user")
+        return (user.get("login") or "?") if isinstance(user, dict) else "?"
+
+    for entry in issue_comments:
+        if not isinstance(entry, dict):
+            continue
+        candidates.append((entry_time(entry),
+                           f"issue comment by {entry_login(entry)} "
+                           f"at {entry_time(entry) or 'an unknown time'}"))
+    for entry in inline_comments:
+        if not isinstance(entry, dict):
+            continue
+        where = f"{entry.get('path') or '?'}:{entry.get('line') or '?'}"
+        candidates.append((entry_time(entry),
+                           f"inline comment by {entry_login(entry)} at "
+                           f"{where} ({entry_time(entry) or 'unknown time'})"))
+    for entry in reviews:
+        if not isinstance(entry, dict):
+            continue
+        login = entry_login(entry)
+        if login.casefold() == reviewer.casefold():
+            state = entry.get("state")
+            # A pending review is a draft only its author sees.
+            if state == "PENDING":
+                continue
+            body = entry.get("body")
+            body = body if isinstance(body, str) else ""
+            if state == "APPROVED" and not body.strip():
+                continue
+        state = entry.get("state") or "unknown state"
+        candidates.append((entry_time(entry),
+                           f"review by {login} ({state}) "
+                           f"at {entry_time(entry) or 'an unknown time'}"))
+    if not candidates:
+        return []
+    first = min(candidates, key=lambda c: c[0])
+    return [Failure("comment-free", first[1])]
+
+
 def decide(*, base_tip: str, head: str, merge_base: str, head_parent: str | None,
            commit_count: int, merge: MergeOutcome | None,
            head_files: list[str], reviewed_files: list[str],
@@ -289,7 +346,8 @@ def decide(*, base_tip: str, head: str, merge_base: str, head_parent: str | None
            expected_email: str, require_signoff: bool, checks_pending: bool,
            pending_names: list[str], failing_names: list[str],
            third_party: list[dict], threads: list, labels: list[str],
-           unanswered: list[dict] | None = None) -> Verdict:
+           unanswered: list[dict] | None = None,
+           comment_free_failures: list[Failure] | None = None) -> Verdict:
     """Run every check, and report the ones that did not pass.
 
     Every check runs even after one fails, so a reader sees everything
@@ -307,6 +365,7 @@ def decide(*, base_tip: str, head: str, merge_base: str, head_parent: str | None
     failures += check_threads_answered(threads)
     failures += check_unanswered_posts(unanswered or [])
     failures += check_labels(labels)
+    failures += (comment_free_failures or [])
     if failures:
         return Verdict(failures=failures)
     return Verdict(merge_command=(

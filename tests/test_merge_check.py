@@ -2032,6 +2032,171 @@ def case_an_unreadable_pull_request_exits_1(failures: list[str]) -> None:
             fail(failures, "fetch: the failure does not start with ERR", r.stderr)
 
 
+def case_a_comment_free_pull_request_allows_only_the_owners_approval(
+        failures: list[str]) -> None:
+    # Pure decision: the check takes the three channels and the login
+    # whose APPROVED is the one review that counts.
+    owner_ok = mc.check_comment_free([], [], [
+        {"state": "APPROVED", "user": {"login": REVIEWER},
+         "submitted_at": "2026-01-01T00:00:00Z"}], REVIEWER)
+    if owner_ok:
+        fail(failures, "comment-free: the owner's approval was refused",
+             str(owner_ok))
+    refused = mc.check_comment_free(
+        [{"user": {"login": IMPLEMENTER}, "body": "a comment",
+          "created_at": "2026-01-02T00:00:00Z"}],
+        [{"user": {"login": IMPLEMENTER}, "path": "a.txt", "line": 2,
+          "created_at": "2026-01-01T00:00:00Z"}],
+        [{"state": "APPROVED", "user": {"login": REVIEWER},
+          "submitted_at": "2026-01-01T00:00:00Z"}],
+        REVIEWER)
+    if not refused:
+        fail(failures, "comment-free: a comment was allowed")
+        return
+    # The first offending item, by its time: the inline comment, not
+    # the later issue comment.
+    if refused[0].check != "comment-free":
+        fail(failures, "comment-free: the check is not named",
+             str(refused))
+    if "inline comment" not in refused[0].detail \
+            or "a.txt:2" not in refused[0].detail:
+        fail(failures, "comment-free: the first item is not named",
+             str(refused))
+    non_approval = mc.check_comment_free([], [], [
+        {"state": "CHANGES_REQUESTED", "user": {"login": REVIEWER},
+         "submitted_at": "2026-01-01T00:00:00Z"}], REVIEWER)
+    if not non_approval:
+        fail(failures, "comment-free: a review other than the owner's "
+                       "approval was allowed")
+
+
+def case_a_comment_free_owners_approval_with_a_body_is_refused(
+        failures: list[str]) -> None:
+    # The owner's approval is the one review that counts, and only with
+    # an empty body: a body is words on the pull request. A pending
+    # review is a draft only its author sees, so it is skipped.
+    with_body = mc.check_comment_free([], [], [
+        {"state": "APPROVED", "body": "looks good",
+         "user": {"login": REVIEWER},
+         "submitted_at": "2026-01-01T00:00:00Z"}], REVIEWER)
+    if not with_body:
+        fail(failures, "comment-free: an approval with a body was allowed")
+    pending = mc.check_comment_free([], [], [
+        {"state": "PENDING", "body": "a draft",
+         "user": {"login": REVIEWER},
+         "submitted_at": "2026-01-01T00:00:00Z"}], REVIEWER)
+    if pending:
+        fail(failures, "comment-free: a pending review was refused",
+             str(pending))
+
+
+def case_a_comment_free_pr_uses_the_bindings_owner_not_the_named_reviewer(
+        failures: list[str]) -> None:
+    # --reviewer tells the driver whose review counts as the review; the
+    # comment-free rule is about the repository's owner, so the owner's
+    # approval stays allowed whoever this run counts reviews for.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        other = "the-other-reviewer"
+        clone, head, _main, env = setup(tmp)
+        data = json.loads(Path(env["FAKE_GH_DATA"]).read_text())
+        data["reviews"] = [
+            {"state": "APPROVED", "commit_id": head, "id": 1,
+             "submitted_at": "2026-01-01T00:00:00Z",
+             "user": {"login": REVIEWER}},
+            {"state": "CHANGES_REQUESTED", "commit_id": head, "id": 2,
+             "submitted_at": "2026-01-02T00:00:00Z",
+             "user": {"login": other}}]
+        Path(env["FAKE_GH_DATA"]).write_text(json.dumps(data))
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles.toml",
+            owners={tmp.name: REVIEWER},
+            logins=(IMPLEMENTER,),
+            identity=("Lane Bot", "lane@example.invalid"),
+            comment_free=(f"{tmp.name}/origin",)))
+        r = run(env, clone, "--reviewer", other)
+        if r.returncode == 0:
+            fail(failures, "comment-free reviewer: it was accepted",
+                 r.stdout)
+            return
+        if f"review by {REVIEWER}" in r.stderr:
+            fail(failures, "comment-free reviewer: the owner's approval "
+                           "was refused", r.stderr)
+        if other not in r.stderr:
+            fail(failures, "comment-free reviewer: the refusal does not "
+                           "name the other review", r.stderr)
+
+
+def case_a_comment_free_pr_that_passes_every_other_check_is_refused(
+        failures: list[str]) -> None:
+    verdict = mc.decide(**good_facts(comment_free_failures=[
+        mc.Failure("comment-free", "issue comment by somebody")]))
+    if verdict.ok:
+        fail(failures, "comment-free: the decision ignored the failures")
+
+
+def case_the_driver_refuses_any_comment_on_a_comment_free_pr(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        slug = f"{tmp.name}/origin"
+        scenarios = (
+            (dict(issue_comments=[
+                {"user": {"login": IMPLEMENTER}, "body": "a comment",
+                 "created_at": "2026-01-02T00:00:00Z"}]),
+             "issue comment"),
+            (dict(inline_comments=[
+                {"user": {"login": IMPLEMENTER}, "path": "a.txt",
+                 "line": 2, "created_at": "2026-01-02T00:00:00Z"}]),
+             "inline comment"),
+            (dict(reviews=[
+                {"state": "CHANGES_REQUESTED", "commit_id": "REPLACED",
+                 "id": 1, "submitted_at": "2026-01-02T00:00:00Z",
+                 "user": {"login": REVIEWER}}]),
+             "CHANGES_REQUESTED"),
+        )
+        for kwargs, wanted in scenarios:
+            with tempfile.TemporaryDirectory() as sub:
+                subtmp = Path(sub)
+                clone, head, _main, env = setup(subtmp, **kwargs)
+                if kwargs.get("reviews"):
+                    data = json.loads(
+                        Path(env["FAKE_GH_DATA"]).read_text())
+                    for review in data["reviews"]:
+                        review["commit_id"] = head
+                    Path(env["FAKE_GH_DATA"]).write_text(json.dumps(data))
+                env["ROLES_CONFIG"] = str(roles_file(
+                    subtmp / "roles.toml",
+                    owners={subtmp.name: REVIEWER},
+                    logins=(IMPLEMENTER,),
+                    identity=("Lane Bot", "lane@example.invalid"),
+                    comment_free=(f"{subtmp.name}/origin",)))
+                r = run(env, clone)
+                if r.returncode == 0:
+                    fail(failures, "comment-free driver: it was accepted",
+                         f"{wanted}: {r.stdout}")
+                elif "NOT READY" not in r.stderr or wanted not in r.stderr:
+                    fail(failures, "comment-free driver: the refusal does "
+                                   "not name the item", r.stderr)
+
+
+def case_the_driver_passes_a_comment_free_pr_with_only_the_owners_approval(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(tmp)
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles.toml",
+            owners={tmp.name: REVIEWER},
+            logins=(IMPLEMENTER,),
+            identity=("Lane Bot", "lane@example.invalid"),
+            comment_free=(f"{tmp.name}/origin",)))
+        r = run(env, clone)
+        if r.returncode != 0:
+            fail(failures, "comment-free driver: the owner's approval alone "
+                           "was refused", f"rc={r.returncode} stderr={r.stderr}")
+
+
 def main() -> int:
     failures: list[str] = []
     case_a_ready_pull_request_passes(failures)
@@ -2114,6 +2279,14 @@ def main() -> int:
     case_the_driver_runs_in_a_named_worktree(failures)
     case_a_usage_error_exits_2(failures)
     case_an_unreadable_pull_request_exits_1(failures)
+    case_a_comment_free_pull_request_allows_only_the_owners_approval(failures)
+    case_a_comment_free_pr_that_passes_every_other_check_is_refused(failures)
+    case_a_comment_free_owners_approval_with_a_body_is_refused(failures)
+    case_a_comment_free_pr_uses_the_bindings_owner_not_the_named_reviewer(
+        failures)
+    case_the_driver_refuses_any_comment_on_a_comment_free_pr(failures)
+    case_the_driver_passes_a_comment_free_pr_with_only_the_owners_approval(
+        failures)
 
     if failures:
         print("FAIL", file=sys.stderr)
