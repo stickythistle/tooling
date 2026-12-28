@@ -38,6 +38,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PR_READY = REPO_ROOT / "bin" / "pr-ready"
 FIXTURES = REPO_ROOT / "tests" / "fixtures"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from roles_fixture import roles_file  # noqa: E402
 
 
 def make_repo(tmpdir: Path) -> tuple[Path, str, str]:
@@ -84,6 +86,15 @@ def write_stub_gh(bin_dir: Path, data_dir: Path) -> None:
         "#!/usr/bin/env bash\n"
         "printf '%s\\n' \"$*\" >> \"$STUB_DATA/gh.log\"\n"
         "case \"$1\" in\n"
+        "  repo)\n"
+        "    # A scenario can ask the repository view to fail, so the\n"
+        "    # script is expected to refuse rather than post.\n"
+        "    if [ -e \"$STUB_DATA/gh_repo_view_fail\" ]; then\n"
+        "      echo \"gh: could not view the repository (simulated)\" >&2\n"
+        "      exit 1\n"
+        "    fi\n"
+        "    echo \"${STUB_REPO_SLUG:-example-org/tooling}\"\n"
+        "    ;;\n"
         "  pr)\n"
         "    case \"$2\" in\n"
         "      view)\n"
@@ -137,6 +148,12 @@ def write_stub_gh(bin_dir: Path, data_dir: Path) -> None:
         "    cat \"$STUB_DATA/run_$3.json\" 2>/dev/null || echo '{\"jobs\":[]}'\n"
         "    ;;\n"
         "  api)\n"
+        "    # The login this run would act as; a scenario can name one\n"
+        "    # the binding does not implement with.\n"
+        "    if [ \"$2\" = user ]; then\n"
+        "      echo \"${STUB_LOGIN:-implementer-login}\"\n"
+        "      exit 0\n"
+        "    fi\n"
         "    # args: api repos/{owner}/{repo}/git/ref/heads/NAME --jq .object.sha\n"
         "    # The live base tip comes from $STUB_DATA/base_ref_tip; the\n"
         "    # PR's baseRefOid stands in when no file says otherwise, as\n"
@@ -379,7 +396,8 @@ def install_fixtures(data_dir: Path, scenario: str, oid: str,
 def run_pr_ready(worktree: Path, stub_path: Path, data_dir: Path,
                  *extra: str,
                  finder: str | None = None,
-                 condense: bool = False) -> subprocess.CompletedProcess:
+                 condense: bool = False,
+                 extra_env: dict | None = None) -> subprocess.CompletedProcess:
     """Run pr-ready with the stubs first on PATH and STUB_DATA at the
     scenario. ``finder`` overrides CONDENSE_PROSE, a missing path standing
     for a finder that is not installed. ``condense`` runs the diff pass,
@@ -393,7 +411,18 @@ def run_pr_ready(worktree: Path, stub_path: Path, data_dir: Path,
     else:
         env["CONDENSE_PROSE"] = finder
     env.pop("PR_READY_BASE", None)
+    env.pop("ROLES_CONFIG", None)
     env["HOME"] = str(worktree.parent)
+    if extra_env:
+        env.update(extra_env)
+    if "ROLES_CONFIG" not in env:
+        # The binding the comment-free question is asked of: a default
+        # that names an ordinary repository, so a scenario that wants a
+        # refusal says so in extra_env.
+        binding = data_dir / "roles.toml"
+        if not binding.exists():
+            roles_file(binding)
+        env["ROLES_CONFIG"] = str(binding)
     return subprocess.run(
         ["bash", str(PR_READY), "42", str(worktree),
          *([] if condense else ["--no-condense"]), *extra],
@@ -620,6 +649,149 @@ def main() -> int:
                         f"--no-verify annotation lists local gates that "
                         f"did not run: {gates_line[0]!r}"
                     )
+
+            # A comment-free repository: the annotation never reaches
+            # the PR. It is written to a file under the run directory,
+            # the path is printed, and the PR is still promoted.
+            cf_bin = tmp / "cfbin"
+            cf_bin.mkdir()
+            for name in ("gate-verify", "find_prose.py"):
+                shutil.copy(bin_dir / name, cf_bin / name)
+            cf_gh = cf_bin / "gh"
+            cf_gh.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [ \"$1\" = repo ]; then echo example-org/public; exit 0; fi\n"
+                f'exec "{bin_dir / "gh"}" "$@"\n'
+            )
+            cf_gh.chmod(0o755)
+            cf_state = tmp / "cf-state"
+            data = tmp / "data_never_started_comment_free"
+            data.mkdir()
+            install_fixtures(data, "never_started", oid, branch)
+            r = run_pr_ready(
+                worktree, cf_bin, data, "--no-verify",
+                extra_env={
+                    "AGENT_STATE_DIR": str(cf_state),
+                    "ROLES_CONFIG": str(roles_file(
+                        tmp / "cf-roles.toml",
+                        comment_free=("example-org/public",))),
+                })
+            if r.returncode != 0:
+                failures.append(
+                    f"never_started comment-free should promote: "
+                    f"rc={r.returncode} stderr={r.stderr.strip()!r}"
+                )
+            elif (data / "comment_body.txt").exists():
+                failures.append(
+                    "never_started comment-free posted an annotation: "
+                    f"{(data / 'comment_body.txt').read_text()!r}"
+                )
+            elif not (data / "ready_called").exists():
+                failures.append(
+                    "never_started comment-free did not call `gh pr ready`"
+                )
+            else:
+                annotation = cf_state / "pr-ready" / "pr-42-annotation.md"
+                if not annotation.is_file():
+                    failures.append(
+                        f"no annotation file under the run directory: "
+                        f"{cf_state!r} stdout={r.stdout!r}"
+                    )
+                else:
+                    if "bench" not in annotation.read_text():
+                        failures.append(
+                            "the kept annotation does not name the "
+                            "never-started check"
+                        )
+                    if str(annotation) not in r.stdout:
+                        failures.append(
+                            f"the annotation path was not printed: "
+                            f"stdout={r.stdout!r}"
+                        )
+
+            # The login this run would act as has to be one of the
+            # repository's implementers; any other refuses before the
+            # promotion and the annotation.
+            data = tmp / "data_wrong_login"
+            data.mkdir()
+            install_fixtures(data, "all_pass", oid, branch)
+            r = run_pr_ready(worktree, bin_dir, data,
+                             extra_env={"STUB_LOGIN": "somebody-else"})
+            if r.returncode == 0:
+                failures.append(
+                    "a login outside the implementers promoted the PR"
+                )
+            elif "not an implementer" not in r.stderr:
+                failures.append(
+                    f"the wrong login is not named: {r.stderr.strip()!r}"
+                )
+            elif (data / "ready_called").exists():
+                failures.append("the wrong login promoted the PR")
+            elif (data / "comment_body.txt").exists():
+                failures.append("the wrong login posted an annotation")
+
+            # A repository the script cannot name refuses: it will not
+            # post an annotation it cannot check against a policy.
+            data = tmp / "data_repo_view_fails"
+            data.mkdir()
+            install_fixtures(data, "never_started", oid, branch)
+            (data / "gh_repo_view_fail").write_text("")
+            r = run_pr_ready(worktree, bin_dir, data)
+            if r.returncode == 0:
+                failures.append(
+                    "repo view failing should refuse, not post: "
+                    f"rc={r.returncode} stderr={r.stderr.strip()!r}"
+                )
+            elif "could not tell which repository" not in r.stderr:
+                failures.append(
+                    f"repo view failure does not name the cause: "
+                    f"{r.stderr.strip()!r}"
+                )
+            elif (data / "comment_body.txt").exists():
+                failures.append(
+                    "repo view failing still posted an annotation"
+                )
+
+            # An unreadable binding refuses the same way: the policy is
+            # unknown, so nothing is posted.
+            data = tmp / "data_binding_unreadable"
+            data.mkdir()
+            install_fixtures(data, "never_started", oid, branch)
+            r = run_pr_ready(worktree, bin_dir, data, "--no-verify",
+                             extra_env={"ROLES_CONFIG": str(
+                                 tmp / "absent-binding.toml")})
+            if r.returncode == 0:
+                failures.append(
+                    "an unreadable binding should refuse, not post"
+                )
+            elif "could not be read" not in r.stderr:
+                failures.append(
+                    f"an unreadable binding does not name the cause: "
+                    f"{r.stderr.strip()!r}"
+                )
+            elif (data / "comment_body.txt").exists():
+                failures.append(
+                    "an unreadable binding still posted an annotation"
+                )
+
+            # An ordinary repository still posts its annotation; a leaked
+            # binding variable would break the run here.
+            data = tmp / "data_ordinary_binding"
+            data.mkdir()
+            install_fixtures(data, "never_started", oid, branch)
+            r = run_pr_ready(worktree, bin_dir, data, "--no-verify")
+            if r.returncode != 0:
+                failures.append(
+                    f"an ordinary binding should promote: "
+                    f"rc={r.returncode} stderr={r.stderr.strip()!r}"
+                )
+            elif not (data / "comment_body.txt").exists():
+                failures.append("an ordinary binding posted no annotation")
+            elif "integer expression expected" in r.stderr:
+                failures.append(
+                    f"the binding's variables leaked into the script: "
+                    f"{r.stderr.strip()!r}"
+                )
 
             # Mixed: one check failed for real (steps present), one
             # never started (steps empty). The issue calls this the case
@@ -1616,9 +1788,10 @@ def main() -> int:
                 log = data / "gh.log"
                 api_calls = []
                 if log.exists():
+                    # The login question is about who acts, not the CI.
                     api_calls = [
                         ln for ln in log.read_text().splitlines()
-                        if ln.startswith("api")
+                        if ln.startswith("api") and ln != "api user --jq .login"
                     ]
                 if api_calls:
                     failures.append(

@@ -572,10 +572,15 @@ class Harness:
 
 @dataclass(frozen=True)
 class Repo:
-    """A repository and the checkout its worktrees are cut from."""
+    """A repository and the checkout its worktrees are cut from.
+
+    A gh config directory named here is set in the lane's window, and
+    every gh call in it acts as the login that directory holds.
+    """
 
     name: str
     clone: Path
+    gh_config_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -762,7 +767,15 @@ def load_config(path: Path | None = None) -> Config:
         clone = body.get("clone")
         if not isinstance(clone, str) or not clone:
             raise Refusal("repo", f"repository {name} does not name a clone")
-        repos[name] = Repo(name, Path(clone).expanduser())
+        gh_config_dir = None
+        if "gh_config_dir" in body:
+            directory = body["gh_config_dir"]
+            if not isinstance(directory, str) or not directory:
+                raise Refusal("repo",
+                              f"repository {name} does not name a gh config "
+                              "directory in gh_config_dir")
+            gh_config_dir = Path(directory).expanduser()
+        repos[name] = Repo(name, Path(clone).expanduser(), gh_config_dir)
 
     keeper = section(raw, "keeper", path)
     url = keeper.get("url")
@@ -2182,9 +2195,21 @@ class Spawn:
                 "new-window", "-d", "-P", "-F", "#{window_id}",
                 "-t", f"{self.req.tmux_session}:", "-n", self.req.window,
                 "-c", self.req.worktree, "-e",
-                f"LANE_LEASE={self.lease_id}").strip()
+                f"LANE_LEASE={self.lease_id}",
+                *self._gh_config_dir_args()).strip()
         except CommandError as exc:
             raise StepFailure("window", exc.detail()) from exc
+
+    def _gh_config_dir_args(self) -> list[str]:
+        """The `-e GH_CONFIG_DIR` a repository's entry names, or no flag.
+
+        A repository whose implementer is a login of its own names the
+        gh config directory that holds it.
+        """
+        repo = self.cfg.repos.get(self.req.repo)
+        if repo is None or repo.gh_config_dir is None:
+            return []
+        return ["-e", f"GH_CONFIG_DIR={repo.gh_config_dir}"]
 
     def undo_window(self) -> None:
         """Close the window.
@@ -2376,10 +2401,16 @@ def resume_lane(client: KeeperClient, agent: Agent, cfg: Config,
         # The window may open before the call that carries it is cut
         # short, so the flag goes up first.
         window_opened = True
+        gh_env: list[str] = []
+        repo = cfg.repos.get(lease["repo"])
+        if repo is not None and repo.gh_config_dir is not None:
+            # Beside the lease, as on spawn: every gh call in the lane
+            # then acts as the login that directory holds.
+            gh_env = ["-e", f"GH_CONFIG_DIR={repo.gh_config_dir}"]
         code, _, err = agent.run(["lane-agent", "tmux", "new-window", "-d",
                                   "-t", f"{lease['tmux_session']}:", "-n",
                                   lease["window"], "-c", str(worktree), "-e",
-                                  f"LANE_LEASE={lease['id']}"])
+                                  f"LANE_LEASE={lease['id']}", *gh_env])
         if code != 0:
             raise StepFailure("window", CommandError(["tmux", "new-window"],
                                                       code, err).detail())

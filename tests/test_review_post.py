@@ -17,6 +17,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOL = REPO_ROOT / "bin" / "review-post"
+from roles_fixture import roles_file  # noqa: E402
 
 GH_STUB = textwrap.dedent("""\
     #!/usr/bin/env python3
@@ -154,7 +155,8 @@ def finding(line: int, snippet: str, body: str = "This line is wrong."
 
 def run_tool(clone: Path, state_path: Path, findings: list, head: str,
              *, event: str = "REQUEST_CHANGES", body: str | None = None,
-             dry_run: bool = False) -> subprocess.CompletedProcess:
+             dry_run: bool = False,
+             roles_config: Path | None = None) -> subprocess.CompletedProcess:
     findings_path = state_path.parent / "findings.json"
     findings_path.write_text(json.dumps(findings))
     args = [str(TOOL), "owner/repo", "1", str(findings_path),
@@ -172,6 +174,16 @@ def run_tool(clone: Path, state_path: Path, findings: list, head: str,
         "PYTHONDONTWRITEBYTECODE": "1",
         "TMPDIR": str(state_path.parent),
     }
+    # The binding the comment-free question is asked of: a default that
+    # names an ordinary repository, so a host's own binding never answers
+    # for the test, and a case that wants another one names it.
+    env.pop("ROLES_CONFIG", None)
+    binding = roles_config
+    if binding is None:
+        binding = state_path.parent / "roles.toml"
+        if not binding.exists():
+            roles_file(binding, owners={"owner": "the-owner"})
+    env["ROLES_CONFIG"] = str(binding)
     return subprocess.run(args, capture_output=True, text=True, env=env,
                           timeout=60)
 
@@ -418,6 +430,75 @@ def test_the_owner_can_name_the_comment_event():
         assert result.returncode == 0, result.stderr
         payload = state(state_path)["posts"][0]
         assert payload["event"] == "COMMENT", payload
+
+
+def test_a_comment_free_repository_takes_only_a_bare_approval():
+    # The repository's policy keeps every other review off the pull
+    # request: findings, a body and another event are all refused.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, head, _, _ = make_repository(tmp)
+        state_path = write_state(tmp, head)
+        write_gh_stub(tmp)
+        binding = roles_file(
+            tmp / "roles.toml", owners={"owner": "the-owner"},
+            comment_free=("owner/repo",))
+        refused = run_tool(clone, state_path, [
+            finding(2, "two changed", "First problem."),
+        ], head, roles_config=binding)
+        assert refused.returncode != 0, (
+            f"findings were posted in a comment-free repository: "
+            f"{refused.stdout!r}")
+        assert "comment-free" in refused.stderr, refused.stderr
+        assert not state(state_path)["posts"], state(state_path)["posts"]
+
+        with_body = run_tool(clone, state_path, [], head, event="APPROVE",
+                             body="Looks good.", roles_config=binding)
+        assert with_body.returncode != 0, (
+            f"a body was posted in a comment-free repository: "
+            f"{with_body.stdout!r}")
+        assert not state(state_path)["posts"], state(state_path)["posts"]
+
+        bare = run_tool(clone, state_path, [], head, event="APPROVE",
+                        roles_config=binding)
+        assert bare.returncode == 0, bare.stderr
+        posts = state(state_path)["posts"]
+        assert len(posts) == 1 and posts[0]["event"] == "APPROVE" \
+            and not posts[0]["body"] and not posts[0]["comments"], posts
+
+
+def test_an_unreadable_binding_refuses_rather_than_post():
+    # The policy is unknown, so the review is refused: posting as though
+    # the repository were ordinary would put words on a pull request the
+    # operator may have kept them off.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, head, _, _ = make_repository(tmp)
+        state_path = write_state(tmp, head)
+        write_gh_stub(tmp)
+        result = run_tool(clone, state_path, [], head, event="APPROVE",
+                          roles_config=tmp / "absent-binding.toml")
+        assert result.returncode != 0, (
+            f"the review was posted with no binding to read: "
+            f"{result.stdout!r}")
+        assert "could not be read" in result.stderr, result.stderr
+        assert "comment-free" in result.stderr, result.stderr
+        assert not state(state_path)["posts"], state(state_path)["posts"]
+
+
+def test_an_ordinary_repository_still_posts_its_findings():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, head, _, _ = make_repository(tmp)
+        state_path = write_state(tmp, head)
+        write_gh_stub(tmp)
+        binding = roles_file(tmp / "roles.toml",
+                             owners={"owner": "the-owner"})
+        result = run_tool(clone, state_path, [
+            finding(2, "two changed", "First problem."),
+        ], head, roles_config=binding)
+        assert result.returncode == 0, result.stderr
+        assert len(state(state_path)["posts"]) == 1
 
 
 def main() -> int:

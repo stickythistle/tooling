@@ -326,7 +326,8 @@ def write_stubs(bin_dir: Path) -> Path:
 
 
 def write_binding(path: Path, backend: Path, *, candidates, policy="fixed",
-                  models=None, owner_model=None, backends=None) -> Path:
+                  models=None, owner_model=None, backends=None,
+                  comment_free=None) -> Path:
     """A binding the check reads: the candidates, the policy, the backends."""
     kinds = backends if backends is not None else {
         "stub": {"command": f"bash {backend} {{arg}} {{prompt}} {{out}}",
@@ -342,6 +343,7 @@ def write_binding(path: Path, backend: Path, *, candidates, policy="fixed",
         candidates=candidates,
         backends=kinds,
         owner_model=owner_model,
+        comment_free=comment_free,
     )
 
 
@@ -881,6 +883,59 @@ def main() -> int:
                  f"rc={r.returncode} stderr={r.stderr.strip()!r}")
         elif not (data / "ready_called").exists():
             fail(failures, "no findings: the PR was not promoted")
+
+        # Scenario 10b: a comment-free repository. The review comes back
+        # to the caller and nothing is posted: no posted_review.json, a
+        # ledger row with no findings posted, and the run still passes
+        # with no findings to answer.
+        data = tmp / "data_no_findings_comment_free"
+        install(data, oid, branch)
+        binding = write_binding(
+            tmp / "roles_cf.toml", backend,
+            candidates=[{"backend": "stub:one", "model": "model-b"}],
+            owner_model="model-b", comment_free=(REPO_SLUG,))
+        r = run_pr_ready(worktree, bin_dir, data, binding,
+                         "--teammate", "--implementer-model", "model-a")
+        if posted_review(data):
+            fail(failures, "comment-free: a review was posted",
+                 json.dumps(posted_review(data)))
+        rows = ledger_rows(data / "ledger.jsonl")
+        if not rows or rows[-1].get("posted") != 0:
+            fail(failures, "comment-free: the ledger row",
+                 json.dumps(rows))
+        if "comment-free" not in r.stderr:
+            fail(failures, "comment-free: the run did not say so",
+                 r.stderr.strip())
+        if r.returncode != 0:
+            fail(failures, "comment-free: the run refused",
+                 f"rc={r.returncode} stderr={r.stderr.strip()!r}")
+        elif not (data / "ready_called").exists():
+            fail(failures, "comment-free: the PR was not promoted")
+
+        # Scenario 10c: a comment-free repository with findings. Nothing
+        # is posted; the review is returned to the caller, and the run
+        # refuses while the findings are unanswered.
+        data = tmp / "data_findings_comment_free"
+        install(data, oid, branch)
+        (data / "findings.json").write_text(json.dumps(TWO_FINDINGS))
+        binding = write_binding(
+            tmp / "roles_cf_findings.toml", backend,
+            candidates=[{"backend": "stub:one", "model": "model-b"}],
+            owner_model="model-b", comment_free=(REPO_SLUG,))
+        r = run_pr_ready(worktree, bin_dir, data, binding,
+                         "--teammate", "--implementer-model", "model-a")
+        if posted_review(data):
+            fail(failures, "comment-free findings: a review was posted",
+                 json.dumps(posted_review(data)))
+        if r.returncode == 0:
+            fail(failures, "comment-free findings: the run passed",
+                 r.stdout)
+        elif "to answer" not in r.stderr:
+            fail(failures, "comment-free findings: the refusal does not "
+                 "name the findings", r.stderr.strip())
+        if '"comments"' not in r.stderr or '"body"' not in r.stderr:
+            fail(failures, "comment-free findings: the review was not "
+                 "returned to the caller", r.stderr.strip())
 
         # Scenario 11: the placeholders in the command template are
         # quoted, so a path with a space reaches the backend whole.

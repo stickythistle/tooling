@@ -3610,6 +3610,75 @@ def test_spawn_session(env: Env) -> list[str]:
     return failures
 
 
+def test_spawn_gh_config_dir(env: Env) -> list[str]:
+    """A repository that names a gh config dir gets it in its window.
+
+    The directory is set beside the lease on spawn and on resume, so
+    every gh call in the lane acts as the login it holds.
+    """
+    failures = []
+    gh_dir = env.worktree_root / "gh-config"
+    gh_dir.mkdir(parents=True, exist_ok=True)
+    cfg = env.default_config()
+    cfg["repos"][REPO]["gh_config_dir"] = str(gh_dir)
+    env.write_config(cfg)
+    result = env.spawn(5)
+    if result.returncode != 0:
+        return [f"gh config dir: the spawn failed: {result.stderr.strip()!r}"]
+    lease = env.leases()[0]
+    windows = window_lines(env)
+    if len(windows) != 1 \
+            or f"-e LANE_LEASE={lease['id']}" not in windows[0] \
+            or f"-e GH_CONFIG_DIR={gh_dir}" not in windows[0]:
+        failures.append(f"gh config dir: the window does not carry it: "
+                        f"{windows}")
+    stop_lane(env, 5)
+    resumed = env.run("resume", str(lease["id"]))
+    if resumed.returncode != 0:
+        failures.append(f"gh config dir: the resume failed: "
+                        f"{resumed.stderr.strip()!r}")
+        return failures
+    windows = window_lines(env)
+    if len(windows) != 2 \
+            or f"-e GH_CONFIG_DIR={gh_dir}" not in windows[1] \
+            or f"-e LANE_LEASE={lease['id']}" not in windows[1]:
+        failures.append(f"gh config dir: the resumed window does not "
+                        f"carry it: {windows[1:]}")
+    return failures
+
+
+def test_spawn_expands_a_tilde_in_gh_config_dir(env: Env) -> list[str]:
+    """A `~` in gh_config_dir is expanded, as it is for `clone`."""
+    failures = []
+    cfg = env.default_config()
+    cfg["repos"][REPO]["gh_config_dir"] = "~/.config/gh-example-human"
+    env.write_config(cfg)
+    result = env.spawn(5)
+    if result.returncode != 0:
+        return [f"gh config tilde: the spawn failed: "
+                f"{result.stderr.strip()!r}"]
+    windows = window_lines(env)
+    wanted = f"-e GH_CONFIG_DIR={env.home}/.config/gh-example-human"
+    if len(windows) != 1 or wanted not in windows[0]:
+        failures.append(f"gh config tilde: the window carries the literal "
+                        f"tilde: {windows}")
+    return failures
+
+
+def test_spawn_without_gh_config_dir(env: Env) -> list[str]:
+    """A repository that names no gh config dir opens its window as before."""
+    failures = []
+    result = env.spawn(5)
+    if result.returncode != 0:
+        return [f"no gh config dir: the spawn failed: "
+                f"{result.stderr.strip()!r}"]
+    windows = window_lines(env)
+    if len(windows) != 1 or "GH_CONFIG_DIR" in windows[0]:
+        failures.append(f"no gh config dir: the window carries one: "
+                        f"{windows}")
+    return failures
+
+
 def test_harness_without_session(env: Env) -> list[str]:
     """A harness that cannot resume is refused when the settings are read.
 
@@ -7970,6 +8039,9 @@ CASES = [
     ("finish-continuation-refs-spelling",
      test_finish_continuation_refs_spelling),
     ("spawn-session", test_spawn_session),
+    ("spawn-gh-config-dir", test_spawn_gh_config_dir),
+    ("spawn-without-gh-config-dir", test_spawn_without_gh_config_dir),
+    ("spawn-gh-config-dir-tilde", test_spawn_expands_a_tilde_in_gh_config_dir),
     ("harness-without-session", test_harness_without_session),
     ("old-database-session", test_old_database_session),
     ("resume", test_resume),

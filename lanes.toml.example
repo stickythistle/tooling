@@ -92,3 +92,10 @@ launch = "~/claude-lane/claude-lane.sh {window} {profile} {session}"
 
 [repos."stickythistle/tooling"]
 clone = "~/tooling-fixpr"
+
+# The gh configuration the lane's window opens with, on spawn and on
+# resume: every gh call in the lane then acts as the login it holds.
+# `~` is expanded, as it is for `clone`.
+[repos."example-org/public-repo"]
+clone = "~/public-repo"
+gh_config_dir = "~/.config/gh-example-human"

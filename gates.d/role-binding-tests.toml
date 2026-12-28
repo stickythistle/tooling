@@ -6,5 +6,5 @@
 
 [[gates]]
 name = "role binding tests"
-when = '^(lib/roles\.py|tests/test_roles\.py|roles\.toml\.example|lib/common\.sh|bin/merge-check|bin/pr-loop-gate)$'
+when = '^(lib/roles\.py|tests/test_roles\.py|tests/roles_fixture\.py|roles\.toml\.example|lib/common\.sh|bin/merge-check|bin/pr-loop-gate)$'
 run = "python3 tests/test_roles.py"

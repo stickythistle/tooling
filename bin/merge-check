@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 import review_threads  # noqa: E402
 import roles  # noqa: E402
-from merge_check import MergeOutcome, decide  # noqa: E402
+from merge_check import (MergeOutcome, check_comment_free, decide)  # noqa: E402
 from pr_gate import failed_check_names, pending_checks  # noqa: E402
 
 
@@ -571,6 +571,16 @@ def main(argv: list[str] | None = None) -> int:
         except review_threads.ThreadFetchError as exc:
             raise FetchError(str(exc)) from exc
 
+        # A comment-free repository: the PR carries nothing but the
+        # owner's approval, and anything else on it keeps it unmergeable.
+        # The owner is the binding's, not --reviewer's.
+        comment_free_failures = None
+        if binding.comment_free_repo(repo):
+            comment_free_failures = check_comment_free(
+                list(issue_comments) if isinstance(issue_comments, list) else [],
+                list(inline_comments) if isinstance(inline_comments, list) else [],
+                reviews, binding.owner_login(repo))
+
         if args.name and args.email:
             expected_name, expected_email = args.name, args.email
         else:
@@ -601,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
             threads=threads,
             labels=labels,
             unanswered=unanswered,
+            comment_free_failures=comment_free_failures,
         )
     except FetchError as exc:
         print(f"ERR {exc}", file=sys.stderr)

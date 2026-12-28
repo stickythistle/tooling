@@ -3,5 +3,5 @@
 
 [[gates]]
 name = "pr-ready tests"
-when = '^(bin/pr-ready|tests/test_pr_ready\.py|tests/fixtures/gh_.*\.json|skills/condense-prose/find_prose\.py)$'
+when = '^(bin/pr-ready|lib/roles\.py|tests/roles_fixture\.py|tests/test_pr_ready\.py|tests/fixtures/gh_.*\.json|skills/condense-prose/find_prose\.py)$'
 run = "python3 tests/test_pr_ready.py"

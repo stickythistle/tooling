@@ -235,8 +235,10 @@ def setup(tmp: Path, *, body="Closes #7.", lane="commit", gate_rc=0,
         FAKE_REPLIES=str(replies_src),
         # The role binding: the identity the verifier expects, not the
         # worktree's own user.name/user.email.
-        ROLES_CONFIG=str(roles_file(tmp / "roles.toml",
-                                    owners={tmp.name: "the-owner"})))
+        ROLES_CONFIG=str(roles_file(
+            tmp / "roles.toml",
+            owners={tmp.name: "the-owner", repo.split("/")[0]: "the-owner"},
+            logins=("implementer",))))
     return wt, origin, head, env, ledger_dir
 
 
@@ -385,6 +387,107 @@ def test_a_reply_naming_a_commit_the_branch_lacks_is_skipped():
         assert r.returncode == 0, r.stderr
         assert ledger(ld)[-1]["replied"] == 1
         assert "naming a commit the branch does not have" in r.stderr
+
+
+def test_an_unreadable_binding_refuses_the_round_before_any_post():
+    # The binding is read before any write: a round that cannot tell
+    # who it posts as refuses.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        wt, _, _, env, ld = setup(tmp, lane="answer")
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles-unreadable.toml", owners={"somebody": "x"}))
+        r = run(env, wt)
+        assert r.returncode == 2, (r.stdout, r.stderr)
+        assert "could not be read" in r.stderr, r.stderr
+        assert not [c for c in gh_calls(tmp) if "-X" in c], gh_calls(tmp)
+        assert not _ledger_path(ld).exists()
+
+
+def test_a_repository_holds_the_round_to_its_own_implementers():
+    # The login the round would act as has to be one of the repository's
+    # implementers: a repository held to one login gets no other.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        wt, _, _, env, ld = setup(tmp, lane="answer", user_login="solo-lane")
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles-solo.toml",
+            owners={"owner": "the-owner", tmp.name: "the-owner"},
+            logins=("implementer", "solo-lane"),
+            logins_by_repo={REPO: ("solo-lane",)}))
+        r = run(env, wt)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        wt, _, _, env, ld = setup(tmp, lane="answer", user_login="other-lane")
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles-solo.toml",
+            owners={"owner": "the-owner", tmp.name: "the-owner"},
+            logins=("implementer", "solo-lane", "other-lane"),
+            logins_by_repo={REPO: ("solo-lane",)}))
+        r = run(env, wt)
+        assert r.returncode == 2, (r.stdout, r.stderr)
+        assert "not an implementer" in r.stderr, r.stderr
+        assert "solo-lane" in r.stderr, r.stderr
+        assert not [c for c in gh_calls(tmp) if "-X" in c], gh_calls(tmp)
+        assert not _ledger_path(ld).exists()
+
+
+def test_a_comment_free_repository_keeps_its_replies_local():
+    # Nothing is posted: the replies stay in the run directory, the
+    # verdict travels in the ledger, and the exit status is the one the
+    # round would have had with the posts made.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        wt, origin, head, env, ld = setup(tmp, lane="answer", replies=[
+            {"comment_id": 11, "body": "Left as is: file.txt:1 already says start."}])
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles-cf.toml",
+            owners={"owner": "the-owner", tmp.name: "the-owner"},
+            logins=("implementer",),
+            comment_free=(REPO,)))
+        r = run(env, wt)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        entry = ledger(ld)[-1]
+        assert entry["verdict"] == "answered", entry
+        work = Path(entry["work"])
+        assert (work / "replies.json").is_file(), (
+            f"replies.json is not in the run directory: {work}")
+        assert "comment-free" in r.stderr, r.stderr
+        posts = [c for c in gh_calls(tmp)
+                 if "-X" in c or c[:2] == ["pr", "comment"]]
+        assert not posts, posts
+
+
+def test_a_comment_free_repository_posts_no_round_summary():
+    # A round that pushes still posts no summary comment: the ledger and
+    # the log carry the verdict.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        wt, origin, head, env, ld = setup(tmp, lane="commit")
+        env["ROLES_CONFIG"] = str(roles_file(
+            tmp / "roles-cf.toml",
+            owners={"owner": "the-owner", tmp.name: "the-owner"},
+            logins=("implementer",),
+            comment_free=(REPO,)))
+        r = run(env, wt)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        entry = ledger(ld)[-1]
+        assert entry["verdict"] == "pushed" and entry["pushed"] is True, entry
+        assert "comment-free" in r.stderr, r.stderr
+        posts = [c for c in gh_calls(tmp)
+                 if "-X" in c or c[:2] == ["pr", "comment"]]
+        assert not posts, posts
+
+
+def test_an_ordinary_repository_still_posts_its_replies():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        wt, origin, head, env, ld = setup(tmp, lane="answer")
+        r = run(env, wt)
+        assert r.returncode == 0, r.stderr
+        posts = [c for c in gh_calls(tmp) if "-X" in c]
+        assert posts and posts[0][3].endswith("/comments/11/replies"), posts
 
 
 def test_models_come_from_the_runtime_command_or_are_null():
@@ -773,7 +876,11 @@ def test_clone_is_chosen_per_repo_via_PIPELINE_REPO_owner_name():
             FAKE_GH_DATA=str(data),
             FAKE_LANE="answer",
             FAKE_REPLIES=str(replies_src),
-            PIPELINE_WT_ROOT=str(tmp / "wt-root"))
+            PIPELINE_WT_ROOT=str(tmp / "wt-root"),
+            ROLES_CONFIG=str(roles_file(
+                tmp / "roles.toml",
+                owners={"owner": "the-owner", tmp.name: "the-owner"},
+                logins=("implementer",))))
         # Implementer and gate stand-ins in the env.
         fakebin = tmp / "fakebin"
         fakebin.mkdir()
@@ -821,7 +928,8 @@ def test_author_override_is_reauthored_before_push():
         # that is neither t nor Wrong Author.
         env["ROLES_CONFIG"] = str(roles_file(
             tmp / "roles.toml",
-            owners={tmp.name: "the-owner"},
+            owners={tmp.name: "the-owner", "owner": "the-owner"},
+            logins=("implementer",),
             identity=("Expected", "expected@example.invalid")))
         r = run(env, wt)
         assert r.returncode == 0, (
@@ -851,7 +959,8 @@ def test_refuse_setting_refuses_with_commit_name_and_nothing_pushed():
         wt, origin, head, env, ld = setup(tmp, lane="commit_with_author")
         env["ROLES_CONFIG"] = str(roles_file(
             tmp / "roles.toml",
-            owners={tmp.name: "the-owner"},
+            owners={tmp.name: "the-owner", "owner": "the-owner"},
+            logins=("implementer",),
             identity=("Expected", "expected@example.invalid")))
         env["LANE_GIT_IDENTITY"] = "refuse"
         r = run(env, wt)

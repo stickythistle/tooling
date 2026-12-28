@@ -36,9 +36,10 @@ def quoted(value: str) -> str:
 
 
 def roles_file(path: Path, *, owners=DEFAULT_OWNERS, logins=DEFAULT_LOGINS,
-               identity=DEFAULT_IDENTITY, identity_by_repo=None, models=None,
-               teammate=False, policy="round-robin", candidates=None,
-               backends=None, owner_model=None) -> Path:
+               logins_by_repo=None, comment_free=None, identity=DEFAULT_IDENTITY,
+               identity_by_repo=None, models=None, teammate=False,
+               policy="round-robin", candidates=None, backends=None,
+               owner_model=None) -> Path:
     """Write a roles.toml, with every value the case names.
 
     A table a case leaves out is left out: the file under test is the one
@@ -56,6 +57,17 @@ def roles_file(path: Path, *, owners=DEFAULT_OWNERS, logins=DEFAULT_LOGINS,
     lines.append(f"identity = {{ name = {quoted(name)}, "
                  f"email = {quoted(email)} }}")
     lines.append("")
+    if logins_by_repo:
+        lines.append("[implementer.logins_by_repo]")
+        for repo, repo_logins in logins_by_repo.items():
+            lines.append(f"{quoted(repo)} = ["
+                         + ", ".join(quoted(l) for l in repo_logins) + "]")
+        lines.append("")
+    if comment_free is not None:
+        lines.append("[policy]")
+        lines.append("comment_free = ["
+                     + ", ".join(quoted(r) for r in comment_free) + "]")
+        lines.append("")
     if identity_by_repo:
         for repo, (repo_name, repo_email) in identity_by_repo.items():
             lines.append(f"[implementer.identity_by_repo.{quoted(repo)}]")
