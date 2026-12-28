@@ -28,6 +28,7 @@ A change that repeats what the tree already has, that lands in the wrong shape, 
 - **P1** blocks the merge: a second implementation that conflicts with one in an open pull request or in the tree, a write to another module's table with an invariant, a dual write, a pattern with no symptom named.
 - **P2** is fixed in the same PR: a second implementation of work the tree already does, a value restated where a shared one would do, a name for the wrong thing, work the issue never asked for.
 - **Nit** is optional: the wording of a name, the order two examples sit in.
+- One more copy of a pattern the tree already repeats is Nit: consolidate, or accept it and stop counting. A copy that conflicts with the tree or an open pull request is P1.
 
 The checks that are usually P1:
 
