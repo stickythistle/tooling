@@ -301,10 +301,130 @@ def test_unchanged_file_keeps_its_remote_mtime():
             "full rebuild on every run")
 
 
+def git(cwd: Path, *args: str, env: dict | None = None) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, env=env,
+                          capture_output=True, text=True).stdout
+
+
+def make_lane_worktree(tmpdir: Path, object_format: str = "sha1"):
+    """A clone with a linked worktree one commit ahead of it, as a lane has.
+
+    Returns the worktree and what the agent host's git says in it.
+    """
+    clone = tmpdir / "clone"
+    clone.mkdir()
+    (clone / "gates.toml").write_text(
+        "[[task]]\n"
+        'name = "bench"\n'
+        'role = "builder"\n'
+        'command = "true"\n'
+    )
+    for args in (
+        ["init", "-q", f"--object-format={object_format}"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "-A"],
+        ["commit", "-q", "-m", "init"],
+        ["worktree", "add", "-q", "-b", "lane", str(tmpdir / "lane-wt")],
+    ):
+        git(clone, *args)
+    wt = (tmpdir / "lane-wt").resolve()
+    (wt / "lane.txt").write_text("the lane's change\n")
+    git(wt, "add", "lane.txt")
+    git(wt, "commit", "-q", "-m", "lane")
+    local = {
+        "rev-parse": git(wt, "rev-parse", "HEAD"),
+        "log": git(wt, "log", "-1", "--format=%cI"),
+        "ls-files": git(wt, "ls-files", "--cached", "-z"),
+    }
+    assert_pass("the lane is a linked worktree", (wt / ".git").is_file())
+    return clone, wt, local
+
+
+def builder_git(dest: Path, *args: str) -> subprocess.CompletedProcess:
+    """git as a task on the builder runs it: in the synced tree, with no
+    repository above it to fall back on."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CEILING_DIRECTORIES"] = str(dest.parent)
+    return subprocess.run(["git", *args], cwd=dest, env=env,
+                          capture_output=True, text=True)
+
+
+def test_task_in_a_linked_worktree_gets_the_lane_commit_from_git():
+    """The git calls the praxis and hypatia-dev recipes make answer on the
+    builder as they do in the lane's worktree (issue #360).
+
+    The clone is moved away after the sync, so a .git file naming its
+    gitdir cannot answer from this host's paths the way it could not on a
+    real builder.
+    """
+    if not Path("/usr/bin/rsync").exists():
+        print("SKIP lane commit: no /usr/bin/rsync")
+        return
+    for object_format in ("sha1", "sha256"):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            clone, wt, local = make_lane_worktree(tmp, object_format)
+            remote_root = tmp / "remote"
+            fakebin = make_fakebin(tmp)
+            run = run_remote_task(wt, fakebin, remote_root)
+            assert_pass(f"{object_format}: sync succeeds", run.returncode == 0,
+                        f"stdout={run.stdout!r} stderr={run.stderr!r}")
+            clone.rename(tmp / "clone-gone")
+
+            dest = remote_root / "bench" / "lane_wt"
+            for name, args in (
+                ("rev-parse", ["rev-parse", "HEAD"]),
+                ("log", ["log", "-1", "--format=%cI"]),
+                ("ls-files", ["ls-files", "--cached", "-z"]),
+            ):
+                r = builder_git(dest, *args)
+                assert_pass(
+                    f"{object_format}: `git {' '.join(args)}` on the builder "
+                    "answers as in the lane's worktree",
+                    r.returncode == 0 and r.stdout == local[name],
+                    f"rc={r.returncode} got={r.stdout!r} "
+                    f"want={local[name]!r} stderr={r.stderr!r}")
+
+
+def test_agent_host_git_file_never_reaches_the_builder():
+    """The worktree's .git file names a path on the agent host. It must
+    not be synced, and one an earlier run left must be replaced."""
+    if not Path("/usr/bin/rsync").exists():
+        print("SKIP git file: no /usr/bin/rsync")
+        return
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _clone, wt, local = make_lane_worktree(tmp)
+        gitdir_line = (wt / ".git").read_text()
+        remote_root = tmp / "remote"
+        dest = remote_root / "bench" / "lane_wt"
+        dest.mkdir(parents=True)
+        (dest / ".git").write_text(gitdir_line)
+        fakebin = make_fakebin(tmp)
+
+        for attempt in ("first", "second"):
+            run = run_remote_task(wt, fakebin, remote_root)
+            assert_pass(f"{attempt} sync succeeds", run.returncode == 0,
+                        f"stdout={run.stdout!r} stderr={run.stderr!r}")
+            assert_pass(f"{attempt} run: .git on the builder is a directory",
+                        (dest / ".git").is_dir(),
+                        "the agent host's .git file reached the builder")
+            head = (dest / ".git" / "HEAD").read_text()
+            assert_pass(f"{attempt} run: the builder's HEAD is the lane commit",
+                        head == local["rev-parse"], head)
+            leaked = [p for p in dest.rglob("*") if p.is_file()
+                      and "gitdir:" in p.read_text(errors="replace")]
+            assert_pass(f"{attempt} run: no file on the builder names a gitdir",
+                        not leaked, str(leaked))
+
+
 def main() -> int:
     tests = [
         test_stale_mtime_edit_reaches_the_builder_with_a_fresh_mtime,
         test_unchanged_file_keeps_its_remote_mtime,
+        test_task_in_a_linked_worktree_gets_the_lane_commit_from_git,
+        test_agent_host_git_file_never_reaches_the_builder,
     ]
     failures = []
     for t in tests:

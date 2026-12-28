@@ -225,7 +225,7 @@ ssh "$REMOTE" "mkdir -p \$HOME/bench; exec 9>\$HOME/bench/.tree-$NAME.lock; floc
 TREE_SSH=$!
 exec 9>"$TREE_DIR/in"
 TREE_HELD=1
-trap '__rt=$?; if [ "${TREE_HELD:-0}" = 1 ]; then exec 9>&-; fi; if [ -d "${TREE_DIR:-}" ]; then rm -f "$TREE_DIR/in" "$TREE_DIR/out" 2>/dev/null || true; rmdir "$TREE_DIR" 2>/dev/null || true; fi; verdict "$__rt"' EXIT
+trap '__rt=$?; if [ "${TREE_HELD:-0}" = 1 ]; then exec 9>&-; fi; if [ -d "${TREE_DIR:-}" ]; then rm -f "$TREE_DIR/in" "$TREE_DIR/out" 2>/dev/null || true; rm -rf "$TREE_DIR/git" 2>/dev/null || true; rmdir "$TREE_DIR" 2>/dev/null || true; fi; verdict "$__rt"' EXIT
 tree_deadline=$((SECONDS + $LOCK_WAIT))
 until grep -q '^held$' "$TREE_DIR/out" 2>/dev/null; do
 	# A holder that has exited holds nothing, so its death ends the wait.
@@ -297,14 +297,35 @@ if [ -d "$SRC/$TASK_MIGRATOR_DIR" ]; then
 	fi
 fi
 
-# Exclude the fingerprint sentinel the same way target/ is excluded: the
-# file lives on the remote as a side-effect of this tool's own bookkeeping
-# and is not part of the source tree.
-#
-# No `-t`, so a transferred source is newer than the warm target/ and
-# cargo rebuilds it. `--checksum`, so unchanged files are not sent and
-# keep their mtimes.
-rsync -rlpgoD --checksum --delete --exclude 'target/' --exclude '.git/' \
+# A recipe's backtick can ask git for the commit, so the tree gets its own
+# .git: HEAD's commit, marked shallow, and the index, without which
+# `git ls-files` succeeds listing nothing.
+META=$TREE_DIR/git
+git init -q --template= --object-format="$(git -C "$SRC" rev-parse --show-object-format)" "$META"
+if HEAD_SHA=$(git -C "$SRC" rev-parse -q --verify 'HEAD^{commit}'); then
+	copied=$(git -C "$SRC" cat-file commit "$HEAD_SHA" \
+		| git --git-dir="$META/.git" hash-object -t commit -w --stdin)
+	if [ "$copied" != "$HEAD_SHA" ]; then
+		FAIL_REASON="the commit copied for the builder is $copied, not HEAD $HEAD_SHA"
+		echo "remote-task: $FAIL_REASON" >&2
+		exit 1
+	fi
+	printf '%s\n' "$HEAD_SHA" >"$META/.git/HEAD"
+	printf '%s\n' "$HEAD_SHA" >"$META/.git/shallow"
+fi
+INDEX=$(cd "$SRC" && git rev-parse --path-format=absolute --git-path index)
+if [ -f "$INDEX" ]; then
+	cp "$INDEX" "$META/.git/index"
+fi
+# No trailing slash on the source, so rsync replaces a .git file an earlier
+# run left. Before the tree, whose exclude keeps this .git from deletion.
+rsync -rlpgoD --checksum --delete "$META/.git" "$REMOTE:$DEST/"
+
+# The fingerprint sentinel is this tool's own bookkeeping.
+# Without `-t`, a sent source is newer than the warm target/, so cargo
+# rebuilds it; `--checksum` keeps unchanged files' mtimes.
+# '.git' unslashed also matches a worktree's .git file, a host-local gitdir.
+rsync -rlpgoD --checksum --delete --exclude 'target/' --exclude '.git' \
 	--exclude 'node_modules/' --exclude '.migrations-fingerprint' \
 	"$SRC/" "$REMOTE:$DEST/"
 
