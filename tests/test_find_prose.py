@@ -1278,6 +1278,105 @@ def case_protected_addition_is_not_cut(failures: list[str]) -> None:
                  f"{[(b['path'], b['findings']) for b in blocks]}")
 
 
+def _long_block_with_old_findings() -> str:
+    """A ~500-word `///` block whose findings sit on lines a one-line fix does
+    not touch: a negative-space phrase on the first line, a roadmap phrase on
+    the ninth, and a short path line in the middle for the fix to rewrite."""
+    lines = []
+    for n in range(10):
+        if n == 0:
+            body = ("This cache does not survive a node restart "
+                    + " ".join(f"L{n}w{i}" for i in range(50)))
+        elif n == 8:
+            body = ("The eviction order for now "
+                    + " ".join(f"L{n}w{i}" for i in range(50)))
+        elif n == 4:
+            body = "The chart lives in deploy/charts/hypatia/values.yaml"
+        else:
+            body = " ".join(f"L{n}w{i}" for i in range(55))
+        lines.append("/// " + body)
+    return "\n".join(lines) + "\n"
+
+
+def case_diff_one_line_fix_in_old_findings_block_passes(failures: list[str]) -> None:
+    """A clean one-line fix inside a long block that carries pre-existing
+    findings passes: the changed line is judged on its own, and the block's
+    old findings come back as pre-existing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = init_repo(Path(tmp))
+        _setup_comment_in_repo(repo, _long_block_with_old_findings(),
+                               leading="fn first() {}\nfn second() {}\n")
+        text = (repo / "lib.rs").read_text().splitlines(keepends=True)
+        # The path line is the block's fifth line, file line 7 under the two
+        # leading functions.
+        text[6] = "/// The chart lives in deploy/hypatia/values.yaml\n"
+        (repo / "lib.rs").write_text("".join(text))
+        git(repo, "add", "lib.rs")
+        git(repo, "commit", "-q", "-m", "fix one path line")
+
+        proc = run_find_prose("lib.rs", "--diff", "HEAD~1..HEAD", cwd=repo)
+        if proc.returncode != 0:
+            fail(failures, "diff-old-findings: scanner returned non-zero",
+                 f"rc={proc.returncode} stderr={proc.stderr!r}")
+            return
+        blocks = blocks_for(proc)
+        if blocks:
+            fail(failures,
+                 "diff-old-findings: the one-line fix was flagged though the "
+                 "changed line itself is clean",
+                 f"blocks={[(b['path'], b['findings']) for b in blocks]}")
+        text_proc = run_find_prose_text("lib.rs", "--diff", "HEAD~1..HEAD",
+                                        cwd=repo)
+        if "pre-existing" not in text_proc.stdout:
+            fail(failures,
+                 "diff-old-findings: the report did not name the block's "
+                 "findings as pre-existing",
+                 f"stdout={text_proc.stdout[:200]!r}")
+
+
+def case_diff_bad_line_in_old_findings_block_still_fails(failures: list[str]) -> None:
+    """A bad changed line in that same block still fails the run: the changed
+    line is judged on its own, and the findings only the inherited lines
+    carry are still reported as pre-existing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = init_repo(Path(tmp))
+        _setup_comment_in_repo(repo, _long_block_with_old_findings(),
+                               leading="fn first() {}\nfn second() {}\n")
+        text = (repo / "lib.rs").read_text().splitlines(keepends=True)
+        text[6] = "/// The chart does not live in deploy/hypatia/values.yaml\n"
+        (repo / "lib.rs").write_text("".join(text))
+        git(repo, "add", "lib.rs")
+        git(repo, "commit", "-q", "-m", "break one path line")
+
+        proc = run_find_prose("lib.rs", "--diff", "HEAD~1..HEAD", cwd=repo)
+        if proc.returncode != 0:
+            fail(failures, "diff-bad-line-old-findings: scanner returned non-zero",
+                 f"rc={proc.returncode} stderr={proc.stderr!r}")
+            return
+        blocks = blocks_for(proc)
+        mine = [b for b in blocks if b["path"] == "lib.rs"]
+        if len(mine) != 1:
+            fail(failures, "diff-bad-line-old-findings: the block was not "
+                           "reported exactly once",
+                 f"blocks={[(b['path'], b['findings']) for b in blocks]}")
+            return
+        if "negative-space" not in mine[0]["findings"]:
+            fail(failures,
+                 "diff-bad-line-old-findings: the changed line's own finding "
+                 "is missing",
+                 f"findings={mine[0]['findings']!r}")
+        if "oversize" in mine[0]["findings"]:
+            fail(failures,
+                 "diff-bad-line-old-findings: the block's inherited length "
+                 "made it oversize though the diff wrote one line",
+                 f"findings={mine[0]['findings']!r}")
+        if "roadmap" not in mine[0].get("pre_existing", []):
+            fail(failures,
+                 "diff-bad-line-old-findings: the inherited roadmap finding "
+                 "was not reported as pre-existing",
+                 f"pre_existing={mine[0].get('pre_existing', [])!r}")
+
+
 def main() -> int:
     failures: list[str] = []
     case_rust_extension_in_prose_set(failures)
@@ -1294,6 +1393,8 @@ def main() -> int:
     case_diff_deleted_line_inside_comment_is_reported(failures)
     case_diff_deleted_code_line_above_unchanged_comment_not_reported(failures)
     case_diff_deleted_first_line_of_comment_is_reported(failures)
+    case_diff_one_line_fix_in_old_findings_block_passes(failures)
+    case_diff_bad_line_in_old_findings_block_still_fails(failures)
     case_diff_deleted_file_does_not_touch_previous_file(failures)
     case_diff_single_ref_skips_files_main_added_after_fork(failures)
     case_diff_explicit_two_dot_range_keeps_today_behavior(failures)

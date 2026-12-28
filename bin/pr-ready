@@ -40,6 +40,8 @@ Marks PR ready for review, but only if all of these hold:
   - every CI check has finished and passed, OR every non-passing CI check
     never started (zero steps, no log); the latter is promoted with an
     annotation naming which local gates ran
+  - a check run still pending after its workflow job completed is stale:
+    it is named as stale and told to be re-run, not waited on
   - a head with no CI checks at all is refused, unless the repository runs
     no workflows, where no CI applies
   - gate-verify passes on the worktree
@@ -140,7 +142,6 @@ LOCAL_OID=$(git -C "$SRC" rev-parse HEAD)
 # `gh pr checks` exits non-zero for both "failing" and "still running", which are
 # different answers to this question, so read the buckets rather than the code.
 CHECKS=$(gh pr checks "$PR" --json name,bucket,link 2>/dev/null || echo '[]')
-PENDING=$(jq -r '[.[] | select(.bucket=="pending")] | length' <<<"$CHECKS")
 TOTAL=$(jq -r 'length' <<<"$CHECKS")
 
 # A workflow registered by an earlier head stays registered after its
@@ -223,7 +224,32 @@ if [ "$TOTAL" -eq 0 ]; then
 		fi
 	fi
 fi
-[ "$PENDING" -eq 0 ] || refuse "$PENDING CI check(s) still running"
+# A pending check is a job still running or a check run GitHub
+# never finished updating; only the job's state tells them apart. A
+# check whose job cannot be inspected stays running: unproven
+# staleness must not read as a pass.
+STALE=()
+RUNNING=0
+while IFS=$'\t' read -r NAME LINK; do
+	[ -n "$NAME" ] || continue
+	JOB_ID=$(printf '%s' "$LINK" | sed -n 's@.*/actions/runs/[0-9]\+/job/\([0-9]\+\).*@\1@p')
+	JOB_STATUS=""
+	if [ -n "$JOB_ID" ]; then
+		JOB_STATUS=$(gh api "repos/{owner}/{repo}/actions/jobs/$JOB_ID" \
+			--jq .status 2>/dev/null || true)
+	fi
+	if [ "$JOB_STATUS" = "completed" ]; then
+		STALE+=("$NAME")
+	else
+		RUNNING=$((RUNNING + 1))
+	fi
+done < <(jq -r '.[] | select(.bucket=="pending") | [.name, .link] | @tsv' <<<"$CHECKS")
+[ "$RUNNING" -eq 0 ] || refuse "$RUNNING CI check(s) still running"
+if [ ${#STALE[@]} -gt 0 ]; then
+	for NAME in "${STALE[@]}"; do
+		refuse "check run '$NAME' is stale: its workflow job has completed; re-run that job to clear it"
+	done
+fi
 
 # A check with bucket fail/cancel is either "ran and failed" (steps with
 # conclusions, a log to read) or "never started" (empty steps, no log).
