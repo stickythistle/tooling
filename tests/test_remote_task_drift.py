@@ -2499,13 +2499,12 @@ def test_concurrent_reaps_serialise_on_the_reap_lock():
         for tree in ("proj_a", "proj_b", "other"):
             (bench / tree / "target").mkdir(parents=True)
         rm_log = tmp / "rm.log"
-        # The shim logs and stretches each rm without deleting: both runs
-        # must see the stale dir, or the second would find nothing to reap
-        # and the serialisation would be untestable.
+        # The shim logs and stretches each reap's rm without deleting, so
+        # both runs see the stale dir. Only an rm of a target/ is a reap.
         fakebin = _slot_fakebin(tmp, extra={"rm": (
             "#!/bin/sh\n"
-            "case \"$1\" in\n"
-            "  -rf)\n"
+            "case \"$1 $2\" in\n"
+            "  '-rf '*/target)\n"
             f'    echo "start $(date +%s.%N)" >> "{rm_log}"\n'
             "    sleep 2\n"
             f'    echo "end $(date +%s.%N)" >> "{rm_log}"\n'
