@@ -13,6 +13,7 @@ The distributed-architecture section carries the architecture rules, and it name
   - Example: two open pull requests implemented the same attribution with different rules; only one could merge.
   - Example: a new packaging task and a release workflow duplicated the task the repository already had; the version pin could drift between them.
   - Example: a reporter reimplemented the client's send; the client offered only the retrying variant.
+  - Example (stickythistle/praxis#225): `crates/praxis-db/src/treatment_plans.rs:1378–1412` adds a fifth copy of the `seal`/`open` column-encryption wrappers, after `teeth.rs:771` and `visits.rs:639`.
 
 ## Distributed architecture
 
@@ -41,8 +42,16 @@ These checks apply when a change draws a process, service or module boundary: a 
 - **A table with an invariant has one writer.** (distributed architecture)
   - Look at each table whose correctness depends on a rule its owning module enforces: every write to it.
   - The violation is a write from another module. Where a table's correctness depends on rules its owner enforces (a balance that must equal the sum of its movements), a write from outside the owner is a finding.
+  - It is also a finding on a rule only the owner's code keeps, with no schema enforcement, when the change or its risk note names a bypass.
   - Example: a module that writes the balance table another module owns, where the rule that keeps the balance equal to its movements lives in the owner.
+  - Example (stickythistle/praxis#225): `total_fee` (`crates/praxis-db/migrations/0017_treatment_plans.sql:22`) must equal the sum of its plan's items; the repository code (`rewrite_total`) alone keeps it; the schema carries no trigger; the PR's risk note names a row written outside the repository.
   - Source: https://microservices.io/patterns/data/database-per-service.html: the Forces section, some business transactions must enforce invariants that span multiple services; https://microservices.io/patterns/data/shared-database.html: the drawbacks it names, development-time coupling over shared schema changes and runtime coupling between the services.
+
+- **A rule moved from its owner to its callers is a finding.** (distributed architecture)
+  - Look at each rule the change moves out of the function or module that produces the outcome: where it now lives.
+  - The violation is a rule moved from its owner to its callers: every caller must now remember it; one that forgets drops it silently.
+  - Example (stickythistle/hypatia-dev#709): the `placeholder.created` notice moved from `ensure_test_cases` into five callers (`crates/db/src/repo/ingest.rs:502`, `intent.rs:154`, `test_result.rs:355`, `trigger.rs:572`, `catalog.rs:77`); the next caller of `ensure_test_cases` that forgets it drops the event silently.
+  - Source: https://microservices.io/patterns/data/transactional-outbox.html: the Solution section, the service stores the message in the database as part of the transaction that updates the business entities.
 
 - **A cross-module read join is a finding only on a named symptom.** (distributed architecture)
   - Look at each query that joins another module's tables: the symptom it causes.
