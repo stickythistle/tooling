@@ -4180,8 +4180,9 @@ def cmd_report(args: argparse.Namespace) -> int:
     runner = Local()
     failures = 0
     for lease in client.now()["leases"]:
-        if lease["state"] == STARTING:
-            # A lease that is starting waits for its window.
+        if lease["state"] == STARTING or not lease["window_opened_at"]:
+            # A spawn holds its lease busy before the window is recorded,
+            # and a state posted then makes the spawn's `opened` refuse.
             continue
         try:
             state = pane_state_of(runner, lease)
@@ -4196,7 +4197,10 @@ def cmd_report(args: argparse.Namespace) -> int:
                                        pr.number if pr else None, time.time())
             except Exception:
                 stats = None
+            # A resume that restarted the lane since the read keeps its
+            # start: the write lands only on the window that was read.
             post_state(client, lease, state,
+                       opened_at=lease["window_opened_at"],
                        pr=pr.number if pr else None,
                        pr_state=pr.state if pr else None,
                        stats=stats)
