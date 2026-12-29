@@ -55,6 +55,47 @@ const BASH_REFUSALS: { refuses: RegExp | ((command: string) => boolean); reason:
   },
 ];
 
+// Pi gives a bash call no timeout of its own, so a command that blocks (an
+// unread FIFO, a prompt) holds the lane until someone aborts it.
+export const BASH_CEILING_SECONDS = 1800;
+
+const TIMEOUT_OPTION = /^(-v|--verbose|--preserve-status|-[ks]\S+|--(kill-after|signal)=\S+)$/;
+const DURATION = /^(\d+\.?\d*|\.\d+)[smhd]?$/;
+
+// Own timeout: Pi's timeout parameter, or a single `timeout DURATION cmd`.
+// Outside '...', any separator, pipe, redirect, subshell, substitution or
+// $'...' could run past it: a redirect opens a FIFO before timeout starts.
+function hasOwnTimeout(input: { command: string; timeout?: unknown }): boolean {
+  if (typeof input.timeout === "number" && input.timeout > 0) return true;
+  const command = input.command;
+  let quote = "";
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (quote === "'") {
+      if (c === "'") quote = "";
+    } else if (c === "\\") {
+      i++;
+    } else if (c === "`" || (c === "$" && "('".includes(command[i + 1]))) {
+      return false;
+    } else if (quote === '"') {
+      if (c === '"') quote = "";
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (";&|<>()\n".includes(c)) {
+      return false;
+    }
+  }
+  const words = command.trim().split(/\s+/);
+  if (!/^(\S*\/)?timeout$/.test(words[0])) return false;
+  let i = 1;
+  while (i < words.length) {
+    if (TIMEOUT_OPTION.test(words[i])) i++;
+    else if (/^(-[ks]|--(kill-after|signal))$/.test(words[i])) i += 2;
+    else break;
+  }
+  return DURATION.test(words[i] ?? "") && Number.parseFloat(words[i]) > 0 && i + 1 < words.length;
+}
+
 export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event, _ctx) => {
     if (event.toolName === "bash") {
@@ -63,6 +104,11 @@ export default function (pi: ExtensionAPI) {
         if (typeof refuses === "function" ? refuses(command) : refuses.test(command)) {
           return { block: true, reason };
         }
+      }
+      // Pi executes event.input as this hook leaves it (docs/extensions.md, tool_call).
+      if (!hasOwnTimeout(event.input)) {
+        event.input.command = `timeout --kill-after=30 ${BASH_CEILING_SECONDS} bash -c '`
+          + command.replaceAll("'", "'\\''") + "'";
       }
     }
     if (event.toolName === "read" || event.toolName === "write" || event.toolName === "edit") {

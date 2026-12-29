@@ -20,6 +20,9 @@ worktree; that directory is the only place you change anything.
 - Never run `git config` or `sudo`. Reach another host only through the
   repository's own tools, never with `ssh`.
 - A gate's verdict is its last `==>` line. Run gates in the foreground and wait.
+- In a Pi lane, a bash call stops after 30 minutes with exit 124 unless it
+  sets its own timeout. For a command that can run longer, such as a gate,
+  pass Pi's `timeout` parameter.
 - If a tool is broken, report it and stop. Do not repair shared tooling or
   config to get past it.
 - Do not answer review comments on GitHub unless the instruction asks you to.
