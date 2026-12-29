@@ -15,6 +15,8 @@ worktree; that directory is the only place you change anything.
 - Never `git stash`: every worktree of a repository shares one stash list. Get
   an old version of a file with `git show <sha>:<path>`.
 - Remove files by name, never with `rm -rf`.
+- Stop only processes you started, by PID or your own process group. Never
+  `pkill`, `killall` or kill by pattern: other lanes' command lines match it.
 - Never run `git config` or `sudo`. Reach another host only through the
   repository's own tools, never with `ssh`.
 - A gate's verdict is its last `==>` line. Run gates in the foreground and wait.
