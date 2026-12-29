@@ -1,0 +1,18 @@
+[Unit]
+Description=Own the lane record and serve its dashboard
+Documentation=man:lane(1)
+# Runs on the keeper host: one per deployment. lane-dispatch runs where
+# `lane` runs; lane-report and lane-quota-claude run on the agent host. On
+# a single host, all of them run here.
+
+[Service]
+Type=simple
+ExecStart=%h/bin/lane-keeper
+# The settings name the database, under ~/.local/state/agent-tools/, and
+# the address, 127.0.0.1 unless they say otherwise.
+Environment=LANE_KEEPER_CONFIG=%h/.config/agent-tools/lane-keeper.toml
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

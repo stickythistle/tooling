@@ -15,6 +15,7 @@ talks to it over loopback with urllib. The event stream cases hold a
 plain socket instead: a stream runs until one side ends it, and a case
 reads what has arrived up to that moment.
 """
+import base64
 import contextlib
 import hashlib
 import io
@@ -321,6 +322,86 @@ def test_no_token(world: World) -> list[str]:
                 failures.append(f"no token: {method} {path} with the token "
                                 f"{token!r} answered {status}, not 401: "
                                 f"{answer[:120]!r}")
+    return failures
+
+
+def test_browser_login(world: World) -> list[str]:
+    """A browser opens the dashboard with the token as a Basic password.
+
+    A browser sends no bearer token by itself; it asks for a password
+    only when the 401 says how.
+    """
+    failures = []
+
+    def basic(path: str, pair: str) -> tuple[int, str]:
+        request = urllib.request.Request(f"http://127.0.0.1:{world.port}{path}")
+        encoded = base64.b64encode(pair.encode("utf-8")).decode("ascii")
+        request.add_header("Authorization", f"Basic {encoded}")
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status, response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8")
+
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{world.port}/", timeout=30)
+        failures.append("browser login: the dashboard answered without a token")
+    except urllib.error.HTTPError as exc:
+        if not (exc.headers.get("WWW-Authenticate") or "").startswith("Basic"):
+            failures.append("browser login: the 401 does not ask for Basic: "
+                            f"{exc.headers.get('WWW-Authenticate')!r}")
+    status, page = basic("/", f"anyone:{TOKENS['reader']}")
+    if status != 200 or "<html" not in page.lower():
+        failures.append(f"browser login: the reader's password answered "
+                        f"{status}: {page[:120]!r}")
+    for pair in ("anyone:a-token-nobody-has", "anyone:", TOKENS["reader"]):
+        status, _ = basic("/", pair)
+        if status != 401:
+            failures.append(f"browser login: {pair!r} answered {status}, "
+                            "not 401")
+    request = urllib.request.Request(f"http://127.0.0.1:{world.port}/")
+    request.add_header("Authorization", "Basic !!not-base64!!")
+    try:
+        urllib.request.urlopen(request, timeout=30)
+        failures.append("browser login: a malformed header was let in")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 401:
+            failures.append(f"browser login: a malformed header answered "
+                            f"{exc.code}, not 401")
+    return failures
+
+
+def test_basic_never_writes(world: World) -> list[str]:
+    """A Basic credential reads and never writes, whatever token it holds.
+
+    A browser attaches a cached Basic credential to a cross-site form
+    POST too, and a `text/plain` form can carry a JSON body.
+    """
+    failures = []
+    url = f"http://127.0.0.1:{world.port}/api/claim"
+    body = json.dumps(world.claim_body()).encode("utf-8")
+    encoded = base64.b64encode(
+        f"anyone:{TOKENS['writer']}".encode("utf-8")).decode("ascii")
+    for scheme in ("Basic", "basic", "bAsIc"):
+        request = urllib.request.Request(url, method="POST", data=body)
+        request.add_header("Content-Type", "text/plain")
+        request.add_header("Authorization", f"{scheme} {encoded}")
+        try:
+            urllib.request.urlopen(request, timeout=30)
+            failures.append(f"basic write: {scheme} with the writer token "
+                            "could claim")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 403:
+                failures.append(f"basic write: {scheme} answered {exc.code}, "
+                                "not 403")
+    status, answer = world.call("/api/now", token=TOKENS["reader"])
+    if status != 200 or json.loads(answer).get("leases"):
+        failures.append(f"basic write: the record changed: {answer[:200]!r}")
+    status, answer = world.call("/api/claim", token=TOKENS["writer"],
+                                method="POST", body=world.claim_body())
+    if status != 200:
+        failures.append(f"basic write: the bearer writer could not claim: "
+                        f"{status} {answer[:120]!r}")
     return failures
 
 
@@ -2876,6 +2957,8 @@ def test_meter_no_bar_for_stale(world: World) -> list[str]:
 
 CASES = [
     ("no-token", test_no_token, 1),
+    ("browser-login", test_browser_login, 1),
+    ("basic-never-writes", test_basic_never_writes, 1),
     ("reader", test_reader, 1),
     ("reporter", test_reporter, 1),
     ("release-race", test_release_race, 1),

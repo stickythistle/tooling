@@ -2,7 +2,7 @@
 """Ask the lane keeper for the lane state, so two sessions cannot both take a lane.
 
 The keeper owns the record; this tool asks it over its API, and does the
-side effects on the agent host over ssh.
+side effects on the agent host: over ssh, or here when none is named.
 """
 from __future__ import annotations
 
@@ -464,15 +464,17 @@ class Agent:
     """The agent host, where the windows and the worktrees live.
 
     Every side effect goes through here: tmux, git, the pane read and
-    the process stop.
+    the process stop. With no host, the agent host is this one.
     """
 
-    def __init__(self, host: str, tools: str | None = None):
+    def __init__(self, host: str | None, tools: str | None = None):
         self.host = host
         self.tools = tools
 
     def run(self, argv: list[str]) -> tuple[int, str, str]:
         """Run a command on the agent host."""
+        if self.host is None:
+            return Local().run(argv)
         return run(["ssh", self.host, "--", self._command(argv)])
 
     def _command(self, argv: list[str]) -> str:
@@ -611,11 +613,7 @@ class Config:
     agent_tools: str | None
 
     def agent(self) -> "Agent":
-        """The agent host, or a refusal naming the key that is missing."""
-        if not self.agent_host:
-            raise Refusal("config",
-                          f"{self.path} does not set [agent] ssh, so there "
-                          "is no host to make the side effects on")
+        """The agent host: this one when the settings name no other."""
         return Agent(self.agent_host, self.agent_tools)
 
     def client(self) -> KeeperClient:
