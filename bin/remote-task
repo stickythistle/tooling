@@ -205,12 +205,15 @@ fi
 if [ -n "${BUILDER_DB_CHECK:-}" ]; then
 	SPACE_ARGS+=(--check "$BUILDER_DB_CHECK")
 fi
+if [ -n "$TASK_DB_CONTAINER" ]; then
+	SPACE_ARGS+=(--db-container "$TASK_DB_CONTAINER")
+fi
 set +e
 "$BIN_DIR/builder-space" "${SPACE_ARGS[@]}"
 space_rc=$?
 set -e
 if [ "$space_rc" -ne 0 ]; then
-	FAIL_REASON="builder disk low on $REMOTE (exit $space_rc)"
+	FAIL_REASON="builder $REMOTE refused the build (exit $space_rc)"
 	echo "remote-task: $FAIL_REASON" >&2
 	exit 4
 fi

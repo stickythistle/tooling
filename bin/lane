@@ -7,7 +7,7 @@
     lane dispatch
     lane dequeue REQUEST
     lane resume LEASE
-    lane check LEASE
+    lane check [LEASE]
     lane release LEASE
     lane finish LEASE
     lane finish --merged

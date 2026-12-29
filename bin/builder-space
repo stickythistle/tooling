@@ -36,6 +36,7 @@ LIB=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" && pwd)
 usage() {
 	cat <<'EOF'
 usage: builder-space --host HOST --tree NAME [--min-free-gb N] [--check CMD]
+                     [--db-container NAME]
 
   --host HOST    the builder to measure.
   --tree NAME    the tree about to be built. The check counts this tree's
@@ -45,6 +46,9 @@ usage: builder-space --host HOST --tree NAME [--min-free-gb N] [--check CMD]
                  for the database health check: a container that died on
                  ENOSPC stays in restart backoff after the space comes
                  back, and the next gate fails against it.
+  --db-container NAME
+                 the database container on the host. Its /dev/shm is
+                 refused at 75% full, like a disk below the floor.
 
 Prints the free space it found, in GB.
 EOF
@@ -54,6 +58,7 @@ HOST=""
 TREE=""
 MIN_FREE_GB=${BUILDER_MIN_FREE_GB:-20}
 CHECK_CMD=${BUILDER_DB_CHECK:-}
+DB_CONTAINER=""
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -61,6 +66,7 @@ while [[ $# -gt 0 ]]; do
 	--tree) TREE="$2"; shift 2 ;;
 	--min-free-gb) MIN_FREE_GB="$2"; shift 2 ;;
 	--check) CHECK_CMD="$2"; shift 2 ;;
+	--db-container) DB_CONTAINER="$2"; shift 2 ;;
 	-h | --help) usage; exit 0 ;;
 	*) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
 	esac
@@ -332,6 +338,25 @@ if [[ -n "$CHECK_CMD" ]]; then
 		exit 4
 	fi
 	# Silent on success, like the space check itself.
+fi
+
+# Postgres statistics fill /dev/shm until a restart. Refused at 75%: a
+# builder failed at 61 of 64 MB growing one segment to 32 MB, so one step
+# can want a quarter. A fresh container sat at 20%.
+if [[ -n "$DB_CONTAINER" ]]; then
+	set +e
+	shm=$(ssh "$HOST" "docker exec $(printf '%q' "$DB_CONTAINER") df -P /dev/shm" 2>/dev/null \
+		| awk 'NR==2 && $2 > 0 {print $2, $3}')
+	set -e
+	if [[ -z "$shm" ]]; then
+		echo "builder-space: could not measure /dev/shm in $DB_CONTAINER on $HOST; refusing to guess" >&2
+		exit 3
+	fi
+	read -r shm_total shm_used <<<"$shm"
+	if (( shm_used * 4 >= shm_total * 3 )); then
+		echo "builder-space: builder shared memory low on $HOST: /dev/shm in $DB_CONTAINER is $((shm_used / 1024))M of $((shm_total / 1024))M used; drop the leftover databases (remote-prune --prune) and restart the container; refusing the build" >&2
+		exit 4
+	fi
 fi
 
 exit 0

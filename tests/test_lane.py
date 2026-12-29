@@ -3906,6 +3906,23 @@ def test_check(env: Env) -> list[str]:
                         f"{live.stderr.strip()!r}")
     if env.log("tmux.log") != tmux_before or env.log("gh.log") != gh_before:
         failures.append("check: the check reached tmux or gh")
+    # Without a lease, the live leases and their worktrees: what
+    # `remote-prune` keeps databases for.
+    if env.spawn(6).returncode != 0:
+        return failures + ["check: the second spawn failed"]
+    worktrees = {lease["id"]: lease["worktree"] for lease in env.leases()}
+    env.run("release", "2")
+    tmux_before = env.log("tmux.log")
+    gh_before = env.log("gh.log")
+    listed = env.run("check")
+    rows = [line.split("\t") for line in listed.stdout.splitlines()]
+    if listed.returncode != 0 or [(r[0], r[2]) for r in rows] != \
+            [("1", worktrees[1])]:
+        failures.append(f"check: the listing is not the one live lease and "
+                        f"its worktree: {listed.stdout!r} "
+                        f"{listed.stderr.strip()!r}")
+    if env.log("tmux.log") != tmux_before or env.log("gh.log") != gh_before:
+        failures.append("check: the listing reached tmux or gh")
     env.run("release", "1")
     released = env.run("check", "1")
     if released.returncode != 1:
