@@ -280,6 +280,53 @@ credentials that user can reach are still on the host: the empty config
 makes an accidental call fail, it does not make them unreadable. A lane
 is told that, and must not use them.
 
+## The lane service
+
+**The parts.**
+
+- The keeper (`bin/lane-keeper`) owns the lane record and serves the dashboard.
+- `lane` runs where the coordinator works. It asks the keeper before it starts
+  or ends a lane.
+- The agent host holds the tmux windows, the worktrees and the harnesses.
+- The reporter (`lane report`, on a timer) runs on the agent host. It alone
+  reads panes.
+
+**Single host.** From this checkout:
+
+    install/lanes/setup.sh --check    # says what it would do
+    install/lanes/setup.sh
+
+It checks the prerequisites, generates the tokens, and writes
+`lane-keeper.toml` and `lanes.toml` under `~/.config/agent-tools/` from the
+examples. It starts the keeper and the timers as systemd user units. A second
+run changes nothing.
+
+Open the URL it prints; the browser's password is the reader token.
+
+Name a scratch repository under `[repos]` and a harness under `[harnesses]` in
+`lanes.toml`. With `~/bin` on your PATH:
+
+    lane spawn --repo you/scratch --issue 1 --harness <name> --profile <name> --session me
+    lane list
+    lane finish <lease>
+
+The dashboard shows the lane busy, then idle once the harness waits.
+
+**Split hosts.** Run `setup.sh --agent-host <host>` on the keeper host and
+`setup.sh --keeper-url <url>` on the agent host. Each prints what to copy
+across.
+
+The agent host holds only the reporter token. It can post a lane's state and
+nothing else.
+
+**Beyond localhost.** Set `[listen] host` and `[tls]` in
+[lane-keeper.toml.example](lane-keeper.toml.example): without TLS the token
+crosses the network in the clear. Hand out the reader token: it opens the
+dashboard and cannot change the record.
+
+[lanes.toml.example](lanes.toml.example) and
+[lane-keeper.toml.example](lane-keeper.toml.example) document every field.
+
 ## A pool that is full
 
 `lane spawn` against a full pool is refused, and nothing remembers the

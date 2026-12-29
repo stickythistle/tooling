@@ -22,12 +22,13 @@ url = "http://127.0.0.1:8787"
 token_file = "~/.config/agent-tools/lane-token"
 
 # The host the side effects happen on: the windows, the worktrees and the
-# processes are there, and this host only asks for them over ssh.
+# processes are there. Unset, that is this host. Set, this host asks for
+# them over ssh, and a host that cannot be reached is refused.
 [agent]
-ssh = "hermesagent"
+# ssh = "agent-host"
 # The checkout the agent host runs the helper from. Unset, the helper
 # is found by name on the far side's PATH.
-tools = "~/agent-tools"
+# tools = "~/agent-tools"
 
 # A pool is a cap; a profile's cost is what it takes from its pool.
 [pools]

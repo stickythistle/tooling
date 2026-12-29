@@ -7,6 +7,7 @@ there. This module adds the token, the role and the page.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import hmac
 import html
@@ -244,16 +245,28 @@ def load_settings(path: Path | None = None) -> Settings:
 # ----- the tokens ----------------------------------------------------------
 
 def role_for(settings: Settings, header: str | None) -> str | None:
-    """The role the bearer token carries, or None when it carries none.
+    """The role the token carries, or None when it carries none.
 
-    The token is compared by its digest.
+    The token is compared by its digest. Basic carries it as the
+    password, because a browser can send no bearer token by itself.
     """
     if not header:
         return None
     parts = header.split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer":
+    if len(parts) != 2:
         return None
-    digest = hashlib.sha256(parts[1].strip().encode("utf-8")).hexdigest()
+    scheme, token = parts[0].lower(), parts[1].strip()
+    if scheme == "basic":
+        try:
+            pair = base64.b64decode(token, validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        token = pair.partition(":")[2]
+    elif scheme != "bearer":
+        return None
+    if not token:
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     role = None
     for token in settings.tokens:
         if not hmac.compare_digest(token.digest, digest):
@@ -1170,8 +1183,17 @@ class Handler(BaseHTTPRequestHandler):
             # The body is read before anything else, so a connection kept
             # alive starts the next request at the right byte.
             body = self._body()
-            role = role_for(self.keeper.settings,
-                            self.headers.get("Authorization"))
+            header = self.headers.get("Authorization") or ""
+            scheme = header.split(None, 1)[0].lower() if header.split() else ""
+            if method != "GET" and scheme == "basic":
+                # A browser sends a cached Basic credential on cross-site
+                # requests too, so it may read and never write.
+                self._json(403, {"key": "token",
+                                 "detail": "a Basic credential may only "
+                                           "read; a write takes a bearer "
+                                           "token"})
+                return
+            role = role_for(self.keeper.settings, header)
             if role is None:
                 self._json(401, {"key": "token",
                                  "detail": "the request names no token, or "
@@ -1759,6 +1781,10 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, sort_keys=True).encode("utf-8")
         self.send_response(status)
+        if status == 401:
+            # A browser asks for the token only when the answer says how.
+            self.send_header("WWW-Authenticate",
+                             'Basic realm="lane-keeper", charset="UTF-8"')
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

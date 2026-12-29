@@ -387,6 +387,10 @@ def write_stub_ssh(bin_dir: Path) -> None:
     body = r'''#!/usr/bin/env bash
 printf 'ssh %s\n' "$*" >> "$STUB_DATA/ssh.log"
 for arg in "$@"; do printf 'ssh-arg %s\n' "$arg" >> "$STUB_DATA/ssh.log"; done
+if [ "$1" = "unreachable.invalid" ]; then
+    echo "ssh: Could not resolve hostname $1" >&2
+    exit 255
+fi
 shift
 [ "$1" = "--" ] && shift
 cmd="$*"
@@ -732,7 +736,10 @@ def config_text(cfg: dict, keeper_url: str, token_file: str) -> str:
     lines.append(f'token_file = "{token_file}"')
     lines.append("")
     lines.append("[agent]")
-    lines.append('ssh = "agent-host"')
+    # None leaves the key out: the agent host is then this one.
+    host = cfg.get("agent_ssh", "agent-host")
+    if host is not None:
+        lines.append(f'ssh = "{host}"')
     if cfg.get("agent_tools"):
         lines.append(f'tools = "{cfg["agent_tools"]}"')
     lines.append("")
@@ -6264,6 +6271,58 @@ def test_ssh_argv(env: Env) -> list[str]:
     return failures
 
 
+def test_local_agent(env: Env) -> list[str]:
+    """With `[agent] ssh` unset, the spawn and the finish run here."""
+    failures = []
+    cfg = env.default_config()
+    cfg["agent_ssh"] = None
+    env.write_config(cfg)
+    spawn = env.spawn(5)
+    if spawn.returncode != 0:
+        return [f"local agent: the spawn failed: {spawn.stderr.strip()!r}"]
+    worktree = env.worktree_root / "tooling-5"
+    if not (worktree / ".git").exists():
+        failures.append(f"local agent: no worktree at {worktree}")
+    if "new-window" not in env.log("tmux.log"):
+        failures.append("local agent: no window was opened: "
+                        f"{env.log('tmux.log')!r}")
+    head = git_out(worktree, "rev-parse", "HEAD")
+    set_pr(env, lease_branch(5, 1), 12, "MERGED", head)
+    env.set_pane("tooling-5", HERMES_IDLE)
+    finished = env.run("finish", "1")
+    if finished.returncode != 0:
+        failures.append(f"local agent: the finish failed: "
+                        f"{finished.stderr.strip()!r}")
+    if worktree.exists():
+        failures.append("local agent: the finish left the worktree")
+    if env.log("ssh.log"):
+        failures.append(f"local agent: ssh was asked: {env.log('ssh.log')!r}")
+    return failures
+
+
+def test_unreachable_agent(env: Env) -> list[str]:
+    """A named agent host that cannot be reached is refused, not run here.
+
+    Running locally is for settings that name no host; one that names a
+    host and cannot reach it must not fall back to this one.
+    """
+    failures = []
+    cfg = env.default_config()
+    cfg["agent_ssh"] = "unreachable.invalid"
+    env.write_config(cfg)
+    spawn = env.spawn(5)
+    if spawn.returncode == 0:
+        failures.append("unreachable agent: the spawn reported success")
+    if "unreachable.invalid" not in env.log("ssh.log"):
+        failures.append("unreachable agent: ssh was never asked")
+    if env.log("tmux.log"):
+        failures.append("unreachable agent: tmux ran here: "
+                        f"{env.log('tmux.log')!r}")
+    if (env.worktree_root / "tooling-5").exists():
+        failures.append("unreachable agent: a worktree was cut here")
+    return failures
+
+
 def test_remote_command_carries_the_socket_dir(env: Env) -> list[str]:
     """The executor's command names the socket directory, unexpanded.
 
@@ -7957,6 +8016,8 @@ CASES = [
     ("quota-docs", test_quota_docs),
     ("config-quota-name", test_config_quota_pool_name),
     ("ssh-argv", test_ssh_argv),
+    ("local-agent", test_local_agent),
+    ("unreachable-agent", test_unreachable_agent),
     ("remote-command", test_remote_command_carries_the_socket_dir),
     ("remote-tmux", test_remote_tmux_finds_the_server),
     ("report-install", test_report_install),
