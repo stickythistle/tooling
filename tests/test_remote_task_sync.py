@@ -35,6 +35,7 @@ set -e
 args=""
 for a in "$@"; do
   case "$a" in
+    --rsync-path=*) continue ;;
     *:*) a="$FAKE_REMOTE_ROOT/${a#*:}" ;;
   esac
   args="$args $a"
@@ -68,6 +69,8 @@ case "$cmdline" in
   exit $?
   ;;
 esac
+# The tree-lock guard prefixes a guarded command; answer what follows it.
+cmdline=${cmdline#*'exit 76; }; '}
 verb="${cmdline%% *}"
 case "$verb" in
 mkdir)
@@ -124,6 +127,8 @@ flock)
   cat > /dev/null
   ;;
 docker)
+  ;;
+true)
   ;;
 *)
   echo "fake ssh: unhandled verb: $verb" >&2

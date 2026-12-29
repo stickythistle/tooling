@@ -161,6 +161,8 @@ if [[ "$cmdline" == *"BUILDER_SPACE_TREE="*" bash" ]]; then
       ;;
   esac
 fi
+# The tree-lock guard prefixes a guarded command; answer what follows it.
+cmdline=${cmdline#*'exit 76; }; '}
 # Verb: the first whitespace-separated word. The build's command arrives
 # as `CALLER=<pid> bash -euo pipefail -s`, so map that prefix onto the
 # build (the old flock verb).
@@ -234,6 +236,8 @@ flock)
   ;;
 docker)
   # Container reset is inert to the staleness check.
+  ;;
+true)
   ;;
 *)
   echo "fake ssh: unhandled verb: $verb" >&2
@@ -706,6 +710,7 @@ set -e
 args=""
 for a in "$@"; do
   case "$a" in
+    --rsync-path=*) continue ;;
     *:*) a="$FAKE_REMOTE_ROOT/${a#*:}" ;;
   esac
   args="$args $a"
@@ -2113,11 +2118,21 @@ def test_a_failing_tasks_stderr_reaches_the_caller():
                     "was redirected away, and with it the task's")
 
 
-# RUN_LOCAL_FAKE_SSH with a tree-lock holder that records its pid and holds
-# like the real coprocess, plus a reset recorder whose docker branch can
-# kill the recorded holder. Whichever stage is the killer, the lock is lost
-# at a chosen point of the run: an event, not a sleep racing the poll.
-KILLING_RSYNC_STUB = """#!/bin/sh
+# RUN_LOCAL_FAKE_SSH with the real tree-lock holder in a child whose pid is
+# recorded, plus a reset recorder whose docker branch can kill it. Whichever
+# stage is the killer, the builder drops the lock at a chosen point of the
+# run while the local ssh lives on: an event, not a sleep racing the poll.
+# The rsync runs its --rsync-path guard as the builder would.
+KILLING_RSYNC_STUB = """#!/bin/bash
+for a in "$@"; do
+  case "$a" in
+  --rsync-path=*)
+    g=${a#--rsync-path=}
+    (cd "$FAKE_SSH_HOME" && HOME="$FAKE_SSH_HOME" bash -c "${g%rsync}true") \
+      || exit $?
+    ;;
+  esac
+done
 echo run >> "$RSYNC_LOG"
 if [ -n "${RSYNC_KILLS_HOLDER:-}" ]; then
   kill-holder
@@ -2128,7 +2143,8 @@ exit 0
 # Kills the recorded holder and waits, bounded at 10 s, until it is gone or
 # a zombie: an asynchronous kill alone can leave the holder answering
 # liveness checks until it is scheduled, so a run passes a guard it should
-# fail. Every killer in the fixture goes through this.
+# fail. Every killer in the fixture goes through this. It notes whether the
+# local ssh outlived the holder.
 KILL_HOLDER = """#!/bin/sh
 pid=$(cat "$HOLDER_PIDFILE")
 kill "$pid" 2>/dev/null || true
@@ -2136,6 +2152,9 @@ i=0
 while [ "$i" -lt 100 ]; do
   if [ ! -e "/proc/$pid" ] \
       || [ "$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)" = "Z" ]; then
+    if kill -0 "$(cat "$HOLDER_PIDFILE.local")" 2>/dev/null; then
+      touch "$LOCAL_ALIVE"
+    fi
     exit 0
   fi
   sleep 0.1
@@ -2149,14 +2168,22 @@ def _recording_fake_ssh() -> str:
     and killers the case selects by environment."""
     branch = (
         'if [[ "$cmdline" == *"exec 9>"* ]]; then\n'
-        "  echo $$ > \"$HOLDER_PIDFILE\"\n"
-        "  printf 'held\\n'\n"
+        '  (cd "$HOME" && exec bash -c "$cmdline") <&0 &\n'
+        '  echo $! > "$HOLDER_PIDFILE"\n'
+        '  echo $$ > "$HOLDER_PIDFILE.local"\n'
+        "  wait $!\n"
+        # The local side outlives the builder's holder, as when the
+        # builder's sshd drops the connection first.
         "  exec cat >/dev/null\n"
         "fi\n"
         'if [[ "$cmdline" == "mkdir -p bench/"* ]]; then\n'
         "  cd \"$HOME\" && bash -c \"$cmdline\"\n"
         "  if [ -n \"${MKDIR_KILLS_HOLDER:-}\" ]; then\n"
         "    kill-holder\n"
+        "  fi\n"
+        "  if [ -n \"${MKDIR_SWAPS_TOKEN:-}\" ]; then\n"
+        '    read -r _ pid <"$HOME/bench/.tree-proj_a.owner"\n'
+        '    echo "otherhost/1/x $pid" >"$HOME/bench/.tree-proj_a.owner"\n'
         "  fi\n"
         "  exit 0\n"
         "fi\n"
@@ -2166,7 +2193,8 @@ def _recording_fake_ssh() -> str:
         "  echo 'shm 65536 8192 57344 13% /dev/shm'\n"
         "  exit 0\n"
         "fi\n"
-        'if [[ "$cmdline" == docker* ]]; then\n'
+        'if [[ "$cmdline" == *"docker exec"* ]]; then\n'
+        '  (cd "$HOME" && bash -c "${cmdline%%docker exec*}true") || exit $?\n'
         '  printf \"%s\\n\" "$cmdline" >> "$RESET_LOG"\n'
         "  if [ -n \"${RESET_KILLS_HOLDER:-}\" ]; then\n"
         "    kill-holder\n"
@@ -2184,7 +2212,8 @@ def _lost_lock_run(tmp: Path, killer: str) -> tuple:
     'mkdir' loses it inside the directory preparation, before the
     transfer; 'rsync' loses it during the transfer; 'reset' loses it
     inside the database reset; 'task' has the task itself kill the
-    holder, so only the guard after the fetch can fail the run.
+    holder, so only the guard after the fetch can fail the run. 'token'
+    leaves the holder alive and puts another run's token beside the lock.
     """
     remote_root = tmp / "remote"
     (remote_root / "bench").mkdir(parents=True)
@@ -2235,6 +2264,7 @@ def _lost_lock_run(tmp: Path, killer: str) -> tuple:
         "HOLDER_PIDFILE": str(holder_pid),
         "RESET_LOG": str(reset_log),
         "RSYNC_LOG": str(rsync_log),
+        "LOCAL_ALIVE": str(tmp / "local-alive"),
     }
     if killer == "rsync":
         env["RSYNC_KILLS_HOLDER"] = "1"
@@ -2242,6 +2272,8 @@ def _lost_lock_run(tmp: Path, killer: str) -> tuple:
         env["RESET_KILLS_HOLDER"] = "1"
     elif killer == "mkdir":
         env["MKDIR_KILLS_HOLDER"] = "1"
+    elif killer == "token":
+        env["MKDIR_SWAPS_TOKEN"] = "1"
     (tmp / "tools.env").write_text("")
     r = subprocess.run([str(REMOTE_TASK), str(proj)],
                        capture_output=True, text=True, env=env,
@@ -2271,11 +2303,11 @@ def test_a_dead_tree_lock_holder_fails_the_run():
 
 
 def test_a_tree_lock_lost_at_the_reset_fails_before_the_task():
-    """A tree lock lost inside the database reset -- after the post-rsync
+    """A tree lock lost inside the database reset -- after the reset's own
     guard has passed -- still stops the run before the task starts."""
     with tempfile.TemporaryDirectory() as t:
         r, marker, resets, _rsyncs = _lost_lock_run(Path(t), "reset")
-        assert_pass("the reset ran, so the loss is past the post-rsync guard",
+        assert_pass("the reset ran, so the loss is past its guard",
                     resets != "", f"resets={resets!r}")
         assert_pass("a lost tree lock fails the run",
                     r.returncode not in (0, 75),
@@ -2323,6 +2355,48 @@ def test_a_tree_lock_lost_at_the_task_fails_the_run():
         assert_pass("the lost lock is named",
                     "tree lock" in r.stderr and "lost" in r.stderr,
                     f"stdout={r.stdout!r} stderr={r.stderr!r}")
+
+
+def _lost_verdict(r) -> bool:
+    lines = r.stdout.splitlines()
+    return bool(lines) and lines[-1] == (
+        "==> FAIL (bench: proj_a, the tree lock for proj_a on fakehost "
+        "was lost)")
+
+
+def test_a_flock_the_builder_dropped_fails_while_the_local_ssh_lives():
+    """The builder drops the flock while the local coprocess still reads
+    its fifo, which is every local probe's idea of 'held': the next guard,
+    in the rsync's own remote shell, fails the run before the transfer."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        r, marker, resets, rsyncs = _lost_lock_run(tmp, "mkdir")
+        assert_pass("the local ssh outlived the builder's holder",
+                    (tmp / "local-alive").exists(),
+                    f"stdout={r.stdout!r} stderr={r.stderr!r}")
+        assert_pass("the verdict names the lost lock", _lost_verdict(r),
+                    f"rc={r.returncode} stdout={r.stdout!r} "
+                    f"stderr={r.stderr!r}")
+        assert_pass("the transfer never ran", rsyncs == "",
+                    f"rsync ran: {rsyncs!r}")
+        assert_pass("neither the reset nor the task ran",
+                    resets == "" and not marker.exists(),
+                    f"resets={resets!r}")
+
+
+def test_another_runs_token_beside_the_lock_fails_the_run():
+    """The flock is held and its holder alive, but the token beside the
+    lock is another run's: the guard fails the run before the transfer."""
+    with tempfile.TemporaryDirectory() as t:
+        r, marker, resets, rsyncs = _lost_lock_run(Path(t), "token")
+        assert_pass("the verdict names the lost lock", _lost_verdict(r),
+                    f"rc={r.returncode} stdout={r.stdout!r} "
+                    f"stderr={r.stderr!r}")
+        assert_pass("the transfer never ran", rsyncs == "",
+                    f"rsync ran: {rsyncs!r}")
+        assert_pass("neither the reset nor the task ran",
+                    resets == "" and not marker.exists(),
+                    f"resets={resets!r}")
 
 
 # More than 64 KiB of slot records after the held tree's: with a pipe
@@ -2622,6 +2696,8 @@ def main() -> int:
         test_a_tree_lock_lost_at_the_reset_fails_before_the_task,
         test_a_tree_lock_lost_at_the_mkdir_fails_before_the_rsync,
         test_a_tree_lock_lost_at_the_task_fails_the_run,
+        test_a_flock_the_builder_dropped_fails_while_the_local_ssh_lives,
+        test_another_runs_token_beside_the_lock_fails_the_run,
         test_a_third_run_waits_for_a_free_slot,
         test_one_slot_serialises_as_before,
         test_the_reap_skips_a_tree_a_slot_holds,

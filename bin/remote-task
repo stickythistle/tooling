@@ -36,6 +36,8 @@ verdict() {
 			reason="timed out after ${TASK_TIMEOUT}s"
 		elif [ "$status" -eq 75 ]; then
 			reason="timed out after ${LOCK_WAIT}s waiting on the remote bench lock"
+		elif [ "$status" -eq 76 ]; then
+			reason="the tree lock for $NAME on $REMOTE was lost"
 		elif [ "$status" -eq 0 ]; then reason=interrupted; else reason="exit $status"; fi
 		printf '==> FAIL (%s: %s, %s)\n' "$TASK" "$NAME" "$reason" || :
 		[ "$status" -ne 0 ] || status=1
@@ -221,9 +223,14 @@ fi
 # The per-tree lock is remote: runs of one tree reach the builder from
 # more than one machine. An ssh coprocess holds it, and closing its
 # stdin -- or dying -- releases it. It precedes the rsync.
+#
+# Once it holds the flock, the holder names itself in a file beside the lock,
+# since other openers truncate the lock file. `exec cat` keeps the recorded
+# pid the one whose fd 9 holds the flock.
 TREE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/remote-task-tree.XXXXXX")
+TREE_TOKEN="$HOSTNAME/$$/${TREE_DIR##*.}"
 mkfifo "$TREE_DIR/in"
-ssh "$REMOTE" "mkdir -p \$HOME/bench; exec 9>\$HOME/bench/.tree-$NAME.lock; flock -w $LOCK_WAIT 9 || exit 75; echo held; cat >/dev/null" \
+ssh "$REMOTE" "mkdir -p \$HOME/bench; exec 9>\$HOME/bench/.tree-$NAME.lock; flock -w $LOCK_WAIT 9 || exit 75; printf '%s %s\n' '$TREE_TOKEN' \$\$ >\$HOME/bench/.tree-$NAME.owner; echo held; exec cat >/dev/null" \
 	<"$TREE_DIR/in" >"$TREE_DIR/out" 2>/dev/null &
 TREE_SSH=$!
 exec 9>"$TREE_DIR/in"
@@ -248,27 +255,13 @@ until grep -q '^held$' "$TREE_DIR/out" 2>/dev/null; do
 	sleep 1
 done
 
-# The lock lives as long as the coprocess ssh, so its holder is checked
-# before each stage that needs it: a connection dropped after 'held' would
-# leave the run building unlocked while another machine takes the tree.
-require_tree_lock() {
-	# A holder bash has not reaped yet answers kill -0 as a zombie, so the
-	# fifo is probed too: writing to a fifo whose reader is gone dies of
-	# SIGPIPE, and the live coprocess consumes and discards the byte.
-	if kill -0 "$TREE_SSH" 2>/dev/null && (printf x >&9) 2>/dev/null; then
-		return 0
-	fi
-	FAIL_REASON="the tree lock for $NAME on $REMOTE was lost"
-	echo "remote-task: $FAIL_REASON" >&2
-	exit 1
-}
+# The builder's sshd can drop the flock before the local ssh notices, so each
+# remote step on the tree or database first checks there that this run's
+# holder still holds it. Exit 76 means lost.
+TREE_GUARD="tl=\$HOME/bench/.tree-$NAME; { read -r tok pid <\$tl.owner && [ \"\$tok\" = '$TREE_TOKEN' ] && [ /proc/\$pid/fd/9 -ef \$tl.lock ] && ! flock -n \$tl.lock true; } 2>/dev/null || { echo 'remote-task: the tree lock for $NAME on $REMOTE was lost' >&2; exit 76; }; "
+require_tree_lock() { ssh "$REMOTE" "${TREE_GUARD}true"; }
 echo "==> syncing $SRC to $REMOTE:$DEST"
 ssh "$REMOTE" "mkdir -p $DEST"
-
-# Between the tree's directory and the transfer: the last point before the
-# rsync lands on the tree, and the first a dropped connection can be caught
-# past the directory preparation.
-require_tree_lock
 
 # `sqlx::migrate!` embeds the migrations at compile time and stable cargo
 # registers no rerun-if-changed for them, so the warm `target/` this tool keeps
@@ -322,23 +315,18 @@ if [ -f "$INDEX" ]; then
 fi
 # No trailing slash on the source, so rsync replaces a .git file an earlier
 # run left. Before the tree, whose exclude keeps this .git from deletion.
-rsync -rlpgoD --checksum --delete "$META/.git" "$REMOTE:$DEST/"
+# The rsyncs run the guard as their remote shell's first command.
+rsync -rlpgoD --checksum --delete --rsync-path="${TREE_GUARD}rsync" "$META/.git" "$REMOTE:$DEST/"
 
 # The fingerprint sentinel is this tool's own bookkeeping.
 # Without `-t`, a sent source is newer than the warm target/, so cargo
 # rebuilds it; `--checksum` keeps unchanged files' mtimes.
 # '.git' unslashed also matches a worktree's .git file, a host-local gitdir.
-rsync -rlpgoD --checksum --delete --exclude 'target/' --exclude '.git' \
+rsync -rlpgoD --checksum --delete --rsync-path="${TREE_GUARD}rsync" --exclude 'target/' --exclude '.git' \
 	--exclude 'node_modules/' --exclude '.migrations-fingerprint' \
 	"$SRC/" "$REMOTE:$DEST/"
 
-# After the transfer, before the database reset: a lock lost during the
-# rsync must not reach DROP DATABASE on the shared container.
-require_tree_lock
-
-# After the sync, not before it. The sync no longer preserves the
-# source's mtimes, so a touch applied to the remote copy beforehand is
-# reverted by the very transfer it was meant to survive.
+# The touch follows the sync, whose transfer would revert an earlier touch.
 if [ "$MIGRATOR_STALE" = 1 ]; then
 	touch_args=""
 	sep=""
@@ -348,12 +336,12 @@ if [ "$MIGRATOR_STALE" = 1 ]; then
 		sep=" "
 	done
 	echo "==> migrations changed or unverified; touching ${#TASK_MIGRATOR_SOURCES[@]} source(s) that hold a Migrator"
-	ssh "$REMOTE" "touch $touch_args"
+	ssh "$REMOTE" "${TREE_GUARD}touch $touch_args"
 fi
 
 if [ -n "$TASK_DB_CONTAINER" ]; then
 	echo "==> resetting database $DB"
-	ssh "$REMOTE" "docker exec -i $TASK_DB_CONTAINER psql -U $TASK_DB_USER -d postgres -v ON_ERROR_STOP=1 \
+	ssh "$REMOTE" "${TREE_GUARD}docker exec -i $TASK_DB_CONTAINER psql -U $TASK_DB_USER -d postgres -v ON_ERROR_STOP=1 \
 		-c 'DROP DATABASE IF EXISTS $DB WITH (FORCE)' -c 'CREATE DATABASE $DB'"
 	DB_ENV="export DATABASE_URL=postgres://$TASK_DB_USER@localhost:$TASK_DB_PORT/$DB"
 fi
@@ -383,7 +371,6 @@ forward_signal() {
 	trap - "$sig"
 	kill -"$sig" "$$" 2>/dev/null || true
 }
-require_tree_lock
 
 trap 'forward_signal TERM' TERM
 trap 'forward_signal INT' INT
@@ -484,6 +471,7 @@ fi
 # The caller is checked again after the reap, so a run whose caller died
 # mid-reap never launches an unattended task.
 kill -0 "\$CALLER" 2>/dev/null || { echo "remote-task: caller gone before the task; not running" >&2; exit 125; }
+${TREE_GUARD}
 
 # 'timeout' puts the build in its own pgrp; '-k 30' hard-kills a TERM-eater.
 # '{sfd}>&-' keeps every descendant from holding the slot fd: a TERM-ignoring
@@ -514,7 +502,7 @@ wait "$SSH_PID"
 # Advance the sentinel only after the command succeeds, so failure cannot mark
 # a stale cache as verified.
 if [ -n "$MIGRATOR_FP" ]; then
-	ssh "$REMOTE" "printf '%s\n' '$MIGRATOR_FP' > $DEST/.migrations-fingerprint"
+	ssh "$REMOTE" "${TREE_GUARD}printf '%s\n' '$MIGRATOR_FP' > $DEST/.migrations-fingerprint"
 fi
 
 # A build resolves dependencies where it runs, which is not where the commit is
@@ -524,9 +512,9 @@ for f in ${TASK_FETCH[@]+"${TASK_FETCH[@]}"}; do
 	echo "==> fetching $f"
 	# Trailing slash on both sides or rsync nests a directory inside itself.
 	if [ -d "$SRC/$f" ]; then
-		rsync -a --delete "$REMOTE:$DEST/$f/" "$SRC/$f/"
+		rsync -a --delete --rsync-path="${TREE_GUARD}rsync" "$REMOTE:$DEST/$f/" "$SRC/$f/"
 	else
-		rsync -a "$REMOTE:$DEST/$f" "$SRC/$f"
+		rsync -a --rsync-path="${TREE_GUARD}rsync" "$REMOTE:$DEST/$f" "$SRC/$f"
 	fi
 done
 
