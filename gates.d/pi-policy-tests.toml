@@ -1,0 +1,7 @@
+# Pi's tool_call policy, run on the commands it must refuse and pass. A node
+# that cannot strip TypeScript reports it unprovable (3), not passed.
+
+[[gates]]
+name = "pi policy tests"
+when = '^(harness/.*|tests/test_pi_policy\.mjs)$'
+run = "node tests/test_pi_policy.mjs"
