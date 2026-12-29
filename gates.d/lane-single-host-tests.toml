@@ -1,0 +1,7 @@
+# The single-host path end to end: what setup writes, the keeper started
+# from it, and a lane spawned, reported busy then idle, and finished.
+
+[[gates]]
+name = "lane single host tests"
+when = '^(install/lanes/.*|install/lane-(keeper|report|dispatch)/.*|bin/lane.*|lib/.*|lanes\.toml\.example|lane-keeper\.toml\.example|tests/test_lanes_setup\.py|tests/test_lane_single_host\.py)$'
+run = "python3 tests/test_lane_single_host.py"
