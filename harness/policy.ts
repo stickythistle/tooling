@@ -2,6 +2,13 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+// ssh, scp or sftp where a command starts: at the line's start or after a
+// separator or a wrapper such as timeout. remote-task and remote-run run ssh
+// in their own process, which this hook never sees.
+const RUNS_SSH = new RegExp(String.raw`(^|[\n;&|(\x60{]|\$\()\s*`
+  + String.raw`((\w+=\S*|sudo|env|exec|command|nohup|time|xargs|then|do|else|timeout\s+\S+)\s+)*`
+  + String.raw`(\S*/)?(ssh|scp|sftp)(?=$|[\s;&|)])`);
+
 const CREDENTIAL_PATH = [".env", ".netrc", "credentials", "token", "secret", "id_rsa", "id_ed25519", "hosts.yml"];
 
 // Each is tested anywhere in the line, not only against its first words:
@@ -29,6 +36,11 @@ const BASH_REFUSALS: { refuses: RegExp | ((command: string) => boolean); reason:
     refuses: (command) => /\bgh\s+pr\s+(ready|merge|review|close|reopen)\b/.test(command)
       || /\bgh\s+api\b.*\bstate=(open|closed)\b/.test(command),
     reason: "Blocked: taking a PR out of draft, reviewing, merging, closing and reopening are the reviewer's.",
+  },
+  {
+    refuses: RUNS_SSH,
+    reason: "Blocked: a lane reaches another host only through remote-task or remote-run. "
+      + "If those cannot do what you need, report it and stop.",
   },
 ];
 

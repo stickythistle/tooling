@@ -37,6 +37,22 @@ await bash("gh pr merge", "gh pr merge 5", ["reviewer's"]);
 await expect("credential read", "read", { path: "/home/u/.netrc" }, ["credential"]);
 await expect("plain read", "read", { path: "src/main.rs" }, null);
 
+const HOST = ["remote-task", "remote-run", "report it and stop"];
+await bash("ssh", "ssh builder true", HOST);
+await bash("ssh by path", "/usr/bin/ssh -p 22 builder true", HOST);
+await bash("scp", "scp out.log builder:/tmp/", HOST);
+await bash("sftp", "sftp builder", HOST);
+await bash("ssh after &&", "cd x && ssh builder 'docker restart pg'", HOST);
+await bash("ssh in a pipeline", "echo true | ssh builder sh", HOST);
+await bash("ssh after ;", "date; ssh builder true", HOST);
+await bash("ssh in a substitution", "echo $(ssh builder hostname)", HOST);
+await bash("ssh under timeout", "timeout 10 ssh builder true", HOST);
+await bash("ssh after an assignment", "TERM=xterm ssh builder", HOST);
+
+await bash("ssh in a string", 'echo "connect with ssh builder"', null);
+await bash("ssh in a path", "cat ~/.ssh/config", null);
+await bash("ssh as an argument", "grep -rn ssh lib/", null);
+await bash("ssh-keygen", "ssh-keygen -lf key.pub", null);
 await bash("git push", "git push origin lane/1", null);
 await bash("remote-run", "remote-run --host builder -- cargo test", null);
 await bash("remote-task", "remote-task builder just test", null);
