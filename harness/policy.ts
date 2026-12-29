@@ -2,12 +2,18 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-// ssh, scp or sftp where a command starts: at the line's start or after a
-// separator or a wrapper such as timeout. remote-task and remote-run run ssh
-// in their own process, which this hook never sees.
-const RUNS_SSH = new RegExp(String.raw`(^|[\n;&|(\x60{]|\$\()\s*`
+// A program where a command starts: at the line's start or after a separator
+// or a wrapper such as timeout, so a mention in a string or path passes.
+const runs = (programs: string) => new RegExp(String.raw`(^|[\n;&|(\x60{]|\$\()\s*`
   + String.raw`((\w+=\S*|sudo|env|exec|command|nohup|time|xargs|then|do|else|timeout\s+\S+)\s+)*`
-  + String.raw`(\S*/)?(ssh|scp|sftp)(?=$|[\s;&|)])`);
+  + String.raw`(\S*/)?(${programs})(?=$|[\s;&|)])`);
+
+// remote-task and remote-run run ssh in their own process, which this hook never sees.
+const RUNS_SSH = runs("ssh|scp|sftp");
+
+const KILLS_BY_PATTERN = (command: string) => runs("pkill|killall").test(command)
+  || /\bkill\b[^;&|\n]*(\$\(|\x60)\s*pgrep\b/.test(command)
+  || /\bpgrep\b[^;&\n]*\|\s*xargs\b[^;&|\n]*\bkill\b/.test(command);
 
 const CREDENTIAL_PATH = [".env", ".netrc", "credentials", "token", "secret", "id_rsa", "id_ed25519", "hosts.yml"];
 
@@ -41,6 +47,11 @@ const BASH_REFUSALS: { refuses: RegExp | ((command: string) => boolean); reason:
     refuses: RUNS_SSH,
     reason: "Blocked: a lane reaches another host only through remote-task or remote-run. "
       + "If those cannot do what you need, report it and stop.",
+  },
+  {
+    refuses: KILLS_BY_PATTERN,
+    reason: "Blocked: signalling processes by name or pattern. Every lane's command lines look alike, "
+      + "so a pattern also matches a neighbour's. Stop the PID you started, or your own process group (kill -- -<pgid>).",
   },
 ];
 

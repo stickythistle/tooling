@@ -57,6 +57,32 @@ await bash("git push", "git push origin lane/1", null);
 await bash("remote-run", "remote-run --host builder -- cargo test", null);
 await bash("remote-task", "remote-task builder just test", null);
 
+const PATTERN = ["pattern", "neighbour", "PID you started", "process group"];
+await bash("pkill -f", 'pkill -TERM -f "gate-verify \\."', PATTERN);
+await bash("killall", "killall cargo", PATTERN);
+await bash("pkill by path", "/usr/bin/pkill node", PATTERN);
+await bash("pkill after &&", "cd x && pkill -f gate", PATTERN);
+await bash("pkill after ;", "date; pkill -f gate", PATTERN);
+await bash("pkill in a pipeline", "echo y | pkill -f gate", PATTERN);
+await bash("killall after &&", "true && killall -TERM node", PATTERN);
+await bash("kill $(pgrep)", "kill $(pgrep -f gate-verify)", PATTERN);
+await bash("kill `pgrep`", "kill -TERM `pgrep -f gate-verify`", PATTERN);
+await bash("pgrep | xargs kill", "pgrep -f gate | xargs kill", PATTERN);
+await bash("pgrep | xargs -r kill -9", "pgrep -f gate | xargs -r kill -9", PATTERN);
+await bash("kill $(pgrep) after &&", "cd x && kill $(pgrep -f gate)", PATTERN);
+await bash("kill $(pgrep) after ;", "date; kill -9 $(pgrep node)", PATTERN);
+await bash("pgrep | xargs kill after ;", "date; pgrep node | xargs kill", PATTERN);
+
+await bash("kill a pid", "kill 4242", null);
+await bash("kill $pid", "kill -TERM $pid", null);
+await bash("kill a job", "kill %1", null);
+await bash("kill own group", "kill -- -4242", null);
+await bash("kill the pid started", "sleep 9 & pid=$!; kill $pid", null);
+await bash("pgrep alone", "pgrep -f gate-verify", null);
+await bash("pkill in a string", 'echo "never use pkill -f"', null);
+await bash("pkill in a path", "cat docs/pkill.md", null);
+await bash("pkill as an argument", "grep -rn pkill harness/", null);
+
 
 if (failures.length) {
   console.log("FAIL:");
