@@ -151,6 +151,9 @@ def test_pi_start_and_resume(tmp: Path) -> list[str]:
         if not skills or not all((Path(s) / "SKILL.md").is_file()
                                  for s in skills):
             failures.append(f"{label}: the skills are {skills}")
+        # A Rust lane's only compiler is the builder, reached through this.
+        if "rust-iterate" not in {Path(s).name for s in skills}:
+            failures.append(f"{label}: rust-iterate is not loaded: {skills}")
         policy = after(args, "--extension")
         if policy is None or Path(policy).name != "policy.ts" \
                 or not Path(policy).is_file():
@@ -196,7 +199,7 @@ def test_claude_start_and_resume(tmp: Path) -> list[str]:
         failures.append(f"the worktree is not trusted: {state}")
     if state.get("keep") != 1 or "/elsewhere" not in state.get("projects", {}):
         failures.append(f"the trust lost what the state held: {state}")
-    for skill in ("swe-updater", "brief"):
+    for skill in ("swe-updater", "brief", "rust-iterate"):
         if not (config / "skills" / skill / "SKILL.md").is_file():
             failures.append(f"skill {skill} is not in the lanes' config")
     if (world.home / ".claude").exists():
