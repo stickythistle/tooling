@@ -17,4 +17,4 @@ export PATH="$HOME/.local/bin:$HOME/bin:$CHECKOUT/bin:$PATH"
 # shellcheck source=../lib/common.sh
 . "$CHECKOUT/lib/common.sh"
 export_lane_build_env "$PWD"
-LANE_SKILLS=(swe-updater swe-tester swe-review-fix brief condense-prose)
+LANE_SKILLS=(swe-updater swe-tester swe-review-fix brief condense-prose rust-iterate)
