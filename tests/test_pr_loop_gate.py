@@ -31,6 +31,11 @@ TREE_1 = "aaaaaaaa00000000000000000000000000000000"
 TREE_2 = "bbbbbbbb00000000000000000000000000000000000"
 BASE = "5555555555555555555555555555555555555555"
 
+# The same ids in a SHA-256 repository's length: 64 hex characters.
+HEAD256 = "1" * 64
+COMMIT_A256 = "3" * 64
+BASE256 = "5" * 64
+
 # The patch a compare reports for a commit.
 PATCH_BODY = ("--- a/lib/x.py\n"
               "+++ b/lib/x.py\n"
@@ -259,6 +264,26 @@ def scenarios():
                 [], [check_run()],
                 {HEAD: TREE_1, COMMIT_A: TREE_1}, "REAPPROVE " + HEAD)
 
+    # Row 5, in a SHA-256 repository: the same stale approval and equal
+    # trees, over 64-character ids. fetch_tree must take the full id, not
+    # refuse it as the wrong length.
+    add("reapprove_sha256", pr(head=HEAD256, base=BASE256),
+                [review(501, "APPROVED", COMMIT_A256, "2026-10-20T00:00:00Z")],
+                [], [check_run()],
+                {HEAD256: TREE_1, COMMIT_A256: TREE_1}, "REAPPROVE " + HEAD256)
+
+    # The same repository with the work really changed: fetch_compare
+    # must take both 64-character sides.
+    add("stale_changed_sha256", pr(head=HEAD256, base=BASE256),
+                [review(501, "APPROVED", COMMIT_A256, "2026-10-20T00:00:00Z")],
+                [], [check_run()],
+                {HEAD256: TREE_2, COMMIT_A256: TREE_1},
+                "REVIEW " + HEAD256 + " " + COMMIT_A256,
+                {"patch_equal": False,
+                 "compares": {f"{BASE256}...{COMMIT_A256}": compare_files(),
+                              f"{BASE256}...{HEAD256}": compare_files(
+                                  filename="lib/y.py")}})
+
     # Row 5, with an objection. The reviewer approves at B, a person
     # objects, and the lane then squashes to H with the same tree, so the
     # shortcut must not re-approve H over an unruled objection.
@@ -307,6 +332,14 @@ def scenarios():
                  "compares": {f"{BASE}...{COMMIT_A}": compare_files(),
                               f"{BASE}...{HEAD}": compare_files(
                                   filename="lib/y.py")}})
+
+    # Row 7d, in a SHA-256 repository: a marker whose head is a
+    # 64-character id must still match and read as the loop's own reply.
+    add("marked_post_sha256", pr(head=HEAD256, base=BASE256),
+                [review(701, "APPROVED", HEAD256, "2026-10-20T00:00:00Z")],
+                [comment(1, "2026-10-20T01:00:00Z", IMPLEMENTER,
+                         body=marker(701, HEAD256))],
+                [check_run()], {}, "AGREED " + HEAD256)
 
     # Row 7: a person comments after the approval.
     add("third_party_after_approval", pr(),

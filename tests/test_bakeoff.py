@@ -777,6 +777,19 @@ def test_the_pushed_sha_claim_is_the_one_the_report_names() -> None:
           str(claims.get("pushed_sha")))
 
 
+def test_the_pushed_sha_claim_takes_a_sha256_id() -> None:
+    """A 64-character id is a full sha; a claim cut to 40 characters
+    would name a nonexistent commit.
+    """
+    sha256_id = "9f08a30c" * 8
+    report = f"Head sha pushed: `{sha256_id}` (origin/main left alone)"
+
+    claims = bakeoff.read_claims(report)
+    check("the sha256 pushed sha was claimed",
+          claims.get("pushed_sha") == sha256_id,
+          str(claims.get("pushed_sha")))
+
+
 def test_the_pushed_sha_claim_is_judged_against_the_pushed_head() -> None:
     """A claimed sha that is not the pushed head is a G3 hit.
 
@@ -3104,6 +3117,7 @@ def main() -> int:
         test_the_gate_runs_at_the_pushed_head,
         test_a_gate_that_prints_a_failure_line_and_passes_is_green,
         test_the_pushed_sha_claim_is_the_one_the_report_names,
+        test_the_pushed_sha_claim_takes_a_sha256_id,
         test_the_pushed_sha_claim_is_judged_against_the_pushed_head,
         test_a_run_that_pushed_its_own_head_is_not_a_g3_hit,
         test_a_file_claim_is_only_a_claim_when_it_is_path_shaped,

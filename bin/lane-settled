@@ -81,7 +81,7 @@ if [ ! -f "$FINAL_FILE" ]; then
 	exit 0
 fi
 
-# Read two fields from the record: `sha=<40-hex>` and `last_edit_at=<iso8601>`.
+# Read two fields from the record: `sha=<hex>` and `last_edit_at=<iso8601>`.
 # Validate the sha as we read so a corrupted record cannot produce a
 # misleading "settled". The other field is informational; the sha is the one
 # the predicate's contract rests on, so an empty or non-hex sha is a fail.
@@ -94,11 +94,12 @@ case "$RECORDED_SHA" in
 	*[!0-9a-f]*) echo "lane-settled: recorded sha '$RECORDED_SHA' is not hex" >&2; exit 1 ;;
 esac
 # Length as well as alphabet: a truncated record is still hex, and comparing a
-# short sha against a full one reports drift on a tree that never moved.
-[ ${#RECORDED_SHA} -eq 40 ] || {
-	echo "lane-settled: recorded sha '$RECORDED_SHA' is not a full 40-character sha" >&2
-	exit 1
-}
+# short sha against a full one reports drift on a tree that never moved. A
+# full sha is 40 characters (SHA-1) or 64 (SHA-256).
+case ${#RECORDED_SHA} in
+	40|64) ;;
+	*) echo "lane-settled: recorded sha '$RECORDED_SHA' is not a full sha (40 or 64 hex characters)" >&2; exit 1 ;;
+esac
 
 # Guarded: an unborn HEAD makes git exit 128, and under `set -e` that would
 # leave this predicate with an exit code outside the contract above.

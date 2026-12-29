@@ -389,6 +389,22 @@ def test_a_reply_naming_a_commit_the_branch_lacks_is_skipped():
         assert "naming a commit the branch does not have" in r.stderr
 
 
+def test_a_reply_naming_a_sha256_commit_the_branch_lacks_is_skipped():
+    """A 64-character id is a full sha too: the scan must read the whole
+    word, not miss it (or cut it to 40) for being SHA-256 sized."""
+    sha256_id = "1a" * 32
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        wt, _, _, env, ld = setup(tmp, lane="answer", replies=[
+            {"comment_id": 11, "body": f"Fixed in {sha256_id}."},
+            {"comment_id": 11, "body": "Left as is: issue 1234567 settled it."}])
+        r = run(env, wt)
+        assert r.returncode == 0, r.stderr
+        entry = ledger(ld)[-1]
+        assert entry["replied"] == 1, entry
+        assert "naming a commit the branch does not have" in r.stderr
+
+
 def test_an_unreadable_binding_refuses_the_round_before_any_post():
     # The binding is read before any write: a round that cannot tell
     # who it posts as refuses.
