@@ -151,6 +151,10 @@ def test_pi_start_and_resume(tmp: Path) -> list[str]:
         if not skills or not all((Path(s) / "SKILL.md").is_file()
                                  for s in skills):
             failures.append(f"{label}: the skills are {skills}")
+        policy = after(args, "--extension")
+        if policy is None or Path(policy).name != "policy.ts" \
+                or not Path(policy).is_file():
+            failures.append(f"{label}: the policy extension is {policy!r}")
     return failures
 
 

@@ -14,5 +14,6 @@ CHECKOUT=$(dirname -- "$HARNESS")
 [[ -n $SESSION ]] || { echo "pi-lane: no session id" >&2; exit 2; }
 SKILLS=()
 for skill in "${LANE_SKILLS[@]}"; do SKILLS+=(--skill "$CHECKOUT/skills/$skill"); done
+# --extension keeps Pi's providers and keys in its own agent directory.
 exec pi --name "$WINDOW" --model "$MODEL" --session-id "$SESSION" \
-  --append-system-prompt "$HARNESS/lane-rules.md" "${SKILLS[@]}"
+  --extension "$HARNESS/policy.ts" --append-system-prompt "$HARNESS/lane-rules.md" "${SKILLS[@]}"
