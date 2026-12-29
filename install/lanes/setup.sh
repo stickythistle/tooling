@@ -160,10 +160,16 @@ if [ -e "$lanes_conf" ]; then
 elif [ "$CHECK" = 1 ]; then
 	say "  would: write $lanes_conf"
 else
-	python3 - "$CHECKOUT/lanes.toml.example" "$lanes_conf" "$AGENT_HOST" "$KEEPER_URL" <<'EOF'
-import sys
-example, out, host, url = sys.argv[1:]
+	python3 - "$CHECKOUT/lanes.toml.example" "$lanes_conf" "$AGENT_HOST" "$KEEPER_URL" "$CHECKOUT" <<'EOF'
+import json, sys
+example, out, host, url, checkout = sys.argv[1:]
 text = open(example, encoding="utf-8").read()
+# The launchers run from the agent host's checkout: here, this one. A JSON
+# string, less its closing quote, is a TOML one.
+if not host:
+    old = '"~/agent-tools/harness/'
+    assert text.count(old) == 2, old
+    text = text.replace(old, json.dumps(f"{checkout}/harness/")[:-1])
 if host:
     old = '# ssh = "agent-host"'
     assert text.count(old) == 1, old
@@ -234,6 +240,7 @@ if [ -n "$AGENT_HOST" ]; then
 	say "    copy $(token_file reporter) there as ~/.config/agent-tools/lane-token, mode 600"
 	say "    clone this repository and run: install/lanes/setup.sh --keeper-url <the keeper's URL>"
 	say "    units there: lane-report.timer"
+	say "  the [harnesses] launch lines name its checkout as ~/agent-tools"
 fi
 if [ -n "$KEEPER_URL" ]; then
 	say "  copy [pools], [profiles], [harnesses] and [repos] from the keeper host's lanes.toml"

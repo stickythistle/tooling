@@ -748,6 +748,11 @@ def config_text(cfg: dict, keeper_url: str, token_file: str) -> str:
     if cfg.get("agent_tools"):
         lines.append(f'tools = "{cfg["agent_tools"]}"')
     lines.append("")
+    if cfg.get("metrics"):
+        lines.append("[metrics]")
+        for key, value in cfg["metrics"].items():
+            lines.append(f'{key} = "{value}"')
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -3709,6 +3714,49 @@ def test_harness_without_session(env: Env) -> list[str]:
     return failures
 
 
+def test_harness_model(env: Env) -> list[str]:
+    """A launch fills {model} from the profile's harness_model, on spawn and resume.
+
+    A profile with none is refused before anything is claimed: the
+    launcher would start on the harness's own default model.
+    """
+    cfg = env.default_config()
+    cfg["harnesses"]["pi"]["launch"] = ("pi-stub {window} {model} "
+                                        "--session {session}")
+    cfg["profiles"]["minimax"]["harness_model"] = "prov/m-3"
+    env.write_config(cfg)
+    failures = []
+    result = env.spawn(5, harness="pi")
+    if result.returncode != 0:
+        return [f"harness model: the spawn failed: {result.stderr.strip()!r}"]
+    lease = env.leases()[0]
+    stop_lane(env, 5)
+    resumed = env.run("resume", str(lease["id"]))
+    if resumed.returncode != 0:
+        return [f"harness model: the resume failed: "
+                f"{resumed.stderr.strip()!r}"]
+    launches = launch_lines(env)
+    if len(launches) != 2 or not all(
+            line.startswith("launch pi-stub tooling-5 prov/m-3 ")
+            for line in launches):
+        failures.append(f"harness model: the launches do not carry the "
+                        f"model: {launches}")
+    env.run("finish", str(lease["id"]))
+    del cfg["profiles"]["minimax"]["harness_model"]
+    env.write_config(cfg)
+    before = len(env.leases())
+    refused = env.spawn(6, harness="pi")
+    if refused.returncode == 0:
+        failures.append("harness model: a profile with no harness_model "
+                        "was spawned")
+    elif "harness_model" not in refused.stderr:
+        failures.append(f"harness model: the refusal does not name "
+                        f"harness_model: {refused.stderr.strip()!r}")
+    if len(env.leases()) != before:
+        failures.append("harness model: the refused spawn claimed a lease")
+    return failures
+
+
 def test_old_database_session(env: Env) -> list[str]:
     """A database from an earlier version is brought up to date.
 
@@ -4707,6 +4755,53 @@ def test_claude_lease_progress(env: Env) -> list[str]:
     if stats.get("context_fill") != 47:
         failures.append(f"claude lease: fill reads "
                         f"{stats.get('context_fill')!r}")
+    return failures
+
+
+def test_claude_lease_progress_configured_root(env: Env) -> list[str]:
+    """The reporter reads a Claude lane's log under [metrics]
+    claude_sessions, where a launcher with its own config dir files it,
+    and not under the default."""
+    failures = []
+    session = "0123456789abcdef0123456789abcdef"
+    worktree = env.tmp / "wt" / "tooling-9"
+    worktree.mkdir(parents=True)
+    root = env.tmp / "state" / "claude-lane" / "projects"
+    env.cfg["profiles"]["opus"]["context_window"] = 2000
+    env.cfg["metrics"] = {"claude_sessions": str(root)}
+    env.write_config(env.cfg)
+    directory = root / re.sub(r"[^A-Za-z0-9]", "-", str(worktree))
+    directory.mkdir(parents=True)
+    (directory / "01234567-89ab-cdef-0123-456789abcdef.jsonl").write_text(
+        "".join(line + "\n" for line in claude_log_lines(time.time())))
+    lease = {"harness": "claude", "profile": "opus",
+             "worktree": str(worktree), "session": "claudeagent-x",
+             "harness_session": session}
+    saved = (lane.CLAUDE_SESSIONS_DIR, os.environ.get("XDG_STATE_HOME"))
+    # The default names a directory with no logs in it.
+    lane.CLAUDE_SESSIONS_DIR = str(env.tmp / "default-projects")
+    os.environ["XDG_STATE_HOME"] = str(env.tmp / "cursors")
+    try:
+        cfg = lane.load_config(env.config)
+        stats = lane.lease_progress(lane.Local(), lease, cfg, None,
+                                    time.time())
+    finally:
+        lane.CLAUDE_SESSIONS_DIR = saved[0]
+        if saved[1] is None:
+            del os.environ["XDG_STATE_HOME"]
+        else:
+            os.environ["XDG_STATE_HOME"] = saved[1]
+    # The [metrics] table leaves the other settings as they were.
+    if cfg.worktree_root != env.worktree_root:
+        failures.append(f"configured root: worktree_root reads "
+                        f"{cfg.worktree_root}")
+    if stats.get("turns") != 2:
+        failures.append(f"configured root: turns read "
+                        f"{stats.get('turns')!r}")
+    if stats.get("tokens") != {"input": 115, "output": 60,
+                               "cache_read": 1300}:
+        failures.append(f"configured root: tokens read "
+                        f"{stats.get('tokens')!r}")
     return failures
 
 
@@ -8184,6 +8279,7 @@ CASES = [
     ("spawn-without-gh-config-dir", test_spawn_without_gh_config_dir),
     ("spawn-gh-config-dir-tilde", test_spawn_expands_a_tilde_in_gh_config_dir),
     ("harness-without-session", test_harness_without_session),
+    ("harness-model", test_harness_model),
     ("old-database-session", test_old_database_session),
     ("resume", test_resume),
     ("resume-refuses", test_resume_refuses),
@@ -8212,6 +8308,8 @@ CASES = [
     ("claude-log-total", test_claude_log_total_adds_a_response_once),
     ("log-cursor-no-total", test_log_cursor_without_a_total_recounts),
     ("claude-lease-progress", test_claude_lease_progress),
+    ("claude-lease-progress-configured-root",
+     test_claude_lease_progress_configured_root),
     ("claude-log-path", test_claude_log_path),
     ("report-progress-missing", test_report_progress_missing),
     ("report-quota-windows", test_report_quota_windows),

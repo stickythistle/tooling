@@ -1,0 +1,7 @@
+# The launchers in harness/, and the example settings whose launch lines
+# name them, read through the loaders `lane` and the keeper use.
+
+[[gates]]
+name = "harness tests"
+when = '^(harness/.*|lanes\.toml\.example|lane-keeper\.toml\.example|lib/lane\.py|lib/lane_keeper\.py|lib/common\.sh|skills/[^/]+/SKILL\.md|tests/test_harness\.py)$'
+run = "python3 tests/test_harness.py"

@@ -13,7 +13,7 @@ port = 8787              # the port; 0 asks the system for one
 
 [pools]
 minimax = 4
-logan = 2
+local = 2
 claude = 4
 
 [profiles.minimax]
@@ -22,7 +22,7 @@ cost = 1
 model = "MiniMax"        # the model the lane runs on; it is shown, not used
 
 [profiles.flashnext512]
-pool = "logan"
+pool = "local"
 cost = 2
 model = "flash-next-512k"
 # The model's context window, in tokens: the fill's denominator.
