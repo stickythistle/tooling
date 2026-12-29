@@ -1,0 +1,108 @@
+[
+ {
+  "id": 1,
+  "repo": "example-org/repo",
+  "pr": 11,
+  "state": "MERGED",
+  "created": "2026-11-29T03:20:00Z",
+  "merged": "2026-11-29T03:50:00Z",
+  "add": 140,
+  "del": 9,
+  "files": 2,
+  "commits": 1,
+  "inline": 2,
+  "reviews": [
+   [
+    "the-owner",
+    "COMMENTED",
+    "2026-11-29T03:25:00Z"
+   ],
+   [
+    "someone-else",
+    "APPROVED",
+    "2026-11-29T03:26:00Z"
+   ],
+   [
+    "the-owner",
+    "CHANGES_REQUESTED",
+    "2026-11-29T03:30:00Z",
+    "c1"
+   ],
+   [
+    "the-owner",
+    "APPROVED",
+    "2026-11-29T03:45:00Z",
+    "c2"
+   ]
+  ]
+ },
+ {
+  "id": 2,
+  "repo": "example-org/repo",
+  "pr": 12,
+  "state": "OPEN",
+  "created": "2026-11-29T03:21:00Z",
+  "merged": null,
+  "add": 150,
+  "del": 0,
+  "files": 1,
+  "commits": 2,
+  "inline": 0,
+  "reviews": [
+   [
+    "the-owner",
+    "APPROVED",
+    "2026-11-29T03:40:00Z",
+    "c3"
+   ]
+  ]
+ },
+ {
+  "id": 3,
+  "repo": "example-org/repo",
+  "pr": 13,
+  "state": "MERGED",
+  "created": "2026-11-29T03:22:00Z",
+  "merged": "2026-11-29T03:55:00Z",
+  "add": 300,
+  "del": 1,
+  "files": 3,
+  "commits": 1,
+  "inline": 0,
+  "reviews": [
+   [
+    "someone-else",
+    "APPROVED",
+    "2026-11-29T03:41:00Z"
+   ]
+  ]
+ },
+ {
+  "id": 4,
+  "repo": "example-org/repo",
+  "pr": 14,
+  "state": "OPEN",
+  "created": "2026-11-29T03:23:00Z",
+  "merged": null,
+  "add": "12",
+  "del": 3,
+  "files": true,
+  "commits": 1,
+  "inline": null,
+  "reviews": [
+   {
+    "author": "the-owner"
+   },
+   [
+    "the-owner",
+    7,
+    null
+   ],
+   [
+    "the-owner",
+    "APPROVED",
+    "2026-11-29T03:42:00Z"
+   ]
+  ]
+ }
+]

@@ -1,0 +1,792 @@
+#!/usr/bin/env python3
+"""Measure a batch of lanes from the keeper's leases, the session logs,
+the proxy's `usage.jsonl` and the PRs, joined by lease. Calls no model.
+
+    lane-metrics --since TIME [--until TIME] [--profile P] [--json]
+                 [--leases FILE] [--prs FILE] [--owner LOGIN]
+                 [--pi-sessions DIR] [--claude-sessions DIR] [--usage FILE]
+
+`--json`'s `leases` and `prs` read back through `--leases` and `--prs`:
+the keeper drops old leases and a PR's diff grows after the batch.
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import json
+import re
+import statistics
+import subprocess
+import sys
+import tomllib
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "lib"))
+
+import lane  # noqa: E402  -- the path is set above, on purpose.
+import roles  # noqa: E402
+
+# z.AI stamps its request ids and reset times in UTC+8.
+ZAI_ZONE = timezone(timedelta(hours=8))
+
+# The provider codes that end a quota window: Pi retries 1302 (rate) but
+# stops on these, so a quota stop shows as lanes going quiet.
+QUOTA_CODES = ("1308", "1310")
+
+# A gap between two log records longer than this is waiting, not work.
+ACTIVE_GAP = 120
+
+# The shell commands that make a turn test-only or CI polling.
+TEST_COMMAND = re.compile(r"pytest|tests/|t/.*\.sh|cargo test|make test|gates|"
+                          r"gate-verify|python3? -m unittest")
+POLL_COMMAND = re.compile(r"pr-ready|gh pr checks|gh run (watch|view|list)|"
+                          r"^\s*sleep|gh pr view .*statusCheck")
+
+SERIES_SECONDS = 300
+IN_FLIGHT_CAP = 8  # in-flight counts at or above this share one row
+
+SIZE_BUCKETS = (("<150", 0, 149), ("150-300", 150, 300),
+                (">300", 301, None))
+
+VERDICTS = ("APPROVED", "CHANGES_REQUESTED")
+
+
+class Refusal(Exception):
+    """Something the command cannot measure without, named."""
+
+
+# ----- small readers --------------------------------------------------------
+
+def parse_time(text: str) -> float:
+    """An ISO time as epoch seconds; one without a zone is UTC."""
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an ISO time")
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
+
+
+def iso(epoch: float | None) -> str | None:
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def num(value: object) -> float | None:
+    """A JSON number, or None for anything else, bool included."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def zai_time(text: str) -> float | None:
+    """A z.AI `YYYY-MM-DD HH:MM:SS` or `YYYYMMDDHHMMSS`, which is UTC+8."""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y%m%d%H%M%S"):
+        try:
+            return datetime.strptime(text, fmt).replace(
+                tzinfo=ZAI_ZONE).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def error_info(text: object) -> dict:
+    """A Pi `errorMessage`: its provider code, when z.AI sent it (from the
+    request id) and when the quota resets."""
+    text = text if isinstance(text, str) else ""
+    code = re.search(r'"code"\s*:\s*"(\d+)"', text)
+    status = re.match(r"(\d{3})\b", text)
+    sent = re.search(r'"request_id"\s*:\s*"(\d{14})', text)
+    reset = re.search(r"reset at (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", text)
+    return {"code": code.group(1) if code else
+            status.group(1) if status else "other",
+            "at": zai_time(sent.group(1)) if sent else None,
+            "reset": zai_time(reset.group(1)) if reset else None}
+
+
+def json_lines(path: Path):
+    """Each JSON record of a log; an unreadable line is skipped."""
+    try:
+        with open(path, "rb") as handle:
+            for raw in handle:
+                try:
+                    yield json.loads(raw)
+                except ValueError:
+                    continue
+    except OSError:
+        return
+
+
+def median(values: list) -> float | None:
+    values = [v for v in values if v is not None]
+    return statistics.median(values) if values else None
+
+
+# ----- settings --------------------------------------------------------------
+
+def metric_paths(args: argparse.Namespace) -> dict[str, Path | None]:
+    """The log paths: a flag, else `[metrics]` in the lane settings."""
+    table: dict = {}
+    path = lane.config_path()
+    if path.is_file():
+        try:
+            raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise Refusal(f"{path}: {exc}") from None
+        table = raw.get("metrics") if isinstance(raw.get("metrics"),
+                                                 dict) else {}
+    paths = {}
+    for key in ("pi_sessions", "claude_sessions", "usage"):
+        value = getattr(args, key) or table.get(key)
+        paths[key] = Path(value).expanduser() \
+            if isinstance(value, str) and value else None
+    return paths
+
+
+# ----- leases ----------------------------------------------------------------
+
+def read_leases(args: argparse.Namespace) -> list[dict]:
+    """The batch's leases: created in the window, of the profile."""
+    if args.leases:
+        try:
+            raw = json.loads(Path(args.leases).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise Refusal(f"{args.leases}: {exc}") from None
+        if isinstance(raw, dict):
+            raw = raw.get("leases")
+        if not isinstance(raw, list):
+            raise Refusal(f"{args.leases} holds no list of leases")
+    else:
+        try:
+            client = lane.load_config().client()
+            raw = client.history() + list(client.now().get("leases") or [])
+        except lane.Refusal as exc:
+            raise Refusal(exc.detail) from None
+    leases, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict) or item.get("id") in seen:
+            continue
+        created = num(item.get("created_at"))
+        if created is None or not args.since <= created < args.until:
+            continue
+        if args.profile and item.get("profile") != args.profile:
+            continue
+        seen.add(item.get("id"))
+        leases.append(item)
+    return sorted(leases, key=lambda item: num(item.get("created_at")) or 0)
+
+
+# ----- session logs ----------------------------------------------------------
+
+def classify(commands: list[str], row: dict) -> None:
+    """Count a turn as test-only or polling when every shell command in it
+    is one."""
+    row["test_runs"] += sum(1 for c in commands if TEST_COMMAND.search(c))
+    if commands and all(TEST_COMMAND.search(c) for c in commands):
+        row["test_only_turns"] += 1
+    if commands and all(POLL_COMMAND.search(c) for c in commands):
+        row["polling_turns"] += 1
+
+
+def shell_commands(parts: list[dict], key: str) -> list[str]:
+    commands = []
+    for part in parts:
+        if str(part.get("name") or "").lower() != "bash":
+            continue
+        arguments = part.get(key)
+        command = arguments.get("command") \
+            if isinstance(arguments, dict) else None
+        commands.append(command if isinstance(command, str) else "")
+    return commands
+
+
+def texts(message: dict) -> str:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(part["text"] for part in content
+                     if isinstance(part, dict) and part.get("type") == "text"
+                     and isinstance(part.get("text"), str))
+
+
+def new_row(lease: dict) -> dict:
+    return {"lease": lease.get("id"), "repo": lease.get("repo"),
+            "issue": lease.get("issue"), "profile": lease.get("profile"),
+            "harness": lease.get("harness") or "pi", "logs": [],
+            "turns": None, "tool_calls": None, "tokens": None,
+            "errors": None, "max_retry_streak": None, "peak_context": None,
+            "active_min": None, "waiting_min": None, "test_only_turns": None,
+            "polling_turns": None, "test_runs": None, "ended_arrow": None,
+            "note": None}
+
+
+def records_in(logs: list[Path], since: float, until: float):
+    """Each log record sent in the window, with its time; a record that
+    carries no time is kept."""
+    for log in logs:
+        for record in json_lines(log):
+            stamp = lane._epoch(record.get("timestamp")) \
+                if isinstance(record, dict) else None
+            if stamp is None or since <= stamp < until:
+                yield record, stamp
+
+
+def count_tools(counts: dict, parts: list[dict]) -> None:
+    calls = counts.setdefault("tool_calls", {})
+    for part in parts:
+        name = str(part.get("name") or "?")
+        calls[name] = calls.get(name, 0) + 1
+
+
+def finish_row(row: dict, times: list[float], last_text: str,
+               counts: dict) -> None:
+    times.sort()
+    active = waiting = 0.0
+    for before, after in zip(times, times[1:]):
+        if after - before > ACTIVE_GAP:
+            waiting += after - before
+        else:
+            active += after - before
+    row["active_min"] = round(active / 60)
+    row["waiting_min"] = round(waiting / 60)
+    row["turns"] = counts.get("turns", 0)
+    row["tool_calls"] = counts.get("tool_calls", {})
+    row["tokens"] = counts.get("total", {})
+    row["ended_arrow"] = any(line.startswith("==>")
+                             for line in last_text.splitlines())
+
+
+def pi_row(lease: dict, root: Path | None, window: tuple[float, float],
+           quota: list[dict], models: set) -> dict:
+    """A Pi lane's turns, errors, context and tool mix, from its log.
+    Turns and tokens count as the dashboard's `_count_log` counts them."""
+    row = new_row(lease)
+    session = str(lease.get("harness_session") or "")
+    if root is None:
+        row["note"] = "no pi_sessions path"
+        return row
+    if not session:
+        row["note"] = "the lease names no session"
+        return row
+    directory = lane.session_log_dir(str(lease.get("worktree") or ""),
+                                     str(root))
+    logs = sorted(directory.glob(f"*_{session}.jsonl"))
+    if not logs:
+        row["note"] = "no log for the session"
+        return row
+    row["logs"] = [str(log) for log in logs]
+    row.update(peak_context=0, test_only_turns=0, polling_turns=0,
+               test_runs=0)
+    counts: dict = {"total": {}}
+    errors: Counter = Counter()
+    times: list[float] = []
+    streak = longest = 0
+    last_text = ""
+    for record, stamp in records_in(logs, *window):
+        if stamp is not None:
+            times.append(stamp)
+        message = lane.pi_assistant(record)
+        if message is None:
+            continue
+        counts["turns"] = counts.get("turns", 0) + 1
+        if isinstance(message.get("model"), str):
+            models.add(message["model"])
+        parts = lane.tool_parts(message, "toolCall")
+        count_tools(counts, parts)
+        usage = message.get("usage")
+        if isinstance(usage, dict):
+            lane._add_total(counts, lane.number(usage, "input"),
+                            lane.number(usage, "output"),
+                            lane.number(usage, "cacheRead"))
+        if message.get("stopReason") == "error":
+            info = error_info(message.get("errorMessage"))
+            errors[info["code"]] += 1
+            streak += 1
+            longest = max(longest, streak)
+            if info["code"] in QUOTA_CODES:
+                quota.append({"model": message.get("model"),
+                              "code": info["code"],
+                              "at": info["at"] or stamp,
+                              "reset": info["reset"]})
+            continue
+        streak = 0
+        if isinstance(usage, dict):
+            row["peak_context"] = max(
+                row["peak_context"],
+                lane.number(usage, "input") + lane.number(usage, "cacheRead"))
+        classify(shell_commands(parts, "arguments"), row)
+        last_text = texts(message) or last_text
+    row["errors"] = dict(errors)
+    row["max_retry_streak"] = longest
+    finish_row(row, times, last_text, counts)
+    return row
+
+
+def claude_row(lease: dict, root: Path | None,
+               window: tuple[float, float]) -> dict:
+    """A Claude lane's turns, context and tool mix, counted as the
+    dashboard's `_count_claude_log` counts them. Its log carries no
+    provider codes, so those columns stay empty."""
+    row = new_row(lease)
+    if root is None:
+        row["note"] = "no claude_sessions path"
+        return row
+    log = lane.claude_session_log(str(lease.get("worktree") or ""),
+                                  str(lease.get("harness_session") or ""),
+                                  str(root))
+    if log is None:
+        row["note"] = "no log for the session"
+        return row
+    row["logs"] = [str(log)]
+    row.update(peak_context=0, test_only_turns=0, polling_turns=0,
+               test_runs=0)
+    counts: dict = {"total": {}}
+    times: list[float] = []
+    turns: list[dict] = []
+    last_id = None
+    for record, stamp in records_in([log], *window):
+        if stamp is not None:
+            times.append(stamp)
+        message = lane.claude_assistant(record)
+        if message is None:
+            continue
+        # One response spans several records under one id; its usage
+        # repeats on each and adds once.
+        response = message.get("id")
+        first = not isinstance(response, str) or response != last_id
+        if first:
+            turns.append({"commands": [], "usage": None, "text": ""})
+        last_id = response if isinstance(response, str) else None
+        turn = turns[-1]
+        parts = lane.tool_parts(message, "tool_use")
+        count_tools(counts, parts)
+        turn["commands"] += shell_commands(parts, "input")
+        if isinstance(message.get("usage"), dict):
+            turn["usage"] = lane.claude_usage(message["usage"])
+            if first:
+                lane._add_total(counts, turn["usage"]["input"],
+                                turn["usage"]["output"],
+                                turn["usage"]["cacheRead"])
+        turn["text"] = texts(message) or turn["text"]
+    counts["turns"] = len(turns)
+    last_text = ""
+    for turn in turns:
+        if turn["usage"]:
+            row["peak_context"] = max(
+                row["peak_context"],
+                turn["usage"]["input"] + turn["usage"]["cacheRead"])
+        classify(turn["commands"], row)
+        last_text = turn["text"] or last_text
+    finish_row(row, times, last_text, counts)
+    return row
+
+
+def session_row(lease: dict, paths: dict, window: tuple[float, float],
+                quota: list[dict], models: set) -> dict:
+    harness = lease.get("harness") or "pi"
+    if harness == "claude":
+        return claude_row(lease, paths["claude_sessions"], window)
+    if harness == "pi":
+        return pi_row(lease, paths["pi_sessions"], window, quota, models)
+    row = new_row(lease)
+    row["note"] = f"no log reader for harness {harness!r}"
+    return row
+
+
+# ----- the proxy's records ---------------------------------------------------
+
+def read_usage(path: Path | None, since: float,
+               until: float) -> tuple[dict[str, list[dict]], int]:
+    """The proxy's requests sent in the window, by model.
+
+    `time` is when the request arrived at the proxy, so a request is in
+    flight from `time` for `latency_ms`. The file is in completion order.
+    """
+    by_model: dict[str, list[dict]] = {}
+    unreadable = 0
+    if path is None:
+        return by_model, unreadable
+    try:
+        handle = open(path, "rb")
+    except OSError as exc:
+        raise Refusal(f"{path}: {exc}") from None
+    with handle:
+        for raw in handle:
+            try:
+                record = json.loads(raw)
+            except ValueError:
+                unreadable += 1
+                continue
+            if not isinstance(record, dict) \
+                    or not isinstance(record.get("time"), str):
+                unreadable += 1
+                continue
+            start = lane._epoch(record["time"])
+            status = record.get("status")
+            if start is None or isinstance(status, bool) \
+                    or not isinstance(status, int):
+                unreadable += 1
+                continue
+            if not since <= start < until:
+                continue
+            latency = num(record.get("latency_ms")) or 0.0
+            usage = record.get("usage")
+            error = record.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            by_model.setdefault(str(record.get("model")), []).append({
+                "start": start, "end": start + latency / 1000,
+                "status": status, "latency_ms": latency,
+                "code": str(code) if code is not None else None,
+                "output": lane.number(usage, "output")
+                if isinstance(usage, dict) else 0})
+    return by_model, unreadable
+
+
+def nearest_rank(values: list[float], share: float) -> float | None:
+    values = sorted(values)
+    return values[min(len(values) - 1, int(len(values) * share))] \
+        if values else None
+
+
+def usage_tables(records: list[dict], quota: list[dict], model: str) -> dict:
+    """In flight at send against the 429 rate, the 5-minute series and
+    the quota window, for one model's requests."""
+    records = sorted(records, key=lambda r: r["start"])
+    answered = [r for r in records if r["status"] == 200]
+    starts = sorted(r["start"] for r in answered)
+    ends = sorted(r["end"] for r in answered)
+    by_flight: dict[int, list[int]] = {}
+    series: dict[int, dict] = {}
+    for record in records:
+        # Answered requests whose span holds this send, itself included.
+        flying = bisect.bisect_right(starts, record["start"]) \
+            - bisect.bisect_right(ends, record["start"])
+        record["in_flight"] = flying
+        row = by_flight.setdefault(min(flying, IN_FLIGHT_CAP), [0, 0])
+        row[0] += 1
+        row[1] += record["status"] == 429
+        bucket = series.setdefault(
+            int(record["start"] // SERIES_SECONDS) * SERIES_SECONDS,
+            {"requests": 0, "429": 0, "latency": [], "output": 0,
+             "in_flight": []})
+        bucket["requests"] += 1
+        bucket["429"] += record["status"] == 429
+        bucket["in_flight"].append(flying)
+        if record["status"] == 200:
+            bucket["latency"].append(record["latency_ms"] / 1000)
+            bucket["output"] += record["output"]
+
+    events = [e for e in quota if e["model"] == model and e["at"]] + [
+        {"at": r["start"], "code": r["code"], "reset": None}
+        for r in records if r["code"] in QUOTA_CODES]
+    first_quota = min(events, key=lambda e: e["at"]) if events else None
+    first = records[0]["start"] if records else None
+    resets = [e["reset"] for e in events if e["reset"]]
+    return {
+        "requests": len(records),
+        "status": dict(Counter(str(r["status"]) for r in records)),
+        "codes": dict(Counter(r["code"] for r in records if r["code"])),
+        "in_flight": [{"in_flight": (f"{k}+" if k == IN_FLIGHT_CAP else k),
+                       "requests": n, "429": bad,
+                       "rate_429": round(100 * bad / n, 1)}
+                      for k, (n, bad) in sorted(by_flight.items())],
+        "series": [{"at": iso(at), "requests": b["requests"], "429": b["429"],
+                    "latency_p50": nearest_rank(b["latency"], 0.5),
+                    "latency_p90": nearest_rank(b["latency"], 0.9),
+                    "output_per_s": round(b["output"] / SERIES_SECONDS, 1),
+                    "in_flight_max": max(b["in_flight"])}
+                   for at, b in sorted(series.items())],
+        "quota": {"first_request": iso(first),
+                  "first_quota_error": iso(first_quota["at"])
+                  if first_quota else None,
+                  "code": first_quota["code"] if first_quota else None,
+                  "minutes": round((first_quota["at"] - first) / 60)
+                  if first_quota and first is not None else None,
+                  "requests_before": sum(1 for r in records
+                                         if r["start"] < first_quota["at"])
+                  if first_quota else None,
+                  "reset": iso(min(resets)) if resets else None},
+    }
+
+
+# ----- pull requests ---------------------------------------------------------
+
+def gh_json(args: list[str]) -> object:
+    done = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise Refusal(done.stderr.strip() or f"gh {args[0]} failed")
+    return json.loads(done.stdout)
+
+
+def fetch_pr(lease: dict) -> dict:
+    """A lease's PR as a record `--prs` reads back."""
+    record: dict = {"id": lease.get("id"), "repo": lease.get("repo"),
+                    "pr": lease.get("pr"),
+                    "lease_created": lease.get("created_at")}
+    if not isinstance(lease.get("pr"), int) or not isinstance(
+            lease.get("repo"), str):
+        return record
+    try:
+        view = gh_json(["pr", "view", str(lease["pr"]), "-R", lease["repo"],
+                        "--json", "state,createdAt,mergedAt,additions,"
+                        "deletions,changedFiles,commits,reviews"])
+        inline = gh_json(["api", "--paginate", "--slurp",
+                          f"repos/{lease['repo']}/pulls/{lease['pr']}/"
+                          "comments"])
+    except (Refusal, ValueError) as exc:
+        record["error"] = str(exc)
+        return record
+    view = view if isinstance(view, dict) else {}
+    reviews = []
+    for review in view.get("reviews") or []:
+        if not isinstance(review, dict):
+            reviews.append(review)
+            continue
+        author = review.get("author")
+        commit = review.get("commit")
+        reviews.append([author.get("login") if isinstance(author, dict)
+                        else None, review.get("state"),
+                        review.get("submittedAt"),
+                        commit.get("oid") if isinstance(commit, dict)
+                        else None])
+    commits = view.get("commits")
+    record.update({
+        "state": view.get("state"), "created": view.get("createdAt"),
+        "merged": view.get("mergedAt"), "add": view.get("additions"),
+        "del": view.get("deletions"), "files": view.get("changedFiles"),
+        "commits": len(commits) if isinstance(commits, list) else commits,
+        "reviews": reviews,
+        "inline": sum(len(page) for page in inline if isinstance(page, list))
+        if isinstance(inline, list) else None})
+    return record
+
+
+def read_prs(args: argparse.Namespace, leases: list[dict]) -> list[dict]:
+    if not args.prs:
+        return [fetch_pr(lease) for lease in leases if lease.get("pr")]
+    try:
+        raw = json.loads(Path(args.prs).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Refusal(f"{args.prs}: {exc}") from None
+    if isinstance(raw, dict):
+        raw = raw.get("prs")
+    if not isinstance(raw, list):
+        raise Refusal(f"{args.prs} holds no list of PR records")
+    ids = {lease.get("id") for lease in leases}
+    return [r for r in raw if isinstance(r, dict) and r.get("id") in ids
+            and r.get("pr")]
+
+
+def pr_row(record: dict, lease: dict, owner: str | None) -> dict:
+    """One PR's size, reviews and first-pass verdict: the owner's first
+    APPROVED or CHANGES_REQUESTED. A field of the wrong type is noted on
+    the row and read as missing."""
+    notes = []
+
+    def whole(key: str) -> int | None:
+        value = record.get(key)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            notes.append(f"{key} is {value!r}")
+            return None
+        return value
+
+    if record.get("error"):
+        notes.append(str(record["error"]))
+    add, delete = whole("add"), whole("del")
+    reviews = record.get("reviews")
+    if reviews is not None and not isinstance(reviews, list):
+        notes.append(f"reviews is {reviews!r}")
+        reviews = None
+    verdict = verdict_commit = None
+    count = 0
+    for review in reviews or []:
+        if not isinstance(review, list) or len(review) < 3 \
+                or not all(isinstance(v, (str, type(None)))
+                           for v in review):
+            notes.append(f"review {review!r} is unreadable")
+            continue
+        count += 1
+        if verdict is None and owner and review[0] == owner \
+                and review[1] in VERDICTS:
+            verdict = review[1]
+            verdict_commit = review[3] if len(review) > 3 else None
+    if owner is None:
+        notes.append("no owner login for the repository")
+
+    def minutes(key: str) -> int | None:
+        stamp = lane._epoch(record.get(key))
+        start = num(lease.get("created_at"))
+        return round((stamp - start) / 60) \
+            if stamp is not None and start is not None else None
+
+    return {"lease": lease.get("id"), "repo": record.get("repo"),
+            "pr": record.get("pr"), "state": record.get("state"),
+            "lines": add + delete if add is not None and delete is not None
+            else None,
+            "files": whole("files"), "commits": whole("commits"),
+            "reviews": count, "inline": whole("inline"), "owner": owner,
+            "first_pass": verdict, "first_pass_commit": verdict_commit,
+            "to_pr_min": minutes("created"), "to_merge_min": minutes("merged"),
+            "note": "; ".join(notes) or None}
+
+
+def owner_for(repo: object, override: str | None) -> str | None:
+    if override:
+        return override
+    try:
+        return roles.owner_login(repo if isinstance(repo, str) else "")
+    except roles.Refusal:
+        return None
+
+
+def by_size(prs: list[dict], sessions: dict) -> list[dict]:
+    rows = []
+    for name, low, high in SIZE_BUCKETS:
+        held = [p for p in prs if p["lines"] is not None and p["lines"] >= low
+                and (high is None or p["lines"] <= high)]
+        lanes = [sessions.get(p["lease"]) or {} for p in held]
+        judged = [p for p in held if p["first_pass"]]
+        rows.append({
+            "size": name, "prs": len(held),
+            "merged": sum(1 for p in held if p["state"] == "MERGED"),
+            "first_pass_approved": sum(1 for p in judged
+                                       if p["first_pass"] == "APPROVED"),
+            "first_pass_judged": len(judged),
+            "median_turns": median([s.get("turns") for s in lanes]),
+            "median_peak_context": median([s.get("peak_context")
+                                           for s in lanes]),
+            "median_test_runs": median([s.get("test_runs") for s in lanes])})
+    return rows
+
+
+# ----- output ----------------------------------------------------------------
+
+def table(title: str, rows: list[dict], columns: list[str]) -> None:
+    print(f"\n{title}")
+    if not rows:
+        print("  (none)")
+        return
+    cells = [[("" if row.get(c) is None else
+               json.dumps(row[c], sort_keys=True)
+               if isinstance(row.get(c), (dict, list)) else str(row[c]))
+              for c in columns] for row in rows]
+    widths = [max(len(c), *(len(r[i]) for r in cells))
+              for i, c in enumerate(columns)]
+    print("  " + "  ".join(c.ljust(w) for c, w in zip(columns, widths)))
+    for r in cells:
+        print("  " + "  ".join(v.ljust(w) for v, w in zip(r, widths)))
+
+
+def render(report: dict) -> None:
+    print(f"lane-metrics {report['since']} .. {report['until']}: "
+          f"{len(report['leases'])} leases")
+    rows = []
+    for s in report["sessions"]:
+        tokens = s["tokens"] or {}
+        rows.append({**s, "tokens_k": round(sum(tokens.values()) / 1000)
+                     if tokens else None,
+                     "peak_ctx_k": round(s["peak_context"] / 1000)
+                     if s["peak_context"] is not None else None})
+    table("Sessions", rows, ["lease", "issue", "harness", "turns", "errors",
+                             "max_retry_streak", "peak_ctx_k", "active_min",
+                             "waiting_min", "test_only_turns",
+                             "polling_turns", "test_runs", "tokens_k",
+                             "ended_arrow", "note"])
+    for model, usage in report["usage"].items():
+        print(f"\nusage.jsonl {model}: {usage['requests']} requests, "
+              f"status {json.dumps(usage['status'], sort_keys=True)}, "
+              f"codes {json.dumps(usage['codes'], sort_keys=True)}")
+        table(f"{model}: in flight at send vs 429", usage["in_flight"],
+              ["in_flight", "requests", "429", "rate_429"])
+        table(f"{model}: 5-minute series", usage["series"],
+              ["at", "requests", "429", "latency_p50", "latency_p90",
+               "output_per_s", "in_flight_max"])
+        table(f"{model}: quota window", [usage["quota"]],
+              ["first_request", "first_quota_error", "code", "minutes",
+               "requests_before", "reset"])
+    if report["unreadable_usage_lines"]:
+        print(f"\nusage.jsonl: {report['unreadable_usage_lines']} "
+              "unreadable lines skipped")
+    table("Pull requests", report["pr_rows"],
+          ["lease", "repo", "pr", "state", "lines", "files", "commits",
+           "reviews", "inline", "first_pass", "to_pr_min", "to_merge_min",
+           "note"])
+    table("Outcome by diff size", report["by_size"],
+          ["size", "prs", "merged", "first_pass_approved",
+           "first_pass_judged", "median_turns", "median_peak_context",
+           "median_test_runs"])
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="lane-metrics",
+        description="Measure a batch of lanes from the keeper's leases, the "
+                    "session logs, the proxy's records and the PRs.")
+    parser.add_argument("--since", required=True, type=parse_time,
+                        help="ISO time: leases created and requests sent "
+                             "from here")
+    parser.add_argument("--until", type=parse_time,
+                        help="ISO time the batch ends (default: now)")
+    parser.add_argument("--profile", help="only the leases of this profile")
+    parser.add_argument("--json", action="store_true",
+                        help="print the whole report as JSON")
+    parser.add_argument("--leases", help="read leases from this JSON file, "
+                                         "not the keeper")
+    parser.add_argument("--prs", help="read PR records from this JSON file, "
+                                      "not GitHub")
+    parser.add_argument("--owner", help="the login whose verdict is the "
+                                        "first pass (default: roles.toml)")
+    parser.add_argument("--pi-sessions", dest="pi_sessions")
+    parser.add_argument("--claude-sessions", dest="claude_sessions")
+    parser.add_argument("--usage")
+    args = parser.parse_args(argv)
+    if args.until is None:
+        args.until = datetime.now(timezone.utc).timestamp()
+
+    try:
+        paths = metric_paths(args)
+        leases = read_leases(args)
+        quota: list[dict] = []
+        # The proxy's records carry no lease: a batch's are those of the
+        # models its lanes used.
+        models = {lease["model"] for lease in leases
+                  if isinstance(lease.get("model"), str)}
+        window = (args.since, args.until)
+        sessions = [session_row(lease, paths, window, quota, models)
+                    for lease in leases]
+        by_model, unreadable = read_usage(paths["usage"], args.since,
+                                          args.until)
+        records = read_prs(args, leases)
+    except Refusal as exc:
+        print(f"lane-metrics: {exc}", file=sys.stderr)
+        return 2
+    by_lease = {lease.get("id"): lease for lease in leases}
+    pr_rows = [pr_row(r, by_lease[r["id"]],
+                      owner_for(r.get("repo"), args.owner))
+               for r in records]
+    report = {
+        "since": iso(args.since), "until": iso(args.until),
+        "leases": leases, "prs": records, "sessions": sessions,
+        "usage": {model: usage_tables(recs, quota, model)
+                  for model, recs in sorted(by_model.items())
+                  if model in models},
+        "unreadable_usage_lines": unreadable, "pr_rows": pr_rows,
+        "by_size": by_size(pr_rows, {s["lease"]: s for s in sessions})}
+    if args.json:
+        json.dump(report, sys.stdout, indent=1, sort_keys=True)
+        print()
+    else:
+        render(report)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,7 @@
+# lane-metrics reads the session logs through lib/lane.py's own readers and
+# the owner through lib/roles.py, so a change to either reruns its fixtures.
+
+[[gates]]
+name = "lane-metrics tests"
+when = '^(bin/lane-metrics|lib/lane\.py|lib/roles\.py|tests/test_lane_metrics\.py|tests/roles_fixture\.py|tests/fixtures/lane-metrics/.*)$'
+run = "python3 tests/test_lane_metrics.py"

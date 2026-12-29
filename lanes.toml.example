@@ -99,3 +99,10 @@ clone = "~/tooling-fixpr"
 [repos."example-org/public-repo"]
 clone = "~/public-repo"
 gh_config_dir = "~/.config/gh-example-human"
+
+# What lane-metrics reads on the agent host: each harness's session logs
+# and the proxy's request records. Its flags override these.
+[metrics]
+pi_sessions = "~/pi-lane/config/sessions"
+claude_sessions = "~/claude-lane/config/projects"
+usage = "~/pi-lane/usage.jsonl"

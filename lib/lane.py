@@ -3280,18 +3280,19 @@ CLAUDE_SESSIONS_DIR = "~/claude-lane/config/projects"
 # systemd oneshot, so an in-process cache starts empty on every tick.
 
 
-def session_log_dir(worktree: str) -> Path:
+def session_log_dir(worktree: str, root: str | None = None) -> Path:
     """The directory a worktree's pi sessions are filed under.
 
     The pi harness names it after the working directory: the slashes
     become dashes and the name is wrapped in two.
     """
     stripped = re.sub(r"^[/\\]", "", worktree)
-    return Path(os.path.expanduser(SESSIONS_DIR)).expanduser() / (
+    return Path(os.path.expanduser(root or SESSIONS_DIR)).expanduser() / (
         "--" + re.sub(r"[/\\:]", "-", stripped) + "--")
 
 
-def claude_session_log(worktree: str, session: str) -> Path | None:
+def claude_session_log(worktree: str, session: str,
+                       root: str | None = None) -> Path | None:
     """The log a Claude lane writes, or None until the file exists.
 
     The directory is the worktree with every non-alphanumeric turned
@@ -3301,7 +3302,7 @@ def claude_session_log(worktree: str, session: str) -> Path | None:
         return None
     dashed = "-".join((session[:8], session[8:12], session[12:16],
                        session[16:20], session[20:]))
-    log = (Path(os.path.expanduser(CLAUDE_SESSIONS_DIR))
+    log = (Path(os.path.expanduser(root or CLAUDE_SESSIONS_DIR))
            / re.sub(r"[^A-Za-z0-9]", "-", worktree) / f"{dashed}.jsonl")
     return log if log.is_file() else None
 
@@ -3388,6 +3389,44 @@ def _add_total(counts: dict, input_: int, output: int, read: int) -> None:
         total[key] = total.get(key, 0) + value
 
 
+def pi_assistant(record: object) -> dict | None:
+    """The assistant message a Pi log record carries, or None."""
+    if not isinstance(record, dict) or record.get("type") != "message":
+        return None
+    message = record.get("message")
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return None
+    return message
+
+
+def claude_assistant(record: object) -> dict | None:
+    """The assistant message a Claude Code log record carries, or None."""
+    if not isinstance(record, dict) or record.get("type") != "assistant":
+        return None
+    message = record.get("message")
+    return message if isinstance(message, dict) else None
+
+
+def tool_parts(message: dict, kind: str) -> list[dict]:
+    """A message's tool calls: Pi's are `toolCall` parts, Claude's
+    `tool_use`."""
+    content = message.get("content")
+    if not isinstance(content, list):
+        return []
+    return [part for part in content
+            if isinstance(part, dict) and part.get("type") == kind]
+
+
+def claude_usage(usage: dict) -> dict:
+    """Claude's usage in Pi's keys; a cache write is input."""
+    fresh = number(usage, "input_tokens")
+    created = number(usage, "cache_creation_input_tokens")
+    read = number(usage, "cache_read_input_tokens")
+    output = number(usage, "output_tokens")
+    return {"input": fresh + created, "output": output, "cacheRead": read,
+            "totalTokens": fresh + created + read + output}
+
+
 def _count_log(path: Path, offset: int, counts: dict) -> int:
     """Read a session log from `offset` on, adding to the counts, and
     say where the complete lines end. A last line without its newline
@@ -3407,26 +3446,17 @@ def _count_log(path: Path, offset: int, counts: dict) -> int:
                     # Malformed JSON and an undecodable byte land here
                     # alike; both are skipped, offset already past them.
                     continue
-                if not isinstance(record, dict) \
-                        or record.get("type") != "message":
-                    continue
-                message = record.get("message")
-                if not isinstance(message, dict) \
-                        or message.get("role") != "assistant":
+                message = pi_assistant(record)
+                if message is None:
                     continue
                 counts["turns"] = counts.get("turns", 0) + 1
                 stamp = _epoch(record.get("timestamp"))
-                content = message.get("content")
-                if isinstance(content, list):
-                    for part in content:
-                        if not isinstance(part, dict) \
-                                or part.get("type") != "toolCall":
-                            continue
-                        name = str(part.get("name") or "?")
-                        calls = counts.setdefault("tool_calls", {})
-                        calls[name] = calls.get(name, 0) + 1
-                        counts["last_tool"] = name
-                        counts["last_tool_at"] = stamp
+                for part in tool_parts(message, "toolCall"):
+                    name = str(part.get("name") or "?")
+                    calls = counts.setdefault("tool_calls", {})
+                    calls[name] = calls.get(name, 0) + 1
+                    counts["last_tool"] = name
+                    counts["last_tool_at"] = stamp
                 usage = message.get("usage")
                 if isinstance(usage, dict):
                     counts["usage"] = usage
@@ -3455,11 +3485,8 @@ def _count_claude_log(path: Path, offset: int, counts: dict) -> int:
                     record = json.loads(raw)
                 except ValueError:
                     continue
-                if not isinstance(record, dict) \
-                        or record.get("type") != "assistant":
-                    continue
-                message = record.get("message")
-                if not isinstance(message, dict):
+                message = claude_assistant(record)
+                if message is None:
                     continue
                 response = message.get("id")
                 first_record = not isinstance(response, str) \
@@ -3469,29 +3496,19 @@ def _count_claude_log(path: Path, offset: int, counts: dict) -> int:
                 if isinstance(response, str):
                     counts["last_message_id"] = response
                 stamp = _epoch(record.get("timestamp"))
-                content = message.get("content")
-                if isinstance(content, list):
-                    for part in content:
-                        if not isinstance(part, dict) \
-                                or part.get("type") != "tool_use":
-                            continue
-                        name = str(part.get("name") or "?")
-                        calls = counts.setdefault("tool_calls", {})
-                        calls[name] = calls.get(name, 0) + 1
-                        counts["last_tool"] = name
-                        counts["last_tool_at"] = stamp
+                for part in tool_parts(message, "tool_use"):
+                    name = str(part.get("name") or "?")
+                    calls = counts.setdefault("tool_calls", {})
+                    calls[name] = calls.get(name, 0) + 1
+                    counts["last_tool"] = name
+                    counts["last_tool_at"] = stamp
                 usage = message.get("usage")
                 if isinstance(usage, dict):
-                    fresh = number(usage, "input_tokens")
-                    created = number(usage, "cache_creation_input_tokens")
-                    read = number(usage, "cache_read_input_tokens")
-                    output = number(usage, "output_tokens")
-                    counts["usage"] = {
-                        "input": fresh + created, "output": output,
-                        "cacheRead": read,
-                        "totalTokens": fresh + created + read + output}
+                    counts["usage"] = claude_usage(usage)
                     if first_record:
-                        _add_total(counts, fresh + created, output, read)
+                        _add_total(counts, counts["usage"]["input"],
+                                   counts["usage"]["output"],
+                                   counts["usage"]["cacheRead"])
     except OSError:
         return offset
     return offset
