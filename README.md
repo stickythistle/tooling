@@ -312,6 +312,13 @@ Name a scratch repository under `[repos]` and a harness under `[harnesses]` in
 
 The dashboard shows the lane busy, then idle once the harness waits.
 
+**The harnesses.** The launch lines run this checkout's `harness/` launchers
+on the profile's `harness_model`. Pi finds its provider in Pi's own settings.
+Claude Code lanes keep their own login under
+`~/.local/state/agent-tools/claude-lane`; log in there once:
+
+    CLAUDE_CONFIG_DIR=~/.local/state/agent-tools/claude-lane claude
+
 **Split hosts.** Run `setup.sh --agent-host <host>` on the keeper host and
 `setup.sh --keeper-url <url>` on the agent host. Each prints what to copy
 across.

@@ -33,18 +33,22 @@ token_file = "~/.config/agent-tools/lane-token"
 # A pool is a cap; a profile's cost is what it takes from its pool.
 [pools]
 minimax = 4
-logan = 2
+local = 2
 claude = 4
 
 [profiles.minimax]
 pool = "minimax"
 cost = 1
 model = "MiniMax"           # regex the pane footer must match; else `fallback`
+# The model the harness starts on, filled into a launch line as {model}.
+# For Pi it is provider/id, the provider being one in Pi's own settings.
+harness_model = "minimax/MiniMax-M3"
 
 [profiles.flashnext512]
-pool = "logan"
+pool = "local"
 cost = 2
 model = "flash-next-512k"
+harness_model = "local/qwen3.8-flash-next-512k"
 # The model's context window, in tokens: what the fill divides by.
 context_window = 512000
 
@@ -52,12 +56,14 @@ context_window = 512000
 pool = "claude"
 cost = 1
 model = "Opus 5.5"          # the text the status line prints
+harness_model = "claude-opus-5-5"
 context_window = 1000000
 
 [profiles.sonnet]
 pool = "claude"
 cost = 1
 model = "Sonnet 5.5"
+harness_model = "claude-sonnet-5-5"
 context_window = 1000000
 
 # What the provider caps a pool at. `provider` is `zai`, `minimax` or
@@ -69,29 +75,28 @@ provider = "minimax"
 env_file = "~/.config/provider/minimax.env"
 key_var = "MINIMAX_API_KEY"
 
-# The claude plan caps the claude pool, and its meter is drawn under
-# that pool. Its token is the login Claude Code keeps, and it is read
-# when the plan is fetched.
+# The claude plan caps the claude pool, and the claude lanes draw from
+# it. Its token is the login harness/claude-lane.sh keeps in the lanes'
+# own Claude Code settings, read when the plan is fetched.
 [quota.claude]
 provider = "claude"
-credentials_file = "~/.claude/.credentials.json"
+credentials_file = "~/.local/state/agent-tools/claude-lane/.credentials.json"
 
-[harnesses.hermes]
-# The session id names the harness's conversation: `--continue <name>`
-# creates it the first time and resumes it after. `--create-if-missing`
-# belongs to `hermes chat`.
-launch = "~/.local/bin/hermes chat -p {profile} --continue {session} --create-if-missing"
-
+# The launchers are in this checkout's harness/; ~/agent-tools stands
+# for the checkout on the agent host. {model} is the profile's
+# harness_model.
 [harnesses.pi]
-# The launcher's first argument is the session id, which it passes to
-# `pi --session-id`.
-launch = "~/pi-lane/pi-lane.sh {session} {profile}"
+launch = "~/agent-tools/harness/pi-lane.sh {window} {model} {session}"
 
 [harnesses.claude]
-launch = "~/claude-lane/claude-lane.sh {window} {profile} {session}"
+launch = "~/agent-tools/harness/claude-lane.sh {window} {model} {session}"
 
-[repos."stickythistle/tooling"]
-clone = "~/tooling-fixpr"
+# A harness kept outside this checkout, such as Hermes:
+# [harnesses.hermes]
+# launch = "~/.local/bin/hermes chat -p {profile} --continue {session} --create-if-missing"
+
+[repos."you/scratch"]
+clone = "~/src/scratch"
 
 # The gh configuration the lane's window opens with, on spawn and on
 # resume: every gh call in the lane then acts as the login it holds.
@@ -100,9 +105,11 @@ clone = "~/tooling-fixpr"
 clone = "~/public-repo"
 gh_config_dir = "~/.config/gh-example-human"
 
-# What lane-metrics reads on the agent host: each harness's session logs
-# and the proxy's request records. Its flags override these.
+# What lane-metrics and the reporter read on the agent host: each
+# harness's session logs and the proxy's request records. lane-metrics's
+# flags override these. claude_sessions is under the config directory
+# harness/claude-lane.sh gives the lanes.
 [metrics]
 pi_sessions = "~/pi-lane/config/sessions"
-claude_sessions = "~/claude-lane/config/projects"
+claude_sessions = "~/.local/state/agent-tools/claude-lane/projects"
 usage = "~/pi-lane/usage.jsonl"

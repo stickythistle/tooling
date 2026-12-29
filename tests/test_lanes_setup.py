@@ -160,6 +160,11 @@ def test_check_then_twice(tmp: Path) -> list[str]:
             failures.append("first run: lanes.toml does not name the writer token")
         if not str(cfg.worktree_root).startswith(str(world.home)):
             failures.append(f"first run: worktree_root is {cfg.worktree_root}")
+        for name, harness in cfg.harnesses.items():
+            script = Path(harness.launch.split()[0])
+            if script.parent.parent != REPO_ROOT or not script.is_file():
+                failures.append(f"first run: harness {name} launches "
+                                f"{script}, not a launcher in this checkout")
     finally:
         if saved is not None:
             os.environ["HOME"] = saved

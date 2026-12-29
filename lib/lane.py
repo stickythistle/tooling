@@ -560,6 +560,9 @@ class Profile:
     model: str
     # The model's context window, in tokens; zero omits the fill.
     context_window: int = 0
+    # The model the harness is started on, which a launch fills as
+    # {model}; `model` is the footer the pane is checked against.
+    harness_model: str = ""
 
 
 @dataclass(frozen=True)
@@ -616,6 +619,9 @@ class Config:
     keeper_token: str
     agent_host: str | None
     agent_tools: str | None
+    # Where each harness files its session logs; None reads the default.
+    pi_sessions: str | None = None
+    claude_sessions: str | None = None
 
     def agent(self) -> "Agent":
         """The agent host: this one when the settings name no other."""
@@ -797,6 +803,14 @@ def load_config(path: Path | None = None) -> Config:
         raise Refusal("config", f"{path}: [agent] tools {tools!r} holds a "
                                  "character the remote command cannot carry")
 
+    metrics = section(raw, "metrics", path)
+    roots = {}
+    for key in ("pi_sessions", "claude_sessions"):
+        logs = metrics.get(key)
+        if logs is not None and (not isinstance(logs, str) or not logs):
+            raise Refusal("config", f"{path}: [metrics] {key} is not a path")
+        roots[key] = logs
+
     return Config(
         path=path,
         tmux_session=tmux_session,
@@ -812,6 +826,7 @@ def load_config(path: Path | None = None) -> Config:
         keeper_token=token,
         agent_host=host,
         agent_tools=tools,
+        **roots,
     )
 
 
@@ -869,7 +884,13 @@ def parse_profiles(raw: dict, path: Path,
             raise Refusal("profile",
                           f"profile {name} has context_window {window!r}, "
                           "which is not a whole number of tokens")
-        profiles[name] = Profile(name, pool, cost, model, window)
+        harness_model = body.get("harness_model", "")
+        if not isinstance(harness_model, str):
+            raise Refusal("profile",
+                          f"profile {name} has harness_model "
+                          f"{harness_model!r}, which is not a model name")
+        profiles[name] = Profile(name, pool, cost, model, window,
+                                 harness_model)
     return profiles
 
 
@@ -1230,6 +1251,8 @@ class Request:
     session: str
     harness_session: str
     launch: str
+    # The model a launch fills as {model}; empty where nothing launches.
+    harness_model: str = ""
     # The brief the lane reads, and the request the lease came from.
     # Both are empty for a spawn that was not queued.
     brief: str = ""
@@ -1729,7 +1752,8 @@ def capture_pane(runner: Runner, lease: dict) -> str:
     return out if code == 0 else ""
 
 
-def launch_text(launch: str, profile: str, window: str, session: str) -> str:
+def launch_text(launch: str, profile: str, window: str, session: str,
+                model: str) -> str:
     """The command that starts a harness.
 
     The session id is the harness's own name for the conversation, so
@@ -1738,7 +1762,21 @@ def launch_text(launch: str, profile: str, window: str, session: str) -> str:
     return (launch
             .replace("{profile}", profile)
             .replace("{window}", window)
-            .replace("{session}", session))
+            .replace("{session}", session)
+            .replace("{model}", model))
+
+
+def harness_model(harness: Harness, profile: Profile) -> str:
+    """The model a launch fills as {model}, refused before anything starts.
+
+    Filled with nothing, the launcher would start on whatever model the
+    harness defaults to, and the pane's footer would be the first sign.
+    """
+    if "{model}" in harness.launch and not profile.harness_model:
+        raise Refusal("profile",
+                      f"harness {harness.name} fills {{model}}, and profile "
+                      f"{profile.name} sets no harness_model")
+    return profile.harness_model
 
 
 def send_launch(runner: Runner, target: str, text: str) -> None:
@@ -2239,7 +2277,8 @@ class Spawn:
         """Start the harness in the window."""
         send_launch(self.agent, f"{self.req.tmux_session}:{self.req.window}",
                     launch_text(self.req.launch, self.req.profile,
-                                self.req.window, self.req.harness_session))
+                                self.req.window, self.req.harness_session,
+                                self.req.harness_model))
 
     def brief(self) -> None:
         """Type the brief into the lane's window.
@@ -2387,6 +2426,7 @@ def resume_lane(client: KeeperClient, agent: Agent, cfg: Config,
     the last unit get one winner. A failure closes the window and stops
     the lease.
     """
+    model = harness_model(harness, profile)
     client.resume(lease["id"])
     window_opened = False
     try:
@@ -2417,7 +2457,8 @@ def resume_lane(client: KeeperClient, agent: Agent, cfg: Config,
         send_launch(agent, target, launch_text(harness.launch,
                                                 lease["profile"],
                                                 lease["window"],
-                                                lease["harness_session"]))
+                                                lease["harness_session"],
+                                                model))
         # The resume is complete now: the harness is up. A lease that
         # never records this is a start that was cut short.
         client.opened(lease["id"])
@@ -2730,6 +2771,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         session=session,
         harness_session=uuid.uuid4().hex,
         launch=harness.launch,
+        harness_model=harness_model(harness, profile),
         brief=args.brief or "",
     )
     client = cfg.client()
@@ -2830,6 +2872,8 @@ def request_of_lease(lease: dict, cfg: Config) -> Request:
         session=lease["session"],
         harness_session=lease["harness_session"],
         launch=harness.launch,
+        harness_model=(harness_model(harness, cfg.profile(lease["profile"]))
+                       if "{model}" in harness.launch else ""),
         brief=lease.get("brief") or "",
     )
 
@@ -3307,7 +3351,8 @@ def claude_session_log(worktree: str, session: str,
     return log if log.is_file() else None
 
 
-def newest_session_log(worktree: str) -> Path | None:
+def newest_session_log(worktree: str,
+                       root: str | None = None) -> Path | None:
     """The session log a lane is writing now, or None when the
     directory holds none.
 
@@ -3315,7 +3360,7 @@ def newest_session_log(worktree: str) -> Path | None:
     the lane left.
     """
     try:
-        logs = sorted(session_log_dir(worktree).glob("*.jsonl"),
+        logs = sorted(session_log_dir(worktree, root).glob("*.jsonl"),
                       key=lambda path: path.stat().st_mtime)
     except OSError:
         return None
@@ -3660,12 +3705,14 @@ def lease_progress(runner: Local, lease: dict, cfg: Config,
         except Refusal:
             window = 0
         if harness == "pi":
-            stats.update(log_progress(newest_session_log(worktree), window,
-                                      moment))
+            stats.update(log_progress(
+                newest_session_log(worktree, cfg.pi_sessions), window,
+                moment))
         else:
             stats.update(log_progress(
                 claude_session_log(
-                    worktree, str(lease.get("harness_session") or "")),
+                    worktree, str(lease.get("harness_session") or ""),
+                    cfg.claude_sessions),
                 window, moment, _count_claude_log))
     else:
         stats.update({"turns": None, "tool_calls": None, "last_tool": None,
