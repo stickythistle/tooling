@@ -1,0 +1,78 @@
+[
+ {
+  "id": 1,
+  "repo": "example-org/repo",
+  "issue": 101,
+  "profile": "fast",
+  "harness": "pi",
+  "worktree": "/wt/repo-101",
+  "harness_session": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "pr": 11,
+  "pr_state": "MERGED",
+  "created_at": 1795921200.0,
+  "finished_at": null
+ },
+ {
+  "id": 2,
+  "repo": "example-org/repo",
+  "issue": 102,
+  "profile": "fast",
+  "harness": "claude",
+  "worktree": "/wt/repo-102",
+  "harness_session": "0123456789abcdef0123456789abcdef",
+  "pr": 12,
+  "pr_state": "OPEN",
+  "created_at": 1795921260.0,
+  "finished_at": null
+ },
+ {
+  "id": 3,
+  "repo": "example-org/repo",
+  "issue": 103,
+  "profile": "fast",
+  "harness": "pi",
+  "worktree": "/wt/repo-103",
+  "harness_session": "",
+  "pr": 13,
+  "pr_state": "MERGED",
+  "created_at": 1795921320.0,
+  "finished_at": null
+ },
+ {
+  "id": 4,
+  "repo": "example-org/repo",
+  "issue": 104,
+  "profile": "fast",
+  "harness": "pi",
+  "worktree": "/wt/repo-104",
+  "harness_session": "",
+  "pr": 14,
+  "pr_state": "OPEN",
+  "created_at": 1795921380.0,
+  "finished_at": null
+ },
+ {
+  "id": 5,
+  "repo": "example-org/repo",
+  "issue": 105,
+  "profile": "slow",
+  "harness": "pi",
+  "worktree": "/wt/repo-105",
+  "harness_session": "",
+  "pr": null,
+  "created_at": 1795921440.0,
+  "finished_at": null
+ },
+ {
+  "id": 6,
+  "repo": "example-org/repo",
+  "issue": 106,
+  "profile": "fast",
+  "harness": "pi",
+  "worktree": "/wt/repo-106",
+  "harness_session": "",
+  "pr": null,
+  "created_at": 1795917600.0,
+  "finished_at": null
+ }
+]
