@@ -1,0 +1,4 @@
+[[gates]]
+name = "remote-task cargo tests"
+when = '^(bin/remote-task|tests/test_remote_task_cargo\.py)$'
+run = "python3 tests/test_remote_task_cargo.py"
