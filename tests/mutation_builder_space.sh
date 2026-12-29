@@ -105,9 +105,9 @@ expect_fail no_check_before_sync || true
 echo
 echo "=== mutant 8: the disk-low code is a build failure instead ==="
 mutate disk_low_is_a_build_failure bin/remote-task \
-'	FAIL_REASON="builder disk low on $REMOTE (exit $space_rc)"
+'	FAIL_REASON="builder $REMOTE refused the build (exit $space_rc)"
 	echo "remote-task: $FAIL_REASON" >&2
-	exit 4|||	FAIL_REASON="builder disk low on $REMOTE (exit $space_rc)"
+	exit 4|||	FAIL_REASON="builder $REMOTE refused the build (exit $space_rc)"
 	echo "remote-task: $FAIL_REASON" >&2
 	exit 1'
 expect_fail disk_low_is_a_build_failure || true

@@ -3116,12 +3116,20 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    """Say whether a lease is live.
+    """Say whether a lease is live, or with no lease, list the live ones.
 
     The check reads the record and nothing else: a launcher asks it
     before it starts, and the answer must not depend on a window.
     """
     cfg = load_config()
+    if args.lease is None:
+        # Tab-separated, for `remote-prune` to keep the databases of
+        # every live lease's worktree.
+        for lease in cfg.client().now()["leases"]:
+            if lease["state"] != RELEASED:
+                print(f"{lease['id']}\t{lease['state']}\t"
+                      f"{lease.get('worktree') or ''}")
+        return 0
     lease = cfg.client().lease(args.lease)
     if lease is None:
         raise Refusal("lease", f"lease {args.lease} is missing")
@@ -4271,7 +4279,9 @@ def main(argv: list[str] | None = None) -> int:
     resume.add_argument("lease", type=int, help="the lease number")
 
     check = commands.add_parser("check", help="say whether a lease is live")
-    check.add_argument("lease", type=int, help="the lease number")
+    check.add_argument("lease", type=int, nargs="?",
+                       help="the lease number; without one, list the "
+                            "live leases")
 
     release = commands.add_parser("release", help="end a lease")
     release.add_argument("lease", type=int, help="the lease number")

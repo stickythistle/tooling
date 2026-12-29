@@ -2160,6 +2160,12 @@ def _recording_fake_ssh() -> str:
         "  fi\n"
         "  exit 0\n"
         "fi\n"
+        # builder-space's /dev/shm probe: a healthy container.
+        'if [[ "$cmdline" == *"df -P /dev/shm" ]]; then\n'
+        "  echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
+        "  echo 'shm 65536 8192 57344 13% /dev/shm'\n"
+        "  exit 0\n"
+        "fi\n"
         'if [[ "$cmdline" == docker* ]]; then\n'
         '  printf \"%s\\n\" "$cmdline" >> "$RESET_LOG"\n'
         "  if [ -n \"${RESET_KILLS_HOLDER:-}\" ]; then\n"

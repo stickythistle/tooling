@@ -1225,6 +1225,209 @@ def test_prune_keeps_a_bench_dir_whose_cherry_carries_work(failures: list) -> No
                  f"stdout={r.stdout!r}")
 
 
+# ---------------------------------------------------------------------------
+# The database container
+# ---------------------------------------------------------------------------
+
+
+def key(name: str) -> str:
+    """A run key's digest, as a hypatia template carries it."""
+    return hashlib.sha256(name.encode()).hexdigest()[:16]
+
+
+def make_db_world(tmp: Path, dbs: list, live: list | None,
+                  in_use: tuple = ()) -> tuple:
+    """A bench task with a database, a fake `docker` answering as psql,
+    and a fake keeper listing `live` worktrees (None: no answer).
+
+    Returns (project, fakebin, env, pg directory, bench).
+    """
+    project, _ = setup_project(tmp)
+    (project / "gates.toml").write_text(
+        '[[task]]\nname = "bench"\nrole = "builder"\n'
+        'command = "echo bench"\n'
+        '[task.database]\ncontainer = "ci-pg"\nuser = "ci"\n'
+        'port = "5432"\nname-prefix = "proj"\n')
+    remote_root = tmp / "remote"
+    bench = remote_root / "bench"
+    bench.mkdir(parents=True)
+    fake = make_real_fake(tmp, remote_root)
+    pg = tmp / "pg"
+    pg.mkdir()
+    (pg / "dbs").write_text("".join(f"{d}\n" for d in dbs))
+    (pg / "in_use").write_text("".join(f"{d}\n" for d in in_use))
+    (pg / "log").write_text("")
+    (fake / "docker").write_text(f"""#!/bin/bash
+# docker exec -i <container> psql ... -c SQL [-c SQL]
+pg={pg}
+[ "$3" = ci-pg ] || {{ echo "no container $3" >&2; exit 1; }}
+while [ $# -gt 0 ]; do
+  if [ "$1" = -c ]; then
+    sql=$2; shift 2
+    echo "$sql" >>"$pg/log"
+    case "$sql" in
+      SELECT*) cat "$pg/dbs" ;;
+      ALTER*) ;;
+      DROP*)
+        name=${{sql#*\\"}}; name=${{name%\\"*}}
+        grep -Fxq -- "$name" "$pg/in_use" && exit 1
+        grep -Fxv -- "$name" "$pg/dbs" >"$pg/dbs.new"
+        mv "$pg/dbs.new" "$pg/dbs"
+        ;;
+    esac
+  else
+    shift
+  fi
+done
+""")
+    (fake / "docker").chmod(0o755)
+    if live is None:
+        lane = "#!/bin/sh\necho 'the keeper did not answer' >&2\nexit 1\n"
+    else:
+        rows = "".join(f"{i + 1}\tidle\t{w}\n" for i, w in enumerate(live))
+        lane = (f"#!/bin/sh\n[ \"$1\" = check ] && [ $# -eq 1 ] || exit 2\n"
+                f"printf '%s' '{rows}'\n")
+    (fake / "lane").write_text(lane)
+    (fake / "lane").chmod(0o755)
+    env = {"REMOTE_ROOT": str(remote_root), "BUILDER_LANES": ""}
+    return project, fake, env, pg, bench
+
+
+def remaining(pg: Path) -> set:
+    return set((pg / "dbs").read_text().split())
+
+
+LEFTOVERS = ["proj_wt_gone", "proj_wt_gone_prove", "explain_wt_gone",
+             f"hypatia_tpl_{key('proj_wt_gone')}_00ff00ff00ff00ff",
+             "praxis_test_4242_1766000000_7",
+             "_hypatia_test_0123456789abcdef0123456789abcdef"]
+LIVE_DBS = ["proj_wt_live", "proj_wt_live_prove", "explain_wt_live",
+            "hypatia_wt_live",
+            f"hypatia_tpl_{key('proj_wt_live')}_00ff00ff00ff00ff"]
+SYSTEM_DBS = ["postgres", "template0", "template1", "ci"]
+
+
+def test_db_sweep_keeps_a_live_lease_and_drops_the_leftovers(
+        failures: list) -> None:
+    """The live lease's base, prove copy, explain database and template
+    stay; a gone lane's and the test runs' leftovers go."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, _ = make_db_world(
+            tmp, SYSTEM_DBS + LIVE_DBS + LEFTOVERS,
+            live=["/home/x/wt/wt-live"])
+        r = run_prune(project, fake, "--prune", env_extra=env)
+        if r.returncode != 0:
+            fail(failures, "db sweep exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        left = remaining(pg)
+        for name in LIVE_DBS + SYSTEM_DBS:
+            if name not in left:
+                fail(failures, f"db sweep dropped {name}, which is held",
+                     r.stdout)
+        for name in LEFTOVERS:
+            if name in left:
+                fail(failures, f"db sweep kept the leftover {name}",
+                     r.stdout)
+        log = (pg / "log").read_text()
+        assert_in("a leftover template is unmarked before its drop",
+                  f'ALTER DATABASE "{LEFTOVERS[3]}" IS_TEMPLATE false', log,
+                  failures)
+        assert_not_in("no drop is forced", "FORCE", log, failures)
+
+
+def test_db_sweep_drops_nothing_without_the_keeper(failures: list) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, _ = make_db_world(tmp, LEFTOVERS, live=None)
+        r = run_prune(project, fake, "--prune", env_extra=env)
+        if remaining(pg) != set(LEFTOVERS):
+            fail(failures, "db sweep dropped without the keeper", r.stdout)
+        assert_in("the missing keeper is named",
+                  "the keeper did not list the live leases", r.stderr,
+                  failures)
+
+
+def test_db_sweep_waits_for_free_slots_and_tree_locks(failures: list) -> None:
+    """A build in a slot may own any test database: nothing goes. A run
+    holding a tree's lock keeps that tree's base, lease or not."""
+    import fcntl
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, bench = make_db_world(tmp, LEFTOVERS,
+                                                      live=[])
+        with open(bench / ".slot.0", "w") as slot:
+            fcntl.flock(slot, fcntl.LOCK_EX)
+            r = run_prune(project, fake, "--prune", env_extra=env)
+        if remaining(pg) != set(LEFTOVERS):
+            fail(failures, "db sweep dropped while a slot was held",
+                 r.stdout)
+        assert_in("the held slot is named", "a build holds a bench slot",
+                  r.stdout, failures)
+        with open(bench / ".tree-wt_gone.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            r = run_prune(project, fake, "--prune", env_extra=env)
+        left = remaining(pg)
+        for name in ("proj_wt_gone", "proj_wt_gone_prove", "explain_wt_gone",
+                     LEFTOVERS[3]):
+            if name not in left:
+                fail(failures, f"db sweep dropped {name} while its tree's "
+                               "lock was held", r.stdout)
+        if "praxis_test_4242_1766000000_7" in left:
+            fail(failures, "db sweep kept a test database with the slots "
+                           "free", r.stdout)
+
+
+def test_db_sweep_leaves_a_database_in_use(failures: list) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        busy = "praxis_test_4242_1766000000_7"
+        project, fake, env, pg, _ = make_db_world(tmp, LEFTOVERS, live=[],
+                                                  in_use=(busy,))
+        r = run_prune(project, fake, "--prune", env_extra=env)
+        if r.returncode != 0 or busy not in remaining(pg):
+            fail(failures, "db sweep forced a database in use",
+                 f"rc={r.returncode} {r.stdout!r}")
+        assert_in("the database in use is named",
+                  f"left alone: {busy} is in use", r.stdout, failures)
+
+
+def test_db_dry_run_drops_nothing(failures: list) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, _ = make_db_world(tmp, LEFTOVERS, live=[])
+        r = run_prune(project, fake, env_extra=env)
+        if remaining(pg) != set(LEFTOVERS):
+            fail(failures, "a db dry run dropped", r.stdout)
+        assert_in("the dry run lists a leftover", "would drop proj_wt_gone",
+                  r.stdout, failures)
+
+
+def test_db_tree_path_drops_the_finished_trees_bases(failures: list) -> None:
+    """`lane finish` prunes while the lease is live and the keeper is
+    down: the tree's bases and templates go, other databases stay."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        own = ["proj_wt_done", "proj_wt_done_prove",
+               f"hypatia_tpl_{key('proj_wt_done')}_00ff00ff00ff00ff"]
+        others = ["proj_wt_other", "praxis_test_4242_1766000000_7",
+                  f"hypatia_tpl_{key('proj_wt_other')}_00ff00ff00ff00ff"]
+        project, fake, env, pg, _ = make_db_world(
+            tmp, SYSTEM_DBS + own + others, live=None)
+        r = run_prune(project, fake, "--prune", "--tree", "wt_done",
+                      env_extra=env)
+        if r.returncode != 0:
+            fail(failures, "db tree path exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        left = remaining(pg)
+        if left & set(own):
+            fail(failures, f"the tree path kept {sorted(left & set(own))}",
+                 r.stdout)
+        if set(others + SYSTEM_DBS) - left:
+            fail(failures, "the tree path dropped another tree's database",
+                 r.stdout)
+
+
 def main() -> int:
     failures: list = []
     test_dry_run_partitions_bench(failures)
@@ -1251,6 +1454,12 @@ def main() -> int:
     test_cherry_landed_reads_a_big_cherry(failures)
     test_cherry_landed_under_a_file_limit(failures)
     test_prune_keeps_a_bench_dir_whose_cherry_carries_work(failures)
+    test_db_sweep_keeps_a_live_lease_and_drops_the_leftovers(failures)
+    test_db_sweep_drops_nothing_without_the_keeper(failures)
+    test_db_sweep_waits_for_free_slots_and_tree_locks(failures)
+    test_db_sweep_leaves_a_database_in_use(failures)
+    test_db_dry_run_drops_nothing(failures)
+    test_db_tree_path_drops_the_finished_trees_bases(failures)
 
     if failures:
         print("FAIL:")

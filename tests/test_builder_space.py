@@ -308,6 +308,74 @@ def test_the_health_check_runs_and_its_failure_is_the_disk_low_code():
         assert "health check" in r.stderr, r.stderr
 
 
+def make_shm_ssh(tmp: Path, shm_used_kb: int | None) -> Path:
+    """A fake ssh with room on disk whose database container reports
+    `shm_used_kb` of a 64 MB /dev/shm, or no answer when None."""
+    fake = tmp / "fakebin"
+    fake.mkdir(exist_ok=True)
+    answer = ("exit 1" if shm_used_kb is None else
+              "echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
+              f"  echo 'shm 65536 {shm_used_kb} {65536 - shm_used_kb} 0% /dev/shm'")
+    (fake / "ssh").write_text(textwrap.dedent("""\
+        #!/bin/bash
+        host="$1"; shift
+        cmdline="$1"
+        if [[ "$cmdline" == *"BUILDER_SPACE_TREE="*" bash" ]]; then
+          cat >/dev/null
+          printf 'OK 100\\n'; exit 0
+        fi
+        if [[ "$cmdline" == "docker exec ci-pg df -P /dev/shm" ]]; then
+          ANSWER
+        fi
+        exit 0
+    """).replace("ANSWER", answer))
+    (fake / "ssh").chmod(0o755)
+    return fake
+
+
+def test_a_nearly_full_shm_is_refused_with_the_disk_low_code():
+    # 61 MB of 64 MB: where the shared Postgres failed its tests.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fake = make_shm_ssh(tmp, 61 * 1024)
+        r = run_space(fake, tmp, "--host", "fakehost", "--tree", "proj",
+                      "--db-container", "ci-pg")
+        assert r.returncode == 4, (
+            f"a nearly full /dev/shm was not refused as the builder's: "
+            f"exit {r.returncode} {r.stderr!r}")
+        assert "shared memory" in r.stderr and "fakehost" in r.stderr, \
+            r.stderr
+        assert "61M of 64M" in r.stderr, r.stderr
+
+
+def test_shm_at_the_threshold_is_refused_and_below_it_passes():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fake = make_shm_ssh(tmp, 48 * 1024)
+        r = run_space(fake, tmp, "--host", "fakehost", "--tree", "proj",
+                      "--db-container", "ci-pg")
+        assert r.returncode == 4, f"48M of 64M passed: {r.stderr!r}"
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        # 13 MB: the container after its restart.
+        fake = make_shm_ssh(tmp, 13 * 1024)
+        r = run_space(fake, tmp, "--host", "fakehost", "--tree", "proj",
+                      "--db-container", "ci-pg")
+        assert r.returncode == 0, f"13M of 64M refused: {r.stderr!r}"
+        assert r.stderr == "", r.stderr
+
+
+def test_an_unmeasurable_shm_is_not_a_pass():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        fake = make_shm_ssh(tmp, None)
+        r = run_space(fake, tmp, "--host", "fakehost", "--tree", "proj",
+                      "--db-container", "ci-pg")
+        assert r.returncode == 3, (
+            f"an unmeasurable /dev/shm was not exit 3: "
+            f"exit {r.returncode} {r.stderr!r}")
+
+
 # ---------------------------------------------------------------------------
 # The lane loop.
 
@@ -691,6 +759,36 @@ def test_remote_task_refuses_the_build_when_the_builder_is_full():
         assert "disk" in r.stderr.lower(), r.stderr
         # And the build never started.
         assert "syncing" not in r.stdout, r.stdout
+
+
+def test_remote_task_checks_the_database_containers_shm():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project = setup_project(tmp)
+        (project / "gates.toml").write_text(
+            '[[task]]\nname = "bench"\nrole = "builder"\n'
+            'command = "echo bench"\n'
+            '[task.database]\ncontainer = "ci-pg"\nuser = "ci"\n'
+            'port = "5432"\nname-prefix = "proj"\n')
+        fake = make_shm_ssh(tmp, 62 * 1024)
+        (fake / "rsync").write_text("#!/bin/sh\nexit 0\n")
+        (fake / "rsync").chmod(0o755)
+        env = {
+            "PATH": f"{fake}:/usr/bin:/bin",
+            "HOME": str(tmp),
+            "TOOLS_ENV": str(tmp / "no-env"),
+            "HOST_BUILDER": "fakehost",
+        }
+        r = subprocess.run([str(REMOTE_TASK), str(project)],
+                           capture_output=True, text=True, env=env, timeout=60)
+        assert r.returncode == 4, (
+            f"remote-task ran against a full /dev/shm: exit {r.returncode} "
+            f"{r.stdout!r} {r.stderr!r}")
+        assert "shared memory" in r.stderr, r.stderr
+        assert "syncing" not in r.stdout, r.stdout
+        # The verdict leaves the cause to builder-space's line.
+        assert "==> FAIL (bench: proj, builder fakehost refused the build " \
+            "(exit 4))" in r.stdout, r.stdout
 
 
 def main() -> int:

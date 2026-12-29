@@ -12,6 +12,8 @@
 # Kept: a dir with no worktree behind it, the trunk, and any name outside the
 # alphabet `tree_name` emits. Uncertainty means keep.
 #
+# The task's database container is pruned too: see prune_databases.
+#
 set -euo pipefail
 
 # readlink -f, not `cd -P`: these are installed as symlinks into a bin
@@ -40,6 +42,7 @@ usage: remote-prune [--prune] [--task NAME] [--all-lanes] [--tree NAME]
                path: a branch that merged has a dead cache on every
                builder it was built on, and the trees to remove are known
                by name rather than guessed from `git cherry`.
+               The tree's own base databases go with it.
 EOF
 }
 
@@ -199,6 +202,154 @@ prove_base() {
 	esac
 }
 
+# The trees of the keeper's live leases, read once for every lane. With no
+# answer, no database is dropped.
+LIVE_TREES=()
+KEEPER_READ=0
+if [ -n "$TASK_DB_CONTAINER" ] && [ -z "$TREE" ]; then
+	if live_out=$(lane check); then
+		KEEPER_READ=1
+		while IFS=$'\t' read -r _ _ live_wt; do
+			[ -n "$live_wt" ] && LIVE_TREES+=("$(tree_name "$live_wt")")
+		done <<<"$live_out"
+	else
+		echo "remote-prune: the keeper did not list the live leases; no database is dropped" >&2
+	fi
+fi
+
+# Drop the leftover databases in the task's container on one builder.
+# Kept: a name that is, or ends in, `_<tree>` or `_<tree>_prove` for a held
+# tree; a `*_tpl_<key>_*` template keyed by a kept name's SHA-256; any
+# database with a connection.
+prune_databases() { # <remote>
+	local remote=$1 mode=sweep
+	local -a trees=(${LIVE_TREES[@]+"${LIVE_TREES[@]}"})
+	[ -n "$TASK_DB_CONTAINER" ] || return 0
+	if [ -n "$TREE" ]; then
+		mode=tree
+		trees=("$TREE")
+	elif [ "$KEEPER_READ" != 1 ]; then
+		return 0
+	fi
+	local args
+	args=$(printf '%q ' "$mode" "$PRUNE" "$TASK_DB_CONTAINER" "$TASK_DB_USER" \
+		"$TASK_DB_PREFIX" ${trees[@]+"${trees[@]}"})
+	echo "==> databases in $TASK_DB_CONTAINER on $remote"
+	ssh "$remote" "bash -s -- $args" <<'REMOTE_DB'
+set -uo pipefail
+mode=$1 prune=$2 container=$3 user=$4 prefix=$5
+shift 5
+mkdir -p "$HOME/bench" && cd "$HOME/bench" || exit 3
+shopt -s nullglob
+
+pg() { docker exec -i "$container" psql -U "$user" -d postgres -AtX -v ON_ERROR_STOP=1 "$@" </dev/null; }
+key() { printf '%s' "$1" | sha256sum | cut -c1-16; }
+
+# Held: the live leases' trees, slot records' trees and taken tree locks.
+held=()
+[ "$mode" = sweep ] && held=("$@")
+for r in .slot.*.tree; do
+	while read -r t; do [ -n "$t" ] && held+=("$t"); done <"$r"
+done
+for l in .tree-*.lock; do
+	t=${l#.tree-}
+	flock -n "$l" true || held+=("${t%.lock}")
+done
+
+owned() { # <name> <tree>...
+	local n=$1 t
+	shift
+	for t in "$@"; do
+		case "$n" in "$t" | *_"$t" | *_"$t"_prove) return 0 ;; esac
+	done
+	return 1
+}
+
+dbs=$(pg -c 'SELECT datname FROM pg_database ORDER BY 1') || {
+	echo "remote-prune: cannot list the databases in $container" >&2
+	exit 3
+}
+
+keys=" " rest=()
+while read -r n; do
+	case "$n" in postgres | template0 | template1 | "$user") continue ;; esac
+	[[ $n =~ ^[A-Za-z0-9_]+$ ]] || continue
+	if owned "$n" ${held[@]+"${held[@]}"}; then
+		keys+="$(key "$n") "
+	else
+		rest+=("$n")
+	fi
+done <<<"$dbs"
+
+targets=" "
+if [ "$mode" = tree ]; then
+	for b in "${prefix}_$1" "${prefix}_$1_prove"; do targets+="$(key "$b") "; done
+fi
+drop=()
+for n in ${rest[@]+"${rest[@]}"}; do
+	if [[ $n =~ _tpl_([0-9a-f]{16})_[0-9a-f]+$ ]]; then
+		k=${BASH_REMATCH[1]}
+		[[ $keys == *" $k "* ]] && continue
+		[ "$mode" = tree ] && [[ $targets != *" $k "* ]] && continue
+	elif [ "$mode" = tree ]; then
+		[ "$n" = "${prefix}_$1" ] || [ "$n" = "${prefix}_$1_prove" ] || continue
+	fi
+	drop+=("$n")
+done
+
+if [ ${#drop[@]} -eq 0 ]; then
+	echo "  no leftover databases"
+	exit 0
+fi
+if [ "$prune" != 1 ]; then
+	printf '  would drop %s\n' "${drop[@]}"
+	exit 0
+fi
+
+# Test databases name no tree; tests run only inside a slot.
+if [ "$mode" = sweep ]; then
+	for s in .slot.*; do
+		case "$s" in *.tree) continue ;; esac
+		exec {fd}>"$s"
+		flock -n "$fd" || {
+			echo "  left alone: a build holds a bench slot; ${#drop[@]} leftover database(s) kept"
+			exit 0
+		}
+	done
+fi
+
+# The matching tree locks, held so a run starting now keeps its fresh base.
+dropped=0
+for n in "${drop[@]}"; do
+	locks=() busy=""
+	for l in .tree-*.lock; do
+		t=${l#.tree-}
+		t=${t%.lock}
+		if owned "$n" "$t" || { [ "$mode" = tree ] && { [ "$t" = "$1" ] || [ "$t" = "$1_prove" ]; }; }; then
+			exec {fd}>"$l"
+			locks+=("$fd")
+			flock -n "$fd" || { busy=$t; break; }
+		fi
+	done
+	if [ -n "$busy" ]; then
+		echo "  left alone: a run holds $busy"
+	else
+		# Plain DROP: Postgres refuses a database with a connection.
+		sql=(-c "DROP DATABASE \"$n\"")
+		[[ $n =~ _tpl_ ]] && sql=(-c "ALTER DATABASE \"$n\" IS_TEMPLATE false" "${sql[@]}")
+		if pg "${sql[@]}" >/dev/null 2>&1; then
+			echo "  dropped $n"
+			dropped=$((dropped + 1))
+		else
+			echo "  left alone: $n is in use"
+		fi
+	fi
+	for fd in ${locks[@]+"${locks[@]}"}; do exec {fd}>&-; done
+done
+echo "  ${dropped} database(s) dropped"
+REMOTE_DB
+}
+
 # Measure one builder and, with --prune, clear what it can.
 #
 # The whole per-host body is a function so that --all-lanes can run it once
@@ -243,6 +394,9 @@ prune_host() { # <lane name, or empty for the default host>
 	# array's length here answers a question that is never true. The per-entry
 	# guard in the loop below is what actually skips it.
 	mapfile -t BENCH_DIRS <<<"$BENCH_OUT"
+
+	# Reported, not fatal: the bench is still worth pruning.
+	prune_databases "$REMOTE" || echo "remote-prune: the databases on $REMOTE were not pruned" >&2
 
 	# The landing path: a named tree and its `_prove` copy.
 	#
