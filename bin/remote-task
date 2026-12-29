@@ -60,18 +60,26 @@ CALLER_TIMEOUT="${TASK_TIMEOUT:-}"
 # Both flock wait timeouts share this override.
 LOCK_WAIT=${REMOTE_TASK_LOCK_WAIT:-7200}
 
-usage() { echo "usage: remote-task [--task NAME] [--full] [worktree]" >&2; exit 2; }
+usage() { echo "usage: remote-task [--task NAME] [--full] [worktree] [-- cargo ARGS...]" >&2; exit 2; }
 
 TASK=bench FULL=0
-ARGS=()
+ARGS=() CARGO=()
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--task) [ $# -ge 2 ] || usage; TASK=$2; shift 2 ;;
 	--full) FULL=1; shift ;;
+	--) shift; CARGO=("$@"); [ $# -gt 0 ] || usage; break ;;
 	-h | --help) usage ;;
 	*) ARGS+=("$1"); shift ;;
 	esac
 done
+# Cargo alone, each word quoted: a lane gets a compiler on the builder, never
+# a shell there.
+if [ ${#CARGO[@]} -gt 0 ] && [ "${CARGO[0]}" != cargo ]; then
+	FAIL_REASON="only a cargo command can follow --, not '${CARGO[0]}'"
+	echo "remote-task: $FAIL_REASON" >&2
+	exit 2
+fi
 set -- "${ARGS[@]+"${ARGS[@]}"}"
 
 SRC=$(repo_root "${1:-$PWD}")
@@ -88,6 +96,12 @@ CONFIG_TIMEOUT="${TASK_TIMEOUT:-}"
 output=$(python3 "$LIB/manifest.py" "$SRC" --task "$TASK")
 eval "$output"
 [ "$FULL" = 1 ] && [ -n "$TASK_FULL_COMMAND" ] && TASK_COMMAND=$TASK_FULL_COMMAND
+if [ ${#CARGO[@]} -gt 0 ]; then
+	TASK_COMMAND=$(printf '%q ' "${CARGO[@]}")
+	# A compile-and-unit-test loop needs no database, and its command
+	# mirrors no CI job.
+	TASK_DB_CONTAINER=""
+fi
 TASK_TIMEOUT="${CALLER_TIMEOUT:-${TASK_TIMEOUT:-${CONFIG_TIMEOUT:-3600}}}"
 DURATION_RE='^[0-9]+(\.[0-9]+)?[smhd]?$'
 if ! [[ $TASK_TIMEOUT =~ $DURATION_RE ]]; then
@@ -535,7 +549,9 @@ fi
 # so a project that has not opted in sees no change. The guard keeps the
 # report from failing a run where the tool is not on PATH yet: a missing
 # drift report is not a failed build.
-if command -v task-mirror-check >/dev/null 2>&1; then
+if [ ${#CARGO[@]} -gt 0 ]; then
+	:
+elif command -v task-mirror-check >/dev/null 2>&1; then
 	task-mirror-check "$SRC" --task "$TASK" || true
 else
 	echo "==> task-mirror-check not on PATH: skipping drift report"
