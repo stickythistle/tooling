@@ -454,6 +454,18 @@ def main() -> int:
         assert_eq("settled exit code", 0, r.returncode, failures)
         assert_in("settled message", "settled", r.stdout, failures)
 
+        # 2b. A 64-hex recorded sha (SHA-256): it must pass the length
+        # check and reach the drift comparison, not be refused as the
+        # wrong length.
+        sha256_head = "a" * 64
+        write_record(state, wt, sha256_head, "2026-09-12T00:00:00")
+        r = run_predicate(wt, state)
+        assert_eq("sha256 record exit code", 3, r.returncode, failures)
+        assert_in("sha256 drift names recorded sha",
+                  sha256_head, r.stderr, failures)
+        assert_not_in("sha256 refusal", "not a full", r.stderr, failures)
+        write_record(state, wt, head, "2026-09-12T00:00:00")
+
         # 3. Record present, current tip differs. Drift: the lane finished but
         # someone (a person rebasing, an autopilot pushing) has since moved
         # the tip. Must surface the recorded and current shas on stderr so a

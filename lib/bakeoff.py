@@ -1082,8 +1082,8 @@ PUSHED_WORD = re.compile(r"(?i)\bpushed\b|\bhead\s+sha\b")
 
 # How far after that word the sha is looked for.
 SHA_WINDOW = 40
-# A sha: seven hex characters or more.
-SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
+# A sha: an abbreviated form (7-40 hex) or a full SHA-256 id (64).
+SHA = re.compile(r"\b([0-9a-f]{7,40}|[0-9a-f]{64})\b")
 
 # The claim that a file changed.
 CLAIM_FILES = re.compile(

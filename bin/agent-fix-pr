@@ -458,7 +458,7 @@ loop_marker() {
 }
 names_missing_commit() { # body
 	local word
-	for word in $(grep -oiwE '[0-9a-f]{7,40}' <<<"$1" | grep -iE '[a-f]' | grep -E '[0-9]'); do
+	for word in $(grep -oiwE '[0-9a-f]{7,40}|[0-9a-f]{64}' <<<"$1" | grep -iE '[a-f]' | grep -E '[0-9]'); do
 		git -C "$WORKTREE" merge-base --is-ancestor "$word" "$END" 2>/dev/null || return 0
 	done
 	return 1

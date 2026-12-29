@@ -13,14 +13,16 @@ import re
 # reply, never a third party's comment. It names the review it answers and
 # the head it was written against.
 MARKER_RE = re.compile(
-    r"<!--\s*pr-loop:answer\s+review=(?P<review>\d+)\s+head=(?P<head>[0-9a-fA-F]{7,40})\s*-->"
+    r"<!--\s*pr-loop:answer\s+review=(?P<review>\d+)\s+"
+    r"head=(?P<head>[0-9a-fA-F]{7,40}|[0-9a-fA-F]{64})\s*-->"
 )
 
 # The round-status marker. The summary of every round carries it, so the
 # loop's record of a failed round is the loop's own post too. It proves
 # authorship only: it answers no review.
 STATUS_MARKER_RE = re.compile(
-    r"<!--\s*pr-loop:status\s+review=(?P<review>\d+)\s+head=(?P<head>[0-9a-fA-F]{7,40})\s*-->"
+    r"<!--\s*pr-loop:status\s+review=(?P<review>\d+)\s+"
+    r"head=(?P<head>[0-9a-fA-F]{7,40}|[0-9a-fA-F]{64})\s*-->"
 )
 
 # A review by the reviewer that is a verdict. `COMMENTED` and `DISMISSED`

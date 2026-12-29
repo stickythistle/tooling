@@ -130,12 +130,15 @@ def fetch_checks(repo: str, number: str) -> list:
 def fetch_tree(repo: str, sha: str) -> str:
     """Return the tree sha of a commit.
 
-    The endpoint needs the full 40-character sha; an abbreviated one
+    The endpoint needs the full sha; an abbreviated one
     returns 404. The length is checked anyway: a shortened sha reads as a
-    missing tree and turns a squash into a plain `REVIEW`.
+    missing tree and turns a squash into a plain `REVIEW`. A full sha is
+    40 hex characters (SHA-1) or 64 (SHA-256).
     """
-    if len(sha) != 40 or not all(c in "0123456789abcdef" for c in sha.lower()):
-        raise FetchError(f"git/commits/{sha}: not a full commit sha")
+    if len(sha) not in (40, 64) or not all(
+            c in "0123456789abcdef" for c in sha.lower()):
+        raise FetchError(
+            f"git/commits/{sha}: not a full commit sha (40 or 64 hex)")
     endpoint = f"repos/{repo}/git/commits/{sha}"
     payload = gh_json(endpoint)
     try:
@@ -154,9 +157,10 @@ def fetch_compare(repo: str, base: str, commit: str) -> list:
     commit's own patch against the base.
     """
     for label, sha in (("base", base), ("commit", commit)):
-        if len(sha) != 40 or not all(c in "0123456789abcdef" for c in sha.lower()):
+        if len(sha) not in (40, 64) or not all(
+                c in "0123456789abcdef" for c in sha.lower()):
             raise FetchError(f"compare/{base}...{commit}: {label} is not a "
-                             "full commit sha")
+                             "full commit sha (40 or 64 hex)")
     endpoint = f"repos/{repo}/compare/{base}...{commit}"
     payload = gh_json(endpoint)
     files = payload.get("files") if isinstance(payload, dict) else None
