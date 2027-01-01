@@ -1,6 +1,6 @@
 ---
 name: review-docs
-description: Reviews whether docs, comments and PR text match the code. Use when asked "are these docs stale" or "is the PR description right" or "does this read well", or when reviewing a PR or diff.
+description: Reviews whether docs, comments and PR text match the code. Use when asked "are these docs stale", "is the PR description right" or "does this read well", when checking documentation drift, or when reviewing a PR or diff.
 ---
 
 # Review docs

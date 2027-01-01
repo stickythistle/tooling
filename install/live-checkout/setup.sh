@@ -21,7 +21,8 @@ COPY_DIR=${LIVE_COPY_DIR:-$HOME/.local/bin}
 SCRIPTS_DIR=${HERMES_SCRIPTS_DIR:-$HOME/.hermes/scripts}
 CLAUDE_SKILLS_DIR=${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}
 # The skills a Claude session loads. The rest of skills/ belongs to the agent.
-CLAUDE_SKILLS=(clarify-prose condense-prose hermes-review pr-review-coordinator)
+CLAUDE_SKILLS=(clarify-prose condense-prose hermes-review pr-review-coordinator
+	review-correctness review-docs review-structure review-tests)
 
 CHECK=0
 [ "${1:-}" = "--check" ] && CHECK=1
