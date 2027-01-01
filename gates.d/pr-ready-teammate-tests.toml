@@ -7,5 +7,5 @@
 
 [[gates]]
 name = "pr-ready teammate tests"
-when = '^(bin/pr-ready|lib/teammate\.py|lib/review_threads\.py|tests/test_pr_ready_teammate\.py|tests/roles_fixture\.py)$'
+when = '^(bin/pr-ready|lib/change_hygiene\.py|lib/teammate\.py|lib/review_threads\.py|tests/test_pr_ready_teammate\.py|tests/roles_fixture\.py)$'
 run = "python3 tests/test_pr_ready_teammate.py"

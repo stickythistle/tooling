@@ -65,6 +65,10 @@ def make_repo(tmpdir: Path) -> tuple[Path, str, str]:
                    check=True)
     oid = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
                          check=True, capture_output=True, text=True).stdout.strip()
+    # The base the PR is compared against: the tracking ref the tools
+    # read, so a checkout of this repository carries one.
+    subprocess.run(["git", "-C", str(repo), "update-ref",
+                    "refs/remotes/origin/main", oid], check=True)
     return repo, "issue-28", oid
 
 
@@ -189,6 +193,31 @@ def write_stub_gh(bin_dir: Path, data_dir: Path) -> None:
         "      cat \"$STUB_DATA/job_$job_id.json\"\n"
         "    fi\n"
         "    ;;\n"
+        "    *\"/pulls?\"*)\n"
+        "    # The open pull requests the ADR check reads. A scenario can\n"
+        "    # ask the listing to fail by creating\n"
+        "    # $STUB_DATA/gh_open_prs_fail: the check is then expected to\n"
+        "    # refuse, not to read the failure as no open pull requests.\n"
+        "    if [ -e \"$STUB_DATA/gh_open_prs_fail\" ]; then\n"
+        "      echo \"gh: could not list open pull requests (simulated)\" >&2\n"
+        "      exit 1\n"
+        "    fi\n"
+        "    cat \"$STUB_DATA/open_prs.json\" 2>/dev/null || echo '[]'\n"
+        "    ;;\n"
+        "    *\"/files?\"*)\n"
+        "    # The files a pull request adds, one file per open pull\n"
+        "    # request, named after its number.\n"
+        "    pr_number=\"\"\n"
+        "    for arg in \"$@\"; do\n"
+        "      case \"$arg\" in\n"
+        "        */pulls/*/files*)\n"
+        "          pr_number=\"${arg##*/pulls/}\"\n"
+        "          pr_number=\"${pr_number%%/files*}\"\n"
+        "          ;;\n"
+        "      esac\n"
+        "    done\n"
+        "    cat \"$STUB_DATA/open_pr_files_$pr_number.json\" 2>/dev/null || echo '[]'\n"
+        "    ;;\n"
         "    *)\n"
         "    # args: api repos/{owner}/{repo}/actions/workflows [--paginate] --jq EXPR\n"
         "    # The registered paths come from a file, one per line, so a\n"
@@ -256,6 +285,31 @@ def write_stub_gate_verify(bin_dir: Path) -> None:
         "esac\n"
     )
     p = bin_dir / "gate-verify"
+    p.write_text(body)
+    p.chmod(0o755)
+
+
+def write_stub_python(bin_dir: Path) -> None:
+    """A `python3` that crashes on the hygiene module and passes the rest on.
+
+    A check that crashes says nothing about the change, so the run has to
+    refuse on an empty answer.
+    """
+    body = (
+        "#!/usr/bin/env bash\n"
+        "for arg in \"$@\"; do\n"
+        "  case \"$arg\" in\n"
+        "    *change_hygiene.py*)\n"
+        "      if [ -e \"$STUB_DATA/crash_python\" ]; then\n"
+        "        echo \"the change hygiene check crashed (simulated)\" >&2\n"
+        "        exit 1\n"
+        "      fi\n"
+        "      ;;\n"
+        "  esac\n"
+        "done\n"
+        f"exec \"{sys.executable}\" \"$@\"\n"
+    )
+    p = bin_dir / "python3"
     p.write_text(body)
     p.chmod(0o755)
 
@@ -445,6 +499,7 @@ def main() -> int:
         write_stub_gh(bin_dir, bin_dir)
         write_stub_gate_verify(bin_dir)
         write_stub_find_prose(bin_dir)
+        write_stub_python(bin_dir)
 
         try:
             # Scenario 1: every CI check has passed. Promote, no
@@ -1913,6 +1968,447 @@ def main() -> int:
             data, r = merge_case("head_renames",
                                  (".github/workflows/ci.yml",), head_renames)
             refused_no_checks(data, r, "merge result (PR renames)")
+
+            # The change's own hygiene: a stale marker in the body, a
+            # text file without a final newline, and two branches adding
+            # the same ADR number. The body comes from the stub `gh`,
+            # the files from a commit on the branch, and the base stays
+            # where it was so the change is what the commit carries.
+            def branch_commit(files: dict, message: str) -> str:
+                """Commit files on the branch; return the new head."""
+                for name, content in files.items():
+                    path = worktree / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content)
+                subprocess.run(["git", "-C", str(worktree), "add", "-A"],
+                               check=True)
+                subprocess.run(["git", "-C", str(worktree), "commit", "-q",
+                                "-m", message], check=True)
+                return rev("rev-parse", "HEAD")
+
+            def branch_commit_bytes(files: dict, message: str) -> str:
+                """Commit files whose names are raw bytes; return the head.
+
+                A name that is no UTF-8 is a path a diff can carry, and
+                the check has to read it without crashing.
+                """
+                for name, content in files.items():
+                    path = worktree / os.fsdecode(name)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(content)
+                subprocess.run(["git", "-C", str(worktree), "add", "-A"],
+                               check=True)
+                subprocess.run(["git", "-C", str(worktree), "commit", "-q",
+                                "-m", message], check=True)
+                return rev("rev-parse", "HEAD")
+
+            def branch_symlink(target: str, link: str, message: str) -> str:
+                """Commit a symlink on the branch; return the new head."""
+                path = worktree / link
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path.is_symlink() or path.exists():
+                    path.unlink()
+                path.symlink_to(target)
+                subprocess.run(["git", "-C", str(worktree), "add", "-A"],
+                               check=True)
+                subprocess.run(["git", "-C", str(worktree), "commit", "-q",
+                                "-m", message], check=True)
+                return rev("rev-parse", "HEAD")
+
+            def data_dir(name: str) -> Path:
+                """The scenario's data directory."""
+                path = tmp / f"data_hygiene_{name}"
+                path.mkdir(exist_ok=True)
+                return path
+
+            def back_to_base() -> None:
+                """The branch and the base back where they were."""
+                rev("reset", "-q", "--hard", oid)
+                rev("update-ref", "refs/remotes/origin/main", oid)
+
+            def hygiene_case(name: str, body: str, files: dict | None = None,
+                             base_files: dict | None = None,
+                             message: str = "Add the thing\n\nCloses #395\n",
+                             prepare=None) -> tuple[Path, object]:
+                """A PR whose body is `body` and whose change is `files`.
+
+                `base_files` are committed first and become the base, so
+                the change the PR carries is what `files` are.
+                """
+                data = tmp / f"data_hygiene_{name}"
+                data.mkdir()
+                if base_files:
+                    base_head = branch_commit(base_files, message)
+                    rev("update-ref", "refs/remotes/origin/main", base_head)
+                head = oid
+                if files:
+                    head = branch_commit(files, message)
+                if prepare is not None:
+                    prepare(data, head)
+                install_fixtures(data, "all_pass", head, branch, body=body)
+                return data, run_pr_ready(worktree, bin_dir, data)
+
+            def promoted(data: Path, r, label: str) -> None:
+                if r.returncode != 0:
+                    failures.append(
+                        f"{label} should promote: rc={r.returncode} "
+                        f"stderr={r.stderr.strip()!r}")
+                elif not (data / "ready_called").exists():
+                    failures.append(f"{label} did not call `gh pr ready`")
+
+            def refused(data: Path, r, label: str, wanted: str) -> None:
+                if r.returncode == 0:
+                    failures.append(f"{label} should refuse: "
+                                    f"stderr={r.stderr.strip()!r}")
+                    return
+                if wanted not in r.stderr:
+                    failures.append(
+                        f"{label} did not name {wanted!r}: {r.stderr!r}")
+                if (data / "ready_called").exists():
+                    failures.append(f"{label} promoted after refusing")
+
+            # A body that still carries a draft marker refuses, and the
+            # refusal names the marker and the line it is on. Every
+            # scenario here runs with --no-condense, and the refusal
+            # comes from the hygiene check.
+            data, r = hygiene_case(
+                "marker", "# What changed\n\nTODO: write the rest.\n")
+            refused(data, r, "body marker", "TODO")
+            if "line 3" not in r.stderr:
+                failures.append(
+                    f"body marker did not name the line: {r.stderr!r}")
+
+            # A marker in a code span or a fence is an example of one,
+            # not a leftover, so the same body passes.
+            data, r = hygiene_case(
+                "marker_quoted",
+                "# What changed\n\n"
+                "The body quotes a marker as an example: `TODO` and\n"
+                "`TBD`.\n\n"
+                "```\nWIP\n```\n")
+            promoted(data, r, "body marker quoted")
+
+            # A body naming another issue than the head commit is left
+            # over from another brief.
+            data, r = hygiene_case(
+                "issue_mismatch", "Closes #394\n",
+                files={"notes.txt": "one\n"})
+            refused(data, r, "issue mismatch", "#394")
+            if "line 1" not in r.stderr:
+                failures.append(
+                    f"issue mismatch did not name the line: {r.stderr!r}")
+            back_to_base()
+
+            # The same issue on both sides is what a lane writes.
+            data, r = hygiene_case(
+                "issue_same", "Closes #395\n",
+                files={"notes.txt": "one\n"})
+            promoted(data, r, "issue same")
+            back_to_base()
+
+            # A text file whose content ends in no newline refuses, and
+            # the refusal names the file.
+            data, r = hygiene_case(
+                "no_newline", "Closes #395\n",
+                files={"notes.txt": "no newline here"})
+            refused(data, r, "no final newline", "notes.txt")
+            back_to_base()
+
+            # A binary file is no text file, so its ending is nobody's
+            # business.
+            data, r = hygiene_case(
+                "binary", "Closes #395\n",
+                files={"blob.bin": "bytes\x00without a newline"})
+            promoted(data, r, "binary file")
+            back_to_base()
+
+            # A repository that keeps no ADR passes: the PR adds a file
+            # and no ADR number can collide.
+            data, r = hygiene_case(
+                "no_adr", "Closes #395\n", files={"notes.txt": "one\n"})
+            promoted(data, r, "no ADR")
+            back_to_base()
+
+            # An ADR number the base already has refuses, and the refusal
+            # names the file that has it.
+            data, r = hygiene_case(
+                "adr_base", "Closes #395\n",
+                base_files={"docs/adr/0001-old.md": "# Old\n"},
+                files={"docs/adr/0001-new.md": "# New\n"},
+                message="Add an ADR\n\nCloses #395\n")
+            refused(data, r, "ADR against the base", "docs/adr/0001-old.md")
+            back_to_base()
+
+            # An ADR number another open pull request adds refuses, and
+            # the refusal names the file and the pull request.
+            def other_open_pr(data: Path, head: str) -> None:
+                (data / "open_prs.json").write_text(json.dumps(
+                    [{"number": 9}]))
+                (data / "open_pr_files_9.json").write_text(json.dumps([
+                    {"filename": "docs/adr/0007-other.md", "status": "added"}]))
+
+            data, r = hygiene_case(
+                "adr_open_pr", "Closes #395\n",
+                files={"docs/adr/0007-mine.md": "# Mine\n"},
+                message="Add an ADR\n\nCloses #395\n",
+                prepare=other_open_pr)
+            refused(data, r, "ADR against another PR", "docs/adr/0007-other.md")
+            if "#9" not in r.stderr:
+                failures.append(
+                    f"ADR against another PR did not name the pull "
+                    f"request: {r.stderr!r}")
+            back_to_base()
+
+            # The ADR moves to another number; the check reads only the
+            # files a pull request adds.
+            data = tmp / "data_hygiene_adr_renumbered"
+            data.mkdir()
+            branch_commit({"docs/adr/0002-b.md": "# B\n"},
+                          "Add an ADR\n\nCloses #395\n")
+            rev("update-ref", "refs/remotes/origin/main", rev("rev-parse",
+                                                              "HEAD"))
+            subprocess.run(["git", "-C", str(worktree), "mv",
+                            "docs/adr/0002-b.md", "docs/adr/0001-a.md"],
+                           check=True)
+            subprocess.run(["git", "-C", str(worktree), "commit", "-q",
+                            "-m", "Renumber the ADR\n\nCloses #395\n"],
+                           check=True)
+            install_fixtures(data, "all_pass", rev("rev-parse", "HEAD"),
+                             branch, body="Closes #395\n")
+            r = run_pr_ready(worktree, bin_dir, data)
+            promoted(data, r, "ADR renumbered")
+            back_to_base()
+
+            # An open pull request listing that cannot be read refuses:
+            # the check cannot see the other branches, so it cannot say
+            # the ADR number is free.
+            def open_prs_fail(data: Path, head: str) -> None:
+                (data / "gh_open_prs_fail").write_text("")
+
+            data, r = hygiene_case(
+                "adr_open_pr_fail", "Closes #395\n",
+                files={"docs/adr/0003-mine.md": "# Mine\n"},
+                message="Add an ADR\n\nCloses #395\n",
+                prepare=open_prs_fail)
+            refused(data, r, "open PR listing failed", "could not read")
+            back_to_base()
+
+            # Every marker in the list is refused by name.
+            for marker, body in (("WIP", "# What changed\n\nWIP: not yet.\n"),
+                                 ("(draft)", "# What changed\n\n"
+                                  "Still (draft) here.\n"),
+                                 ("TBD", "# What changed\n\nTBD: later.\n")):
+                data, r = hygiene_case(
+                    f"marker_{marker.strip('()').lower()}", body)
+                refused(data, r, f"body marker {marker}", marker)
+                back_to_base()
+
+            # The markers match as they are written: lower-case prose and
+            # a branch named after one pass.
+            data, r = hygiene_case(
+                "marker_case",
+                "# What changed\n\nThe todo list, and the wip-395 branch.\n")
+            promoted(data, r, "body marker case")
+
+            # A fence indented inside a list item, and an indented code
+            # block, are code: a marker inside them is an example.
+            data, r = hygiene_case(
+                "marker_indented",
+                "# What changed\n\n"
+                "- a list item:\n\n"
+                "    ```text\n"
+                "    TODO: an example\n"
+                "    ```\n\n"
+                "An indented block:\n\n"
+                "    an example:\n"
+                "    WIP: an example\n")
+            promoted(data, r, "body marker indented")
+
+            # A heading over a subheading holds that subheading's text.
+            data, r = hygiene_case(
+                "heading_levels",
+                "## Changes\n\n### Lane slots\n\nA slot.\n")
+            promoted(data, r, "heading levels")
+
+            # A body naming one of the issues its commit names passes,
+            # even when the commit names more.
+            data, r = hygiene_case(
+                "issue_subset", "Closes #395\n",
+                files={"notes.txt": "one\n"},
+                message="Add the thing\n\nCloses #395\n\nRefs #41\n")
+            promoted(data, r, "issue subset")
+            back_to_base()
+
+            # A changed file whose earlier version ended in a newline
+            # loses it here, and that is the change's doing.
+            data, r = hygiene_case(
+                "newline_changed", "Closes #395\n",
+                base_files={"notes.txt": "one\n"},
+                files={"notes.txt": "one\ntwo"},
+                message="Add the thing\n\nCloses #395\n")
+            refused(data, r, "newline changed", "notes.txt")
+            back_to_base()
+
+            # A file that already lacked the newline keeps it: the change
+            # did not take it away.
+            data, r = hygiene_case(
+                "newline_preexisting", "Closes #395\n",
+                base_files={"notes.txt": "one\ntwo"},
+                files={"notes.txt": "one\ntwo\nthree"},
+                message="Add the thing\n\nCloses #395\n")
+            promoted(data, r, "newline preexisting")
+            back_to_base()
+
+            # A repository marks a file as not text once, and the check
+            # leaves it alone.
+            data, r = hygiene_case(
+                "newline_not_text", "Closes #395\n",
+                files={".gitattributes": "notes.txt -text\n",
+                       "notes.txt": "no newline here"},
+                message="Add the thing\n\nCloses #395\n")
+            promoted(data, r, "newline not text")
+            back_to_base()
+
+            # An empty file is left alone.
+            data, r = hygiene_case(
+                "newline_empty", "Closes #395\n",
+                files={"empty.txt": ""},
+                message="Add the thing\n\nCloses #395\n")
+            promoted(data, r, "newline empty")
+            back_to_base()
+
+            # A symlink carries the path it points at, not text.
+            symlink_head = branch_symlink(
+                "notes.txt", "link.txt",
+                "Add a symlink\n\nCloses #395\n")
+            install_fixtures(data_dir("newline_symlink"), "all_pass",
+                             symlink_head, branch, body="Closes #395\n")
+            r = run_pr_ready(worktree, bin_dir,
+                             data_dir("newline_symlink"))
+            promoted(data_dir("newline_symlink"), r, "newline symlink")
+            back_to_base()
+
+            # A rename whose content is unchanged leaves the file's
+            # ending as it was.
+            rename_data = data_dir("newline_rename")
+            rename_base = branch_commit({"old.txt": "no newline here"},
+                                        "Add a file\n\nCloses #395\n")
+            rev("update-ref", "refs/remotes/origin/main", rename_base)
+            subprocess.run(["git", "-C", str(worktree), "mv", "old.txt",
+                            "new.txt"], check=True)
+            subprocess.run(["git", "-C", str(worktree), "commit", "-q",
+                            "-m", "Rename it\n\nCloses #395\n"], check=True)
+            rename_head = rev("rev-parse", "HEAD")
+            rename_data = data_dir("newline_rename")
+            install_fixtures(rename_data, "all_pass", rename_head, branch,
+                             body="Closes #395\n")
+            r = run_pr_ready(worktree, bin_dir, rename_data)
+            promoted(rename_data, r, "newline rename")
+            back_to_base()
+
+            # The pull request's own entry in the open pull request
+            # listing collides with nothing.
+            def own_pr(data: Path, head: str) -> None:
+                (data / "open_prs.json").write_text(json.dumps(
+                    [{"number": 42}]))
+                (data / "open_pr_files_42.json").write_text(json.dumps([
+                    {"filename": "docs/adr/0008-mine.md",
+                     "status": "added"}]))
+
+            data, r = hygiene_case(
+                "adr_own_pr", "Closes #395\n",
+                files={"docs/adr/0008-mine.md": "# Mine\n"},
+                message="Add an ADR\n\nCloses #395\n",
+                prepare=own_pr)
+            promoted(data, r, "ADR against itself")
+            log = data / "gh.log"
+            asked = log.read_text() if log.exists() else ""
+            if "/pulls/42/files" in asked:
+                failures.append(
+                    "ADR against itself: the check read the pull request's "
+                    f"own files: {asked!r}")
+            back_to_base()
+
+            # The lower-numbered pull request keeps the number, so a newer
+            # one blocks nothing.
+            def newer_pr(data: Path, head: str) -> None:
+                (data / "open_prs.json").write_text(json.dumps(
+                    [{"number": 43}]))
+                (data / "open_pr_files_43.json").write_text(json.dumps([
+                    {"filename": "docs/adr/0009-other.md",
+                     "status": "added"}]))
+
+            data, r = hygiene_case(
+                "adr_newer_pr", "Closes #395\n",
+                files={"docs/adr/0009-mine.md": "# Mine\n"},
+                message="Add an ADR\n\nCloses #395\n",
+                prepare=newer_pr)
+            promoted(data, r, "ADR against a newer PR")
+            back_to_base()
+
+            # A pull request stacked on another's branch carries the file
+            # it inherited, and that is no collision.
+            def inherited(data: Path, head: str) -> None:
+                (data / "open_prs.json").write_text(json.dumps(
+                    [{"number": 9}]))
+                (data / "open_pr_files_9.json").write_text(json.dumps([
+                    {"filename": "docs/adr/0007-mine.md",
+                     "status": "added"}]))
+
+            data, r = hygiene_case(
+                "adr_inherited", "Closes #395\n",
+                files={"docs/adr/0007-mine.md": "# Mine\n"},
+                message="Add an ADR\n\nCloses #395\n",
+                prepare=inherited)
+            promoted(data, r, "ADR inherited from another PR")
+            back_to_base()
+
+            # The base moves on after the fork, and a file the branch
+            # never touched is deleted there. The change is the fork
+            # point's, so the file is no part of it.
+            data = data_dir("merge_base")
+            branch_commit({"legacy.txt": "legacy"},
+                          "Add a legacy file\n\nCloses #395\n")
+            fork = rev("rev-parse", "HEAD")
+            branch_commit({"notes.txt": "one\n"},
+                          "Add the thing\n\nCloses #395\n")
+            head = rev("rev-parse", "HEAD")
+            rev("reset", "-q", "--hard", fork)
+            subprocess.run(["git", "-C", str(worktree), "rm", "-q",
+                            "legacy.txt"], check=True)
+            subprocess.run(["git", "-C", str(worktree), "commit", "-q",
+                            "-m", "The base drops the file\n"], check=True)
+            rev("update-ref", "refs/remotes/origin/main",
+                rev("rev-parse", "HEAD"))
+            rev("reset", "-q", "--hard", head)
+            install_fixtures(data, "all_pass", head, branch,
+                             body="Closes #395\n")
+            r = run_pr_ready(worktree, bin_dir, data)
+            promoted(data, r, "merge base")
+            back_to_base()
+
+            # A path that is no UTF-8 is a path a diff can carry, and
+            # the check has to read it without crashing.
+            data = data_dir("non_utf8")
+            utf8_head = branch_commit_bytes(
+                {b"odd\xffname.txt": b"one\n"},
+                "Add a file\n\nCloses #395\n")
+            install_fixtures(data, "all_pass", utf8_head, branch,
+                             body="Closes #395\n")
+            r = run_pr_ready(worktree, bin_dir, data)
+            promoted(data, r, "a path that is no UTF-8")
+            back_to_base()
+
+            # A check that crashes says nothing about the change: the
+            # run refuses on an empty answer.
+            data = data_dir("crash")
+            (data / "crash_python").write_text("")
+            install_fixtures(data, "all_pass", oid, branch,
+                             body="Closes #395\n")
+            r = run_pr_ready(worktree, bin_dir, data)
+            refused(data, r, "the check crashed",
+                    "the change hygiene check crashed")
+            back_to_base()
 
         except AssertionError as e:
             failures.append(f"unexpected assertion error: {e}")

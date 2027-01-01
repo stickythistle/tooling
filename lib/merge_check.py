@@ -347,7 +347,8 @@ def decide(*, base_tip: str, head: str, merge_base: str, head_parent: str | None
            pending_names: list[str], failing_names: list[str],
            third_party: list[dict], threads: list, labels: list[str],
            unanswered: list[dict] | None = None,
-           comment_free_failures: list[Failure] | None = None) -> Verdict:
+           comment_free_failures: list[Failure] | None = None,
+           hygiene_failures: list[Failure] | None = None) -> Verdict:
     """Run every check, and report the ones that did not pass.
 
     Every check runs even after one fails, so a reader sees everything
@@ -366,6 +367,7 @@ def decide(*, base_tip: str, head: str, merge_base: str, head_parent: str | None
     failures += check_unanswered_posts(unanswered or [])
     failures += check_labels(labels)
     failures += (comment_free_failures or [])
+    failures += (hygiene_failures or [])
     if failures:
         return Verdict(failures=failures)
     return Verdict(merge_command=(

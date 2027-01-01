@@ -44,6 +44,11 @@ Marks PR ready for review, but only if all of these hold:
     it is named as stale and told to be re-run, not waited on
   - a head with no CI checks at all is refused, unless the repository runs
     no workflows, where no CI applies
+  - the PR body carries no stale marker (TODO, WIP, (draft), TBD) and no
+    heading with nothing under it
+  - the PR body names the issue the head commit names
+  - every text file the PR adds or changes ends in a newline
+  - no ADR number the PR adds is already on the base or in another open PR
   - gate-verify passes on the worktree
   - condense-prose flags nothing in the diff
   - with --teammate: a model of another family than the implementer's has
@@ -347,6 +352,47 @@ report() {
 	exit 1
 }
 
+# The pull request's body, read once: the prose pass below scans it, and
+# the hygiene check reads it for stale markers and for the issue it names.
+# A body that cannot be fetched refuses.
+BODY_JSON_FILE=$(mktemp -t pr-ready-body-json-XXXXXX.json)
+if ! gh pr view "$PR" --json body >"$BODY_JSON_FILE" 2>"$BODY_JSON_FILE.err"; then
+	ERR=$(cat "$BODY_JSON_FILE.err")
+	rm -f "$BODY_JSON_FILE" "$BODY_JSON_FILE.err"
+	refuse "PR body could not be fetched: ${ERR:-gh pr view exited non-zero}"
+	report
+fi
+rm -f "$BODY_JSON_FILE.err"
+BODY=$(jq -r '.body // ""' <"$BODY_JSON_FILE")
+rm -f "$BODY_JSON_FILE"
+# The finder picks what it reads by extension, so the body goes to a `.md`
+# file.
+BODY_FILE=$(mktemp -t pr-ready-body-XXXXXX.md)
+trap 'rm -f "$BODY_FILE"' EXIT
+printf '%s\n' "$BODY" >"$BODY_FILE"
+
+# The change itself: a stale marker in the body, a text file without a
+# final newline, and two branches adding the same ADR number. The checks
+# live in lib/change_hygiene.py, the module merge-check asks too. A failed
+# read refuses.
+echo "==> change hygiene" >&2
+HYGIENE_ERR=$(mktemp -t pr-ready-hygiene-err-XXXXXX)
+HYGIENE_RC=0
+HYGIENE_OUT=$(python3 "$LIB/change_hygiene.py" check --repo "$REPO" \
+	--pr "$PR" --worktree "$SRC" --head "$HEAD_OID" --base "$BASE_REF" \
+	--body-file "$BODY_FILE" 2>"$HYGIENE_ERR") || HYGIENE_RC=$?
+if [ "$HYGIENE_RC" -eq 1 ] && [ -n "$HYGIENE_OUT" ]; then
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		refuse "$line"
+	done <<<"$HYGIENE_OUT"
+elif [ "$HYGIENE_RC" -ne 0 ]; then
+	# A crash or a failed read says nothing about the change: the reason
+	# it gave is shown.
+	refuse "change hygiene: could not read the change: $(cat "$HYGIENE_ERR")"
+fi
+rm -f "$HYGIENE_ERR"
+
 [ ${#FAILED[@]} -eq 0 ] || report
 
 # Everything above is a metadata read costing a second or two, so they all run
@@ -407,26 +453,14 @@ fi
 # file; an extensionless one is skipped and every body passes.
 if [ -x "$FIND_PROSE" ]; then
 	echo "==> condense-prose (PR body)" >&2
-	BODY_JSON_FILE=$(mktemp -t pr-ready-body-json-XXXXXX.json)
-	BODY_MD_FILE=$(mktemp -t pr-ready-body-XXXXXX.md)
-	if ! gh pr view "$PR" --json body >"$BODY_JSON_FILE" 2>"$BODY_JSON_FILE.err"; then
-		ERR=$(cat "$BODY_JSON_FILE.err")
-		rm -f "$BODY_JSON_FILE" "$BODY_JSON_FILE.err" "$BODY_MD_FILE"
-		refuse "PR body could not be fetched: ${ERR:-gh pr view exited non-zero}"
-		report
-	fi
-	rm -f "$BODY_JSON_FILE.err"
-	BODY=$(jq -r '.body // ""' <"$BODY_JSON_FILE")
-	rm -f "$BODY_JSON_FILE"
 	if [ -n "$BODY" ]; then
-		printf '%s\n' "$BODY" >"$BODY_MD_FILE"
-		if ! BODY_JSON=$("$FIND_PROSE" --json "$BODY_MD_FILE" 2>"$BODY_MD_FILE.err"); then
-			ERR=$(cat "$BODY_MD_FILE.err")
-			rm -f "$BODY_MD_FILE" "$BODY_MD_FILE.err"
+		if ! BODY_JSON=$("$FIND_PROSE" --json "$BODY_FILE" 2>"$BODY_FILE.err"); then
+			ERR=$(cat "$BODY_FILE.err")
+			rm -f "$BODY_FILE.err"
 			refuse "PR body prose finder failed: ${ERR:-$FIND_PROSE exited non-zero}"
 			report
 		fi
-		rm -f "$BODY_MD_FILE" "$BODY_MD_FILE.err"
+		rm -f "$BODY_FILE.err"
 		PROVENANCE=$(jq -r '
 			[.[] | select((.findings // []) | index("provenance"))]
 			| .[] | "line \(.line): \(.text)"' <<<"$BODY_JSON")
@@ -439,9 +473,10 @@ if [ -x "$FIND_PROSE" ]; then
 			report
 		fi
 	else
-		rm -f "$BODY_MD_FILE"
+		rm -f "$BODY_FILE"
 	fi
 else
+	rm -f "$BODY_FILE"
 	echo "note: condense-prose not installed at $FIND_PROSE, skipping body check" >&2
 fi
 
