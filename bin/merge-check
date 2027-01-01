@@ -19,9 +19,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+import change_hygiene  # noqa: E402
 import review_threads  # noqa: E402
 import roles  # noqa: E402
-from merge_check import (MergeOutcome, check_comment_free, decide)  # noqa: E402
+from merge_check import (Failure, MergeOutcome, check_comment_free,  # noqa: E402
+                         decide)
 from pr_gate import failed_check_names, pending_checks  # noqa: E402
 
 
@@ -590,6 +592,18 @@ def main(argv: list[str] | None = None) -> int:
         if require_signoff is None:
             require_signoff = repo_declares_dco(repo_dir)
 
+        # The body comes from the pull request the driver already read; a
+        # body that could not be fetched failed there.
+        try:
+            problems = change_hygiene.collect(
+                repo=repo, pr=int(number), worktree=repo_dir,
+                head=head_sha, base=base_ref,
+                body=pr.get("body") if isinstance(pr.get("body"), str) else "")
+        except change_hygiene.ReadError as exc:
+            raise FetchError(str(exc)) from exc
+        except Exception as exc:
+            raise FetchError(f"the change hygiene check failed: {exc}") from exc
+
         verdict = decide(
             base_tip=base_tip,
             head=head_sha,
@@ -612,6 +626,7 @@ def main(argv: list[str] | None = None) -> int:
             labels=labels,
             unanswered=unanswered,
             comment_free_failures=comment_free_failures,
+            hygiene_failures=[Failure(p.check, p.detail) for p in problems],
         )
     except FetchError as exc:
         print(f"ERR {exc}", file=sys.stderr)

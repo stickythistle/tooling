@@ -6,6 +6,10 @@ tested against a real git repository with a bare origin and a `gh` stub.
 """
 from __future__ import annotations
 
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -22,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import merge_check as mc  # noqa: E402
 import pr_gate  # noqa: E402
 from roles_fixture import roles_file  # noqa: E402
+
+import change_hygiene  # noqa: E402
 
 
 def fail(failures: list[str], msg: str, detail: str = "") -> None:
@@ -573,6 +579,293 @@ def case_the_trailer_needs_its_own_line(failures: list[str]) -> None:
 
 
 # --------------------------------------------------------------------------
+# The change hygiene module: the judgement, without a checkout.
+# --------------------------------------------------------------------------
+
+def case_a_stale_marker_is_refused(failures: list[str]) -> None:
+    problems = change_hygiene.marker_problems(
+        "# What changed\n\nTODO: write the rest.\n")
+    if not problems:
+        fail(failures, "markers: a stale marker was not found")
+        return
+    if "TODO" not in problems[0].detail:
+        fail(failures, "markers: the refusal does not name the marker",
+             str(problems))
+    if "line 3" not in problems[0].detail:
+        fail(failures, "markers: the refusal does not name the line",
+             str(problems))
+
+
+def case_a_marker_in_a_code_span_or_a_fence_is_not_a_marker(
+        failures: list[str]) -> None:
+    # The text in a code span or a fence is an example of a marker, so a
+    # body quoting one passes.
+    body = ("# What changed\n\n"
+            "The body quotes a marker: `TODO` and `TBD`.\n\n"
+            "```\nWIP\n```\n")
+    problems = change_hygiene.marker_problems(body)
+    if problems:
+        fail(failures, "markers: a quoted marker was read as a leftover",
+             str(problems))
+
+
+def case_a_heading_with_nothing_under_it_is_refused(failures: list[str]) -> None:
+    problems = change_hygiene.marker_problems(
+        "# What changed\n\nA paragraph.\n\n## Notes\n\n## Risks\n\nA risk.\n")
+    if not problems:
+        fail(failures, "headings: an empty heading was not found")
+        return
+    if "Notes" not in problems[0].detail:
+        fail(failures, "headings: the refusal does not name the heading",
+             str(problems))
+
+
+def case_a_body_naming_the_commit_s_issue_passes(failures: list[str]) -> None:
+    problems = change_hygiene.issue_problems(
+        "Closes #395\n", "Fix the thing\n\nCloses #395\n")
+    if problems:
+        fail(failures, "issues: a body naming the commit's issue was refused",
+             str(problems))
+
+
+def case_a_body_naming_another_issue_is_refused(failures: list[str]) -> None:
+    problems = change_hygiene.issue_problems(
+        "Closes #394\n", "Fix the thing\n\nCloses #395\n")
+    if not problems:
+        fail(failures, "issues: a body naming another issue was not refused")
+        return
+    detail = " ".join(p.detail for p in problems)
+    if "#394" not in detail:
+        fail(failures, "issues: the refusal does not name the issue",
+             detail)
+
+
+def changed(path: str, status: str, content: bytes | None = None,
+            base_content: bytes | None = None, text: str = "unspecified"):
+    """One path the change touches, as the newline check reads it."""
+    return change_hygiene.ChangedFile(path=path, status=status,
+                                      content=content,
+                                      base_content=base_content, text=text)
+
+
+def case_a_text_file_without_a_final_newline_is_refused(
+        failures: list[str]) -> None:
+    problems = change_hygiene.newline_problems(
+        [changed("a.txt", "A", content=b"one\ntwo")])
+    if not problems:
+        fail(failures, "newline: a text file without a newline was not "
+                       "refused")
+        return
+    if "a.txt" not in problems[0].detail:
+        fail(failures, "newline: the refusal does not name the file",
+             str(problems))
+    # The refusal names both ways out: end the file, or mark it as not
+    # text.
+    if ".gitattributes" not in problems[0].detail:
+        fail(failures, "newline: the refusal does not name the second way "
+                       "out", str(problems))
+
+
+def case_a_binary_file_without_a_final_newline_passes(
+        failures: list[str]) -> None:
+    problems = change_hygiene.newline_problems(
+        [changed("blob.bin", "A", content=b"bytes\x00no newline")])
+    if problems:
+        fail(failures, "newline: a binary file was refused", str(problems))
+
+
+def case_an_empty_file_passes(failures: list[str]) -> None:
+    problems = change_hygiene.newline_problems(
+        [changed("empty.txt", "A", content=b"")])
+    if problems:
+        fail(failures, "newline: an empty file was refused", str(problems))
+
+
+def case_a_file_the_repository_marks_as_not_text_passes(
+        failures: list[str]) -> None:
+    problems = change_hygiene.newline_problems(
+        [changed("vendor.min.js", "A", content=b"var a=1",
+                 text="unset")])
+    if problems:
+        fail(failures, "newline: a file marked as not text was refused",
+             str(problems))
+
+
+def case_a_rename_whose_content_is_unchanged_passes(
+        failures: list[str]) -> None:
+    problems = change_hygiene.newline_problems(
+        [changed("new.txt", "R100", content=b"one\ntwo",
+                 base_content=b"one\ntwo")])
+    if problems:
+        fail(failures, "newline: a rename whose content is unchanged was "
+                       "refused", str(problems))
+
+
+def case_a_file_that_already_lacked_a_newline_passes(
+        failures: list[str]) -> None:
+    # The change did not take the newline away; it was already gone.
+    problems = change_hygiene.newline_problems(
+        [changed("a.txt", "M", content=b"one\ntwo",
+                 base_content=b"one\ntwo")])
+    if problems:
+        fail(failures, "newline: a file that already lacked a newline was "
+                       "refused", str(problems))
+
+
+def case_a_changed_file_whose_earlier_version_ended_in_a_newline_is_refused(
+        failures: list[str]) -> None:
+    problems = change_hygiene.newline_problems(
+        [changed("a.txt", "M", content=b"one\ntwo", base_content=b"one\n")])
+    if not problems:
+        fail(failures, "newline: a changed file whose earlier version ended "
+                       "in a newline was not refused")
+        return
+    if "a.txt" not in problems[0].detail:
+        fail(failures, "newline: the refusal does not name the file",
+             str(problems))
+
+
+def case_a_changed_file_whose_earlier_version_was_empty_is_refused(
+        failures: list[str]) -> None:
+    # The file was empty before the change, so the change gave it its
+    # content and left the last line without a newline.
+    problems = change_hygiene.newline_problems(
+        [changed("a.txt", "M", content=b"one\ntwo", base_content=b"")])
+    if not problems:
+        fail(failures, "newline: a changed file whose earlier version was "
+                       "empty was not refused")
+        return
+    if "a.txt" not in problems[0].detail:
+        fail(failures, "newline: the refusal does not name the file",
+             str(problems))
+
+
+def case_a_renamed_and_edited_file_that_already_lacked_a_newline_passes(
+        failures: list[str]) -> None:
+    # The earlier version already lacked the newline, and the rename
+    # carries it over.
+    problems = change_hygiene.newline_problems(
+        [changed("new.txt", "R096", content=b"one\ntwo",
+                 base_content=b"one\ntwo")])
+    if problems:
+        fail(failures, "newline: a renamed file that already lacked a "
+                       "newline was refused", str(problems))
+
+
+def case_a_marker_in_a_list_continuation_is_a_marker(failures: list[str]) -> None:
+    # The continuation of a list item is prose, so a marker there counts.
+    body = "# What changed\n\n- a list item:\n\n    WIP: an example\n"
+    problems = change_hygiene.marker_problems(body)
+    if not problems:
+        fail(failures, "scan: a marker in a list continuation was read as "
+                       "code")
+
+
+def case_a_repo_without_an_adr_passes(failures: list[str]) -> None:
+    problems = change_hygiene.adr_problems([], ["README.md"], {}, 42)
+    if problems:
+        fail(failures, "adr: a repository that keeps no ADR was refused",
+             str(problems))
+
+
+def case_an_adr_the_base_already_has_is_refused(failures: list[str]) -> None:
+    problems = change_hygiene.adr_problems(
+        ["docs/adr/0001-new.md"], ["docs/adr/0001-old.md"], {}, 42)
+    if not problems:
+        fail(failures, "adr: an ADR the base already has was not refused")
+        return
+    detail = " ".join(p.detail for p in problems)
+    if "docs/adr/0001-old.md" not in detail:
+        fail(failures, "adr: the refusal does not name the colliding file",
+             detail)
+
+
+def case_the_lower_numbered_pull_request_keeps_the_adr_number(
+        failures: list[str]) -> None:
+    # The older pull request keeps the number; the newer one renumbers.
+    older = change_hygiene.adr_problems(
+        ["docs/adr/0001-mine.md"], [],
+        {9: ["docs/adr/0001-other.md"]}, 42)
+    if not older:
+        fail(failures, "adr: an ADR an older pull request adds was not "
+                       "refused")
+        return
+    newer = change_hygiene.adr_problems(
+        ["docs/adr/0001-mine.md"], [],
+        {43: ["docs/adr/0001-other.md"]}, 42)
+    if newer:
+        fail(failures, "adr: a newer pull request's ADR was refused",
+             str(newer))
+
+
+def case_an_adr_another_pull_request_inherited_is_skipped(
+        failures: list[str]) -> None:
+    # The file a stacked pull request inherited collides with nothing.
+    problems = change_hygiene.adr_problems(
+        ["docs/adr/0001-mine.md"], [],
+        {9: ["docs/adr/0001-mine.md"]}, 42)
+    if problems:
+        fail(failures, "adr: an ADR another pull request added was refused",
+             str(problems))
+
+
+def case_a_heading_over_a_subheading_is_not_empty(
+        failures: list[str]) -> None:
+    # The section of a heading runs to the next heading of the same or a
+    # higher level, so a heading over a subheading holds that text.
+    body = "## Changes\n\n### Lane slots\n\nA slot.\n"
+    problems = change_hygiene.marker_problems(body)
+    if problems:
+        fail(failures, "headings: a heading over a subheading was refused",
+             str(problems))
+
+
+def case_a_body_naming_issues_the_commit_names_passes(
+        failures: list[str]) -> None:
+    # An epic's pull request names one issue and its commit names the
+    # epic's issues too.
+    problems = change_hygiene.issue_problems(
+        "Closes #132\n", "Fix it\n\nCloses #132\n\nRefs #41\n")
+    if problems:
+        fail(failures, "issues: a body naming an issue the commit names "
+                       "was refused", str(problems))
+
+
+def case_a_body_naming_an_extra_issue_is_refused(failures: list[str]) -> None:
+    problems = change_hygiene.issue_problems(
+        "# What changed\n\nCloses #394\n", "Fix it\n\nCloses #395\n")
+    if not problems:
+        fail(failures, "issues: a body naming another issue was not refused")
+        return
+    detail = " ".join(p.detail for p in problems)
+    if "#394" not in detail:
+        fail(failures, "issues: the refusal does not name the issue",
+             detail)
+    if "line 3" not in detail:
+        fail(failures, "issues: the refusal does not name the line the "
+                       "issue is on", detail)
+
+
+def case_an_issue_in_a_code_span_is_not_named(failures: list[str]) -> None:
+    # The issue scan reads the body with the code blanked, so a quoted
+    # reference names no issue.
+    problems = change_hygiene.issue_problems(
+        "The commit says:\n\n```\nCloses #394\n```\n",
+        "Fix it\n\nCloses #395\n")
+    if problems:
+        fail(failures, "issues: an issue in a code span was read as one",
+             str(problems))
+
+
+def case_a_commit_naming_no_issue_passes(failures: list[str]) -> None:
+    problems = change_hygiene.issue_problems(
+        "Closes #394\n", "Fix it\n")
+    if problems:
+        fail(failures, "issues: a body naming an issue was refused while "
+                       "the commit names none", str(problems))
+
+
+# --------------------------------------------------------------------------
 # The driver, against a real repository.
 # --------------------------------------------------------------------------
 
@@ -661,7 +954,20 @@ FAKE_GH = textwrap.dedent("""\
     elif path.endswith("/pulls/5/comments"):
         print(json.dumps(canned.get("inline_comments", [])))
     else:
-        print(json.dumps(canned.get("pr", {})))
+        # The open pull requests the ADR check reads, and the files one
+        # of them adds.
+        endpoint = path.split("?")[0]
+        if endpoint.endswith("/files"):
+            number = endpoint.rsplit("/pulls/", 1)[-1].split("/")[0]
+            print(json.dumps(canned.get("open_pr_files", {}).get(number, [])))
+        elif endpoint.endswith("/pulls"):
+            if canned.get("open_prs_fail"):
+                print("gh: could not list open pull requests (simulated)",
+                      file=sys.stderr)
+                sys.exit(1)
+            print(json.dumps(canned.get("open_prs", [])))
+        else:
+            print(json.dumps(canned.get("pr", {})))
 """)
 
 IDENTITY_ENV = {
@@ -689,12 +995,18 @@ FEATURE_AUTHOR = {"name": "Lane Bot", "email": "lane@example.invalid"}
 
 
 def make_repo(tmp: Path, *, feature_message: str = FEATURE_MESSAGE,
-              feature_author: dict = FEATURE_AUTHOR) -> tuple[Path, str, str]:
+              feature_author: dict = FEATURE_AUTHOR,
+              base_files: dict | None = None,
+              extra_files: dict | None = None,
+              renames: dict | None = None) -> tuple[Path, str, str]:
     """A bare origin, a clone with a main and a feature branch, and the
     shas of the two tips.
 
     The feature commit's message and author are the knobs: the driver
-    reads the commits from the object database.
+    reads the commits from the object database. `base_files` are the
+    files the base commit carries, `extra_files` the files the feature
+    commit adds or changes, and `renames` the paths the feature commit
+    moves.
     """
     origin = tmp / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
@@ -703,13 +1015,23 @@ def make_repo(tmp: Path, *, feature_message: str = FEATURE_MESSAGE,
     git(seed, "config", "user.email", "lane@example.invalid")
     git(seed, "config", "user.name", "Lane Bot")
     (seed / "a.txt").write_text("one\n")
-    git(seed, "add", "a.txt")
+    for name, content in (base_files or {}).items():
+        path = seed / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    git(seed, "add", ".")
     git(seed, "commit", "-qm", "base")
     git(seed, "push", "-q", str(origin), "HEAD:refs/heads/main")
     git(seed, "checkout", "-q", "-b", "feature")
     (seed / "a.txt").write_text("one\ntwo\n")
     (seed / "b.txt").write_text("new\n")
+    for name, content in (extra_files or {}).items():
+        path = seed / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
     git(seed, "add", ".")
+    for old, new in (renames or {}).items():
+        git(seed, "mv", old, new)
     git(seed, "commit", "-qm", feature_message, author=feature_author)
     git(seed, "push", "-q", str(origin), "HEAD:refs/heads/feature")
     # The base repository mirrors the pull request's head, the way
@@ -818,10 +1140,15 @@ def setup(tmp: Path, *, labels=None, pending=False, reviews=None,
           contributing=None, feature_message: str = FEATURE_MESSAGE,
           feature_author: dict = FEATURE_AUTHOR,
           check_runs=None, issue_comments=None, inline_comments=None,
-          status=None, rollup=None, threads=None, thread_pages=None):
+          status=None, rollup=None, threads=None, thread_pages=None,
+          body=None, extra_files=None, base_files=None, renames=None,
+          open_prs=None, open_pr_files=None,
+          open_prs_fail=False):
     """A clone, a fake gh, and the environment that runs the driver."""
     clone, head, main = make_repo(tmp, feature_message=feature_message,
-                                  feature_author=feature_author)
+                                  feature_author=feature_author,
+                                  extra_files=extra_files,
+                                  base_files=base_files, renames=renames)
 
     fakebin = tmp / "fakebin"
     fakebin.mkdir()
@@ -865,11 +1192,19 @@ def setup(tmp: Path, *, labels=None, pending=False, reviews=None,
             "head": {"sha": head},
             "base": {"ref": "main"},
             "labels": [{"name": n} for n in (labels or [])],
+            # The pull request's body: what the change hygiene check
+            # reads for stale markers and for the issue it names.
+            "body": body if body is not None else "",
         },
         "statusCheckRollup": rollup,
         "reviews": reviews,
         "issue_comments": issue_comments if issue_comments is not None else [],
         "inline_comments": inline_comments if inline_comments is not None else [],
+        # The open pull requests, and the files each of them adds: the
+        # ADR check reads both.
+        "open_prs": open_prs if open_prs is not None else [],
+        "open_pr_files": open_pr_files if open_pr_files is not None else {},
+        "open_prs_fail": open_prs_fail,
         # The review threads GraphQL answers. No threads is the ordinary
         # case: a pull request nobody annotated inline.
         "graphql_threads": (thread_pages if thread_pages is not None
@@ -2197,6 +2532,212 @@ def case_the_driver_passes_a_comment_free_pr_with_only_the_owners_approval(
                            "was refused", f"rc={r.returncode} stderr={r.stderr}")
 
 
+def case_the_driver_refuses_a_stale_body_marker(failures: list[str]) -> None:
+    # A stale marker in the body refuses the merge, and the refusal
+    # names the marker.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(
+            tmp, body="# What changed\n\nTODO: write the rest.\n")
+        r = run(env, clone)
+        if r.returncode == 0:
+            fail(failures, "body: a body with a stale marker was accepted",
+                 r.stdout)
+            return
+        if "NOT READY" not in r.stderr:
+            fail(failures, "body: the refusal does not say NOT READY",
+                 r.stderr)
+        if "TODO" not in r.stderr:
+            fail(failures, "body: the refusal does not name the marker",
+                 r.stderr)
+
+
+def case_the_driver_refuses_a_file_without_a_final_newline(
+        failures: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(
+            tmp, extra_files={"c.txt": "no newline here"})
+        r = run(env, clone)
+        if r.returncode == 0:
+            fail(failures, "newline: a file without a final newline was "
+                           "accepted", r.stdout)
+            return
+        if "FAIL newline" not in r.stderr:
+            fail(failures, "newline: the refusal does not name the check",
+                 r.stderr)
+        if "c.txt" not in r.stderr:
+            fail(failures, "newline: the refusal does not name the file",
+                 r.stderr)
+
+
+def case_the_driver_refuses_an_adr_another_pr_adds(failures: list[str]) -> None:
+    # The pull request the driver checks is number 5, so the pull request
+    # that holds the number has to be the older one.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(
+            tmp, extra_files={"docs/adr/0007-mine.md": "# Mine\n"},
+            open_prs=[{"number": 3}],
+            open_pr_files={"3": [{"filename": "docs/adr/0007-other.md",
+                                  "status": "added"}]})
+        r = run(env, clone)
+        if r.returncode == 0:
+            fail(failures, "adr: an ADR another pull request adds was "
+                           "accepted", r.stdout)
+            return
+        if "FAIL adr" not in r.stderr:
+            fail(failures, "adr: the refusal does not name the check",
+                 r.stderr)
+        if "docs/adr/0007-other.md" not in r.stderr:
+            fail(failures, "adr: the refusal does not name the colliding "
+                           "file", r.stderr)
+        if "#3" not in r.stderr:
+            fail(failures, "adr: the refusal does not name the pull "
+                           "request", r.stderr)
+
+
+def case_the_driver_accepts_an_adr_a_newer_pr_adds(failures: list[str]) -> None:
+    # The lower-numbered pull request keeps the number.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(
+            tmp, extra_files={"docs/adr/0007-mine.md": "# Mine\n"},
+            open_prs=[{"number": 9}],
+            open_pr_files={"9": [{"filename": "docs/adr/0007-other.md",
+                                  "status": "added"}]})
+        r = run(env, clone)
+        if r.returncode != 0:
+            fail(failures, "adr: an ADR a newer pull request adds was "
+                           "refused", f"rc={r.returncode} stderr={r.stderr}")
+
+
+def case_the_driver_accepts_an_adr_another_pr_only_changes(
+        failures: list[str]) -> None:
+    # A pull request that changes an ADR adds no file, so it collides
+    # with nothing.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(
+            tmp, extra_files={"docs/adr/0007-mine.md": "# Mine\n"},
+            open_prs=[{"number": 3}],
+            open_pr_files={"3": [{"filename": "docs/adr/0007-other.md",
+                                  "status": "modified"}]})
+        r = run(env, clone)
+        if r.returncode != 0:
+            fail(failures, "adr: an ADR another pull request only changes "
+                           "was refused", f"rc={r.returncode} "
+                                          f"stderr={r.stderr}")
+
+
+def case_the_driver_accepts_an_adr_it_only_edits(failures: list[str]) -> None:
+    # The ADR check reads the files the pull request adds, so an ADR it
+    # only edits collides with nothing.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(
+            tmp, base_files={"docs/adr/0001-x.md": "# Old\n"},
+            extra_files={"docs/adr/0001-x.md": "# New\n"})
+        r = run(env, clone)
+        if r.returncode != 0:
+            fail(failures, "adr: an ADR the pull request only edits was "
+                           "refused", f"rc={r.returncode} stderr={r.stderr}")
+
+
+def case_the_driver_accepts_an_adr_it_only_renumbers(
+        failures: list[str]) -> None:
+    # A renumbering moves the file, and the check reads the files a pull
+    # request adds.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(
+            tmp, base_files={"docs/adr/0002-b.md": "# B\n"},
+            renames={"docs/adr/0002-b.md": "docs/adr/0001-a.md"})
+        r = run(env, clone)
+        if r.returncode != 0:
+            fail(failures, "adr: a renumbered ADR was refused",
+                 f"rc={r.returncode} stderr={r.stderr}")
+
+
+def case_the_driver_ends_the_run_when_the_open_pr_listing_fails(
+        failures: list[str]) -> None:
+    # "Could not check" is never "nothing to collide with": the run ends
+    # the way any failed fetch does.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(
+            tmp, extra_files={"docs/adr/0003-mine.md": "# Mine\n"},
+            open_prs_fail=True)
+        r = run(env, clone)
+        if r.returncode != 1:
+            fail(failures, "adr: a failed open pull request listing did not "
+                           "exit 1", f"rc={r.returncode} stdout={r.stdout}")
+            return
+        if not r.stderr.startswith("ERR "):
+            fail(failures, "adr: the failure is not reported as a fetch "
+                           "error", r.stderr)
+        if "open pull requests" not in r.stderr:
+            fail(failures, "adr: the failure does not name what could not "
+                           "be read", r.stderr)
+
+
+def load_driver():
+    """The driver as a module, so a check in it can be made to fail."""
+    loader = importlib.machinery.SourceFileLoader("merge_check_driver",
+                                                  str(BIN))
+    spec = importlib.util.spec_from_loader("merge_check_driver", loader)
+    driver = importlib.util.module_from_spec(spec)
+    loader.exec_module(driver)
+    return driver
+
+
+def case_the_driver_reports_a_crash_in_the_hygiene_check(
+        failures: list[str]) -> None:
+    # A crash in the check says nothing about the change, and the run
+    # ends the way any failed read does.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(tmp)
+        driver = load_driver()
+
+        def boom(**kwargs):
+            raise RuntimeError("the check fell over")
+
+        original = driver.change_hygiene.collect
+        driver.change_hygiene.collect = boom
+        saved = dict(os.environ)
+        err = io.StringIO()
+        try:
+            os.environ.update(env)
+            with contextlib.redirect_stderr(err):
+                rc = driver.main(["5", str(clone)])
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+            driver.change_hygiene.collect = original
+        if rc != 1:
+            fail(failures, "crash: the driver did not exit 1", f"rc={rc}")
+        if "ERR" not in err.getvalue():
+            fail(failures, "crash: the failure is not reported as ERR",
+                 err.getvalue())
+
+
+def case_the_driver_reads_the_attributes_at_the_head(failures: list[str]) -> None:
+    # The attributes come from the head the change is judged against: the
+    # checkout the driver runs in sits on the base, and carries none of the
+    # change's own `.gitattributes`.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        clone, _head, _main, env = setup(
+            tmp, extra_files={".gitattributes": "vendor.min.js -text\n",
+                              "vendor.min.js": "var a=1"})
+        r = run(env, clone)
+        if r.returncode != 0:
+            fail(failures, "attributes: a file the change marks as not text "
+                           "was refused", f"rc={r.returncode} "
+                                         f"stderr={r.stderr}")
+
+
 def main() -> int:
     failures: list[str] = []
     case_a_ready_pull_request_passes(failures)
@@ -2232,6 +2773,32 @@ def main() -> int:
     case_a_needs_decision_label_is_refused(failures)
     case_every_check_runs_after_one_fails(failures)
     case_the_trailer_needs_its_own_line(failures)
+    case_a_stale_marker_is_refused(failures)
+    case_a_marker_in_a_code_span_or_a_fence_is_not_a_marker(failures)
+    case_a_heading_with_nothing_under_it_is_refused(failures)
+    case_a_body_naming_the_commit_s_issue_passes(failures)
+    case_a_body_naming_another_issue_is_refused(failures)
+    case_a_text_file_without_a_final_newline_is_refused(failures)
+    case_a_binary_file_without_a_final_newline_passes(failures)
+    case_an_empty_file_passes(failures)
+    case_a_file_the_repository_marks_as_not_text_passes(failures)
+    case_a_rename_whose_content_is_unchanged_passes(failures)
+    case_a_file_that_already_lacked_a_newline_passes(failures)
+    case_a_changed_file_whose_earlier_version_ended_in_a_newline_is_refused(
+        failures)
+    case_a_changed_file_whose_earlier_version_was_empty_is_refused(failures)
+    case_a_renamed_and_edited_file_that_already_lacked_a_newline_passes(
+        failures)
+    case_a_marker_in_a_list_continuation_is_a_marker(failures)
+    case_a_repo_without_an_adr_passes(failures)
+    case_an_adr_the_base_already_has_is_refused(failures)
+    case_the_lower_numbered_pull_request_keeps_the_adr_number(failures)
+    case_an_adr_another_pull_request_inherited_is_skipped(failures)
+    case_a_heading_over_a_subheading_is_not_empty(failures)
+    case_a_body_naming_issues_the_commit_names_passes(failures)
+    case_a_body_naming_an_extra_issue_is_refused(failures)
+    case_an_issue_in_a_code_span_is_not_named(failures)
+    case_a_commit_naming_no_issue_passes(failures)
     case_the_driver_prints_the_merge_command(failures)
     case_the_driver_refuses_a_needs_decision_label(failures)
     case_the_driver_refuses_a_running_check(failures)
@@ -2287,6 +2854,16 @@ def main() -> int:
     case_the_driver_refuses_any_comment_on_a_comment_free_pr(failures)
     case_the_driver_passes_a_comment_free_pr_with_only_the_owners_approval(
         failures)
+    case_the_driver_refuses_a_stale_body_marker(failures)
+    case_the_driver_refuses_a_file_without_a_final_newline(failures)
+    case_the_driver_refuses_an_adr_another_pr_adds(failures)
+    case_the_driver_accepts_an_adr_a_newer_pr_adds(failures)
+    case_the_driver_accepts_an_adr_another_pr_only_changes(failures)
+    case_the_driver_accepts_an_adr_it_only_edits(failures)
+    case_the_driver_accepts_an_adr_it_only_renumbers(failures)
+    case_the_driver_ends_the_run_when_the_open_pr_listing_fails(failures)
+    case_the_driver_reports_a_crash_in_the_hygiene_check(failures)
+    case_the_driver_reads_the_attributes_at_the_head(failures)
 
     if failures:
         print("FAIL", file=sys.stderr)
