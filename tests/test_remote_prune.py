@@ -1611,6 +1611,34 @@ def test_db_only_sweep_reports_a_failed_pass(failures: list) -> None:
             fail(failures, "the failed sweep dropped", r.stdout)
 
 
+def test_db_only_sweep_names_no_container_on_the_task(
+        failures: list) -> None:
+    """A task with no database container: `--databases` says so and exits
+    3, so the unit shows a sweep that did not happen. Without `--databases`
+    the same task prunes the bench and exits 0.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        # setup_project's own gates.toml: a task with no database.
+        project, _ = setup_project(tmp)
+        fakebin = make_fakebin(tmp)
+        r = run_prune(project, fakebin, "--prune", "--all-lanes",
+                      "--databases", env_extra={"BUILDER_LANES": ""})
+        if r.returncode != 3:
+            fail(failures, "the no-container sweep exit",
+                 f"want 3, got {r.returncode}, stderr={r.stderr!r}")
+        assert_in("the missing container is named",
+                  "the task names no database container; no database is "
+                  "dropped", r.stderr, failures)
+        r = run_prune(project, fakebin, "--prune", "--all-lanes",
+                      env_extra={"BUILDER_LANES": ""})
+        if r.returncode != 0:
+            fail(failures, "the same task without --databases exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        assert_not_in("no container complaint without --databases",
+                      "names no database container", r.stderr, failures)
+
+
 def test_db_only_sweep_with_unset_lanes_prunes_the_default_builder(
         failures: list) -> None:
     """`--all-lanes` with no BUILDER_LANES set falls back to the default
@@ -1675,6 +1703,7 @@ def main() -> int:
     test_db_only_sweep_refuses_a_bad_checkout_in_the_environment(failures)
     test_db_only_sweep_needs_no_fetch(failures)
     test_db_only_sweep_reports_a_failed_pass(failures)
+    test_db_only_sweep_names_no_container_on_the_task(failures)
     test_db_only_sweep_with_unset_lanes_prunes_the_default_builder(failures)
 
     if failures:

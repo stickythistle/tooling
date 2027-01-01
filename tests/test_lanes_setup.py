@@ -200,6 +200,8 @@ def test_check_then_twice(tmp: Path) -> list[str]:
         failures.append("first run: linger is off and the command was not said")
     if any(c.startswith("enable-linger") for c in world.calls("loginctl")):
         failures.append("first run: linger was turned on, not said")
+    if f"the database sweep needs REMOTE_PRUNE_REPO in {conf}/env:" not in first.stdout:
+        failures.append(f"first run: no REMOTE_PRUNE_REPO line: {first.stdout!r}")
 
     # A file the person edited is theirs.
     lanes_toml = conf / "lanes.toml"
@@ -241,6 +243,11 @@ def test_split_hosts(tmp: Path) -> list[str]:
     for wanted in ("lane-reporter-token", "--keeper-url", "lane-report.timer"):
         if wanted not in result.stdout:
             failures.append(f"agent-host: the output does not say {wanted!r}")
+    if "REMOTE_PRUNE_REPO" in result.stdout:
+        failures.append("agent-host: the sweep line for this host was said")
+    if "units there: lane-report.timer, db-sweep.timer" not in result.stdout:
+        failures.append(f"agent-host: the units there line is missing: "
+                        f"{result.stdout!r}")
 
     agent = World(tmp / "agent")
     result = agent.setup("--keeper-url", "https://keeper.example:8787")
@@ -258,6 +265,11 @@ def test_split_hosts(tmp: Path) -> list[str]:
     if enabled != ["lane-report.timer", "db-sweep.timer"]:
         failures.append(f"keeper-url: units enabled: {enabled}")
     failures += sweep_with_report(enabled, "keeper-url")
+    agent_conf = agent.home / ".config" / "agent-tools"
+    if (f"the database sweep needs REMOTE_PRUNE_REPO in "
+            f"{agent_conf}/env:") not in result.stdout:
+        failures.append(f"keeper-url: no REMOTE_PRUNE_REPO line: "
+                        f"{result.stdout!r}")
     return failures
 
 
