@@ -6677,6 +6677,41 @@ def test_dispatch_install(env: Env) -> list[str]:
     return failures
 
 
+def test_sweep_install(env: Env) -> list[str]:
+    """The database sweep ships with a timer, and the timer runs every half
+    hour.
+
+    A test run that keeps its database fills the container's shared
+    memory, and only a restart frees it.
+    """
+    failures = []
+    service = REPO_ROOT / "install" / "db-sweep" / "db-sweep.service"
+    timer = REPO_ROOT / "install" / "db-sweep" / "db-sweep.timer"
+    for path in (service, timer):
+        if not path.is_file():
+            failures.append(f"sweep install: {path} is not there")
+            return failures
+    unit = service.read_text()
+    # The ExecStart line itself, not a substring: a commented-out line
+    # carries the same words and starts nothing.
+    starts = [line for line in unit.splitlines()
+              if line.startswith("ExecStart=")]
+    want = "ExecStart=%h/bin/remote-prune --prune --all-lanes --databases"
+    if starts != [want]:
+        failures.append(f"sweep install: the service does not run the "
+                        f"database sweep: {starts!r}")
+    if "Type=oneshot" not in unit:
+        failures.append("sweep install: the service is not a one-shot")
+    ticks = timer.read_text()
+    if "OnUnitActiveSec=30min" not in ticks:
+        failures.append("sweep install: the timer does not run every half "
+                        f"hour: {ticks!r}")
+    if "WantedBy=timers.target" not in ticks:
+        failures.append("sweep install: the timer is not installed for "
+                        "the timers target")
+    return failures
+
+
 def brief_file(env: Env) -> Path:
     """A brief on the agent host, for the lane to read."""
     path = env.tmp / "brief.md"
@@ -8350,6 +8385,7 @@ CASES = [
     ("remote-tmux", test_remote_tmux_finds_the_server),
     ("report-install", test_report_install),
     ("dispatch-install", test_dispatch_install),
+    ("sweep-install", test_sweep_install),
     ("queue-records", test_queue_records),
     ("queue-with-room", test_queue_claims_when_there_is_room),
     ("brief-without-queue", test_brief_without_queue),

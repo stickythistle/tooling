@@ -1,0 +1,14 @@
+[Unit]
+Description=Sweep the builders' leftover test databases every 30 minutes
+
+[Timer]
+# The databases a test run leaves behind cost the container's shared
+# memory, and only a restart frees it, so the sweep runs between the
+# nightly cleanups. The first tick waits for the keeper and the builders
+# to be up.
+OnBootSec=5min
+OnUnitActiveSec=30min
+Unit=db-sweep.service
+
+[Install]
+WantedBy=timers.target

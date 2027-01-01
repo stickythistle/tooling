@@ -13,6 +13,8 @@
 # alphabet `tree_name` emits. Uncertainty means keep.
 #
 # The task's database container is pruned too: see prune_databases.
+# `--databases` runs that pass alone, for the timer that sweeps between
+# the cleanups.
 #
 set -euo pipefail
 
@@ -32,7 +34,7 @@ BIN_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 usage() {
 	cat <<'EOF'
 usage: remote-prune [--prune] [--task NAME] [--all-lanes] [--tree NAME]
-                    [worktree]
+                    [--databases] [worktree]
 
   --prune      act. Without it this is a dry run and nothing is deleted.
   --task NAME  the task whose role names the builder. Default: bench.
@@ -43,6 +45,10 @@ usage: remote-prune [--prune] [--task NAME] [--all-lanes] [--tree NAME]
                builder it was built on, and the trees to remove are known
                by name rather than guessed from `git cherry`.
                The tree's own base databases go with it.
+  --databases  sweep the task's databases only: no bench directory is
+               measured and none is removed. The checkout whose gates
+               name the container is the worktree argument, or
+               REMOTE_PRUNE_REPO when there is none.
 EOF
 }
 
@@ -50,6 +56,7 @@ PRUNE=0
 TASK=bench
 ALL_LANES=0
 TREE=""
+DATABASES=0
 ARGS=()
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -57,6 +64,7 @@ while [ $# -gt 0 ]; do
 	--task) [ $# -ge 2 ] || usage; TASK=$2; shift 2 ;;
 	--all-lanes) ALL_LANES=1; shift ;;
 	--tree) [ $# -ge 2 ] || usage; TREE="$2"; shift 2 ;;
+	--databases) DATABASES=1; shift ;;
 	# `--` ends the options, and an unknown one is refused: a token that
 	# falls through to `*)` becomes the worktree path, and repo_root's
 	# `cd` then answers `cd: --: invalid option` (#292).
@@ -72,7 +80,23 @@ while [ $# -gt 0 ]; do
 done
 set -- "${ARGS[@]+"${ARGS[@]}"}" "$@"
 
-SRC=$(repo_root "${1:-$PWD}")
+# The checkout the container's name is read from. A timer names it in the
+# environment (REMOTE_PRUNE_REPO), because the setup overwrites an
+# installed unit that differs from the repository's copy. A shell names
+# it on the command line.
+if [ -n "${1:-}" ]; then
+	SRC=$(repo_root "$1")
+elif [ "$DATABASES" = 1 ] && [ -n "${REMOTE_PRUNE_REPO:-}" ]; then
+	if ! SRC=$(repo_root "$REMOTE_PRUNE_REPO"); then
+		echo "remote-prune: REMOTE_PRUNE_REPO is not a checkout: $REMOTE_PRUNE_REPO" >&2
+		exit 2
+	fi
+elif [ "$DATABASES" = 1 ]; then
+	echo "remote-prune: --databases needs the checkout whose gates name the container: name it on the command line or set REMOTE_PRUNE_REPO" >&2
+	exit 2
+else
+	SRC=$(repo_root "$PWD")
+fi
 # `git worktree list` is read from the repo, not the worktree: a worktree can
 # list siblings but it is the repo whose worktrees/ the entries live under.
 REPO=$(git -C "$SRC" worktree list --porcelain 2>/dev/null | awk '/^worktree / {print $2; exit}')
@@ -101,7 +125,12 @@ done < <(git -C "$REPO" worktree list --porcelain | awk '/^worktree / {print $2}
 # updated makes every cherry verdict wrong in the same direction. Fetched
 # here rather than from inside the per-worktree loop, because one fetch
 # covers every worktree the repo knows about.
-git -C "$REPO" fetch --quiet origin
+#
+# The database pass asks no branch about anything, so it skips the fetch:
+# a timer that sweeps every half hour needs no forge credentials.
+if [ "$DATABASES" != 1 ]; then
+	git -C "$REPO" fetch --quiet origin
+fi
 
 # Three-way, not two: 0 landed, 1 carrying work, 2 unreadable. A cherry that
 # cannot read its refs must not share a path with a clean "everything landed".
@@ -224,11 +253,26 @@ fi
 prune_databases() { # <remote>
 	local remote=$1 mode=sweep
 	local -a trees=(${LIVE_TREES[@]+"${LIVE_TREES[@]}"})
-	[ -n "$TASK_DB_CONTAINER" ] || return 0
+	if [ -z "$TASK_DB_CONTAINER" ]; then
+		# Only under --databases: the other paths sweep the bench as
+		# well, and a task without a container is nothing for them to
+		# report.
+		if [ "$DATABASES" = 1 ]; then
+			echo "remote-prune: the task names no database container; no database is dropped" >&2
+			return 3
+		fi
+		return 0
+	fi
 	if [ -n "$TREE" ]; then
 		mode=tree
 		trees=("$TREE")
 	elif [ "$KEEPER_READ" != 1 ]; then
+		# The keeper did not answer, so no tree is known to be live and
+		# nothing may be dropped. Under --databases that is a failed
+		# sweep, and the unit has to show it.
+		if [ "$DATABASES" = 1 ]; then
+			return 3
+		fi
 		return 0
 	fi
 	local args
@@ -373,6 +417,17 @@ prune_host() { # <lane name, or empty for the default host>
 		echo "==> pruning $REMOTE (role=$TASK_ROLE, task=$TASK${lane:+, lane=$lane})"
 	else
 		echo "==> dry run: $REMOTE (role=$TASK_ROLE, task=$TASK${lane:+, lane=$lane}); re-run with --prune to act"
+	fi
+
+	# The database pass alone: the bench is neither measured nor removed.
+	# The timer runs this every half hour, so the build caches stay with
+	# the nightly cleanup.
+	if [ "$DATABASES" = 1 ]; then
+		prune_databases "$REMOTE" || {
+			echo "remote-prune: the databases on $REMOTE were not pruned" >&2
+			return 3
+		}
+		return 0
 	fi
 
 	# List the remote bench directories through ssh and let bash parse the
@@ -728,7 +783,7 @@ report_bytes() {
 run_all_lanes() {
 	local lane rc=0 any=0
 	local -a lanes=()
-	read -ra lanes <<<"$BUILDER_LANES"
+	read -ra lanes <<<"${BUILDER_LANES:-}"
 	if [ ${#lanes[@]} -eq 0 ]; then
 		# No lanes configured: the host has one builder, and it is
 		# HOST_BUILDER. Pruning it is the whole job.
