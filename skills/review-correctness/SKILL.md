@@ -1,6 +1,6 @@
 ---
 name: review-correctness
-description: Reviews whether a change does what it claims under every input and failure: correctness, edge cases, error handling, concurrency, security, config, deployment, migration. Use when asked "is this correct" or "what breaks when this fails".
+description: 'Reviews whether a change does what it claims under every input and failure: correctness, edge cases, error handling, concurrency, security, config, deployment, migration. Use when asked "is this correct" or "what breaks when this fails", or when reviewing a PR or diff.'
 ---
 
 # Review correctness

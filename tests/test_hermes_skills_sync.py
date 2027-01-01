@@ -3,6 +3,12 @@
 
 A lane dispatches a skill by name and the agent resolves that name from the
 profile's own tree. The comparison is the content of the skill directory.
+
+The live checkout's installer links some of the repository's skills into
+the Claude tree, and that list is pinned here too: a name dropped from it
+is still installed into the agent's trees by hermes-skills-sync, while a
+Claude session on a host set up by this installer loads that skill from the
+Claude tree alone.
 """
 import os
 import subprocess
@@ -401,6 +407,87 @@ def test_check_mode_exits_0_when_every_tree_is_current():
         sync(home)
         r = sync(home, "--check")
         assert r.returncode == 0, f"rc={r.returncode}\n{r.stdout}"
+
+
+# --- the live checkout links the skills a Claude session loads -------------
+
+# The skills install/live-checkout/setup.sh links into ~/.claude/skills.
+# The list is written down here: a name missing from it fails this suite.
+# hermes-skills-sync still installs that name into the agent's trees, while
+# a Claude session on that host loads it from the Claude tree alone.
+CLAUDE_SKILLS = (
+    "clarify-prose",
+    "condense-prose",
+    "hermes-review",
+    "pr-review-coordinator",
+    "review-correctness",
+    "review-docs",
+    "review-structure",
+    "review-tests",
+)
+
+
+def live_checkout_check(tmp: Path) -> subprocess.CompletedProcess:
+    """Run the live-checkout installer in --check mode against a throwaway
+    tree. --check reports the links it would make and changes nothing, so
+    the report is the list the installer works from."""
+    live = tmp / "live"
+    (live / "pipeline").mkdir(parents=True)
+    marker = live / "pipeline" / "marker.sh"
+    marker.write_text("#!/usr/bin/env bash\ntrue\n")
+    marker.chmod(0o755)
+    for name in CLAUDE_SKILLS:
+        skill = live / "skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
+
+    # The installer reads the working checkout's origin to clone from.
+    work = tmp / "work"
+    work.mkdir()
+    init = subprocess.run(["git", "init", "--quiet", str(work)],
+                           capture_output=True, text=True)
+    assert init.returncode == 0, init.stderr
+    remote = subprocess.run(
+        ["git", "-C", str(work), "remote", "add", "origin",
+         "https://example.invalid/tooling.git"],
+        capture_output=True, text=True)
+    assert remote.returncode == 0, remote.stderr
+
+    home = tmp / "home"
+    (home / ".claude" / "skills").mkdir(parents=True)
+    return run(
+        ["bash", str(REPO_ROOT / "install" / "live-checkout" / "setup.sh"),
+         "--check"],
+        env={
+            "HOME": str(home),
+            "WORK_REPO": str(work),
+            "LIVE_REPO": str(live),
+            "LIVE_BIN_DIR": str(home / "bin"),
+            "LIVE_COPY_DIR": str(home / ".local" / "bin"),
+            "HERMES_SCRIPTS_DIR": str(home / ".hermes" / "scripts"),
+            "CLAUDE_SKILLS_DIR": str(home / ".claude" / "skills"),
+        },
+    )
+
+
+def test_the_live_checkout_links_every_skill_a_claude_session_loads():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        r = live_checkout_check(tmp)
+        assert r.returncode == 0, f"rc={r.returncode}\n{r.stdout}\n{r.stderr}"
+        linked = [line[4:].split(" skill: ", 1)[0]
+                  for line in r.stdout.splitlines()
+                  if line.startswith("==> ") and " skill: " in line]
+        assert linked == list(CLAUDE_SKILLS), (
+            f"the installer links {linked!r}, not {list(CLAUDE_SKILLS)!r}\n"
+            f"{r.stdout}")
+        live = tmp / "live"
+        claude = tmp / "home" / ".claude" / "skills"
+        for name in CLAUDE_SKILLS:
+            assert f"would: ln -sfn {live}/skills/{name} {claude}/{name}" \
+                in r.stdout, f"{name} is not linked into the Claude tree:\n{r.stdout}"
+            assert (REPO_ROOT / "skills" / name).is_dir(), (
+                f"the installer links {name}, which the repository does not ship")
 
 
 def main() -> int:
