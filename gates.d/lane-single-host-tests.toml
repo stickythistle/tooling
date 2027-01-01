@@ -3,5 +3,5 @@
 
 [[gates]]
 name = "lane single host tests"
-when = '^(install/lanes/.*|install/lane-(keeper|report|dispatch)/.*|bin/lane.*|lib/.*|lanes\.toml\.example|lane-keeper\.toml\.example|tests/test_lanes_setup\.py|tests/test_lane_single_host\.py)$'
+when = '^(install/lanes/.*|install/lane-(keeper|report|dispatch)/.*|install/db-sweep/.*|bin/lane.*|lib/.*|lanes\.toml\.example|lane-keeper\.toml\.example|tests/test_lanes_setup\.py|tests/test_lane_single_host\.py)$'
 run = "python3 tests/test_lane_single_host.py"

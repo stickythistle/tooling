@@ -1,0 +1,15 @@
+[Unit]
+Description=Sweep the builders' leftover test databases
+Documentation=man:lane(1)
+
+[Service]
+Type=oneshot
+# The sweep reads the live leases from the keeper and reaches the
+# builders, so it runs on the agent host: that host holds the builders'
+# config, their ssh and the checkout whose gates name the container.
+# The checkout comes from REMOTE_PRUNE_REPO in the environment file: the
+# setup overwrites an installed unit that differs from the repository's
+# copy, so the path cannot live here.
+ExecStart=%h/bin/remote-prune --prune --all-lanes --databases
+# A user service reads no profile, so the tools it calls are named here.
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin

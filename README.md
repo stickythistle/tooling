@@ -359,6 +359,16 @@ The timer in `install/lane-dispatch/` runs the dispatcher every minute,
 so a request starts even when the lane it waits for was ended by
 another caller.
 
+The timer in `install/db-sweep/` sweeps the builders' leftover test
+databases every 30 minutes, on the agent host, which holds the builders'
+config, their ssh and the checkout whose gates name the container, and
+which can read the keeper.
+
+`REMOTE_PRUNE_REPO` in `~/.config/agent-tools/env` names that checkout.
+
+The sweep drops only the databases no live lease owns, and touches no
+build cache.
+
 ## Watching `main`
 
 `main-watch-run` runs `main-watch` over a timer and says what broke `main`.

@@ -187,9 +187,20 @@ mkdirs "$STATE"
 # ----- units -------------------------------------------------------------------
 
 # The keeper first: the timers' first tick asks it.
+#
+# The database sweep runs with the reporter: it reads the live leases
+# from the keeper and reaches the builders, and the agent host holds the
+# builders' config, their ssh and the checkout whose gates name the
+# container.
 units=()
-[ -z "$KEEPER_URL" ] && units+=(lane-keeper/lane-keeper.service lane-dispatch/lane-dispatch.timer)
-[ -z "$AGENT_HOST" ] && units+=(lane-report/lane-report.timer)
+[ -z "$KEEPER_URL" ] && units+=(
+	lane-keeper/lane-keeper.service
+	lane-dispatch/lane-dispatch.timer
+)
+[ -z "$AGENT_HOST" ] && units+=(
+	lane-report/lane-report.timer
+	db-sweep/db-sweep.timer
+)
 
 say "==> units in $UNITS"
 mkdirs "$UNITS"
@@ -235,11 +246,14 @@ EOF
 fi
 say "  edit the pools and profiles: $lanes_conf$([ -z "$KEEPER_URL" ] && printf ' and %s' "$keeper_conf")"
 say "  edit the repositories and harnesses: $lanes_conf"
+if [ -z "$AGENT_HOST" ]; then
+	say "  the database sweep needs REMOTE_PRUNE_REPO in $CONF/env: the checkout whose gates name the container"
+fi
 if [ -n "$AGENT_HOST" ]; then
 	say "  on $AGENT_HOST:"
 	say "    copy $(token_file reporter) there as ~/.config/agent-tools/lane-token, mode 600"
 	say "    clone this repository and run: install/lanes/setup.sh --keeper-url <the keeper's URL>"
-	say "    units there: lane-report.timer"
+	say "    units there: lane-report.timer, db-sweep.timer"
 	say "  the [harnesses] launch lines name its checkout as ~/agent-tools"
 fi
 if [ -n "$KEEPER_URL" ]; then

@@ -321,8 +321,13 @@ def write_lane_final(state_root: Path, worktree: Path,
 
 def run_prune(project: Path, fakebin: Path, *args: str,
               env_extra: dict | None = None,
-              cwd: Path | None = None) -> subprocess.CompletedProcess:
-    """Invoke the real remote-prune against a hermetic environment."""
+              cwd: Path | None = None,
+              with_path: bool = True) -> subprocess.CompletedProcess:
+    """Invoke the real remote-prune against a hermetic environment.
+
+    `with_path` names the checkout on the command line; without it the
+    tool has to find the checkout itself, as a timer does.
+    """
     env_file = project / "tools.env"
     env_file.write_text("")
     env = {
@@ -333,8 +338,10 @@ def run_prune(project: Path, fakebin: Path, *args: str,
     }
     if env_extra:
         env.update(env_extra)
-    return subprocess.run([str(REMOTE_PRUNE), *args, str(project)],
-                          capture_output=True, text=True, env=env,
+    argv = [str(REMOTE_PRUNE), *args]
+    if with_path:
+        argv.append(str(project))
+    return subprocess.run(argv, capture_output=True, text=True, env=env,
                           cwd=cwd)
 
 
@@ -847,7 +854,9 @@ def test_dash_dash_precedes_a_dash_leading_path(failures: list) -> None:
 
 
 def make_real_fake(tmpdir: Path, remote_root: Path,
-                   flock_rc: int = 0) -> Path:
+                   flock_rc: int = 0,
+                   argv_log: Path | None = None,
+                   ssh_rc: int = 0) -> Path:
     """A fake ssh that runs every command for real against `remote_root`.
 
     Single-argument ssh calls (the bench listing, `test -d`, the flocked
@@ -855,11 +864,19 @@ def make_real_fake(tmpdir: Path, remote_root: Path,
     run directly. Both get HOME pointed at the fake remote root, so the
     heredoc scripts the prune sends execute against real files.
     `flock_rc` non-zero makes the reap lock refuse, for the deadline path.
+    `argv_log` records every command the tool sent, so a test can show
+    which remote commands a mode did and did not run.
+    `ssh_rc` non-zero makes every call fail, for an unreachable builder.
     """
     fake = tmpdir / "realbin"
     fake.mkdir()
+    log = "" if argv_log is None else \
+        f'printf \'%s\\n\' "$*" >> "{argv_log}"\n'
     script = f"""#!/bin/bash
 HOST="$1"; shift
+{log}if [ "{ssh_rc}" -ne 0 ]; then
+  exit {ssh_rc}
+fi
 case "$1" in
   flock*)
     if [ "{flock_rc}" -ne 0 ]; then
@@ -1236,7 +1253,9 @@ def key(name: str) -> str:
 
 
 def make_db_world(tmp: Path, dbs: list, live: list | None,
-                  in_use: tuple = ()) -> tuple:
+                  in_use: tuple = (),
+                  argv_log: Path | None = None,
+                  ssh_rc: int = 0) -> tuple:
     """A bench task with a database, a fake `docker` answering as psql,
     and a fake keeper listing `live` worktrees (None: no answer).
 
@@ -1251,7 +1270,7 @@ def make_db_world(tmp: Path, dbs: list, live: list | None,
     remote_root = tmp / "remote"
     bench = remote_root / "bench"
     bench.mkdir(parents=True)
-    fake = make_real_fake(tmp, remote_root)
+    fake = make_real_fake(tmp, remote_root, argv_log=argv_log, ssh_rc=ssh_rc)
     pg = tmp / "pg"
     pg.mkdir()
     (pg / "dbs").write_text("".join(f"{d}\n" for d in dbs))
@@ -1428,6 +1447,194 @@ def test_db_tree_path_drops_the_finished_trees_bases(failures: list) -> None:
                  r.stdout)
 
 
+def test_db_only_sweep_drops_the_leftovers_and_touches_no_bench(
+        failures: list) -> None:
+    """The database-only sweep drops the leftovers and touches no bench
+    directory: it measures and removes databases only.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        argv_log = tmp / "ssh-argv.txt"
+        project, fake, env, pg, bench = make_db_world(
+            tmp, SYSTEM_DBS + LEFTOVERS, live=[], argv_log=argv_log)
+        # A bench dir the sweep has to leave alone.
+        (bench / "wt_landed").mkdir()
+        r = run_prune(project, fake, "--prune", "--databases", env_extra=env)
+        if r.returncode != 0:
+            fail(failures, "db-only sweep exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        left = remaining(pg)
+        for name in LEFTOVERS:
+            if name in left:
+                fail(failures, f"the db-only sweep kept the leftover {name}",
+                     r.stdout)
+        for name in SYSTEM_DBS:
+            if name not in left:
+                fail(failures, f"the db-only sweep dropped {name}", r.stdout)
+        if not (bench / "wt_landed").exists():
+            fail(failures, "the db-only sweep removed a bench dir",
+                 r.stdout)
+        # The commands the tool sent: no bench listing, no reap lock and
+        # no removal of a tree.
+        commands = argv_log.read_text() if argv_log.exists() else ""
+        if not commands:
+            fail(failures, "the db-only sweep sent no command", r.stdout)
+        assert_not_in("no bench listing", "ls -1", commands, failures)
+        assert_not_in("no reap lock", ".reap.lock", commands, failures)
+        assert_not_in("no bench removal", "rm -rf", commands, failures)
+
+
+def test_db_only_sweep_drops_nothing_without_the_keeper(failures: list) -> None:
+    """A host that cannot reach the keeper drops nothing, and the run says
+    so: the unit has to show a sweep that could not happen."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, _ = make_db_world(tmp, LEFTOVERS, live=None)
+        r = run_prune(project, fake, "--prune", "--databases", env_extra=env)
+        if r.returncode != 3:
+            fail(failures, "the keeper-less sweep exit",
+                 f"want 3, got {r.returncode}, stderr={r.stderr!r}")
+        if remaining(pg) != set(LEFTOVERS):
+            fail(failures, "the db-only sweep dropped without the keeper",
+                 r.stdout)
+        assert_in("the missing keeper is named",
+                  "the keeper did not list the live leases", r.stderr,
+                  failures)
+
+
+def test_db_only_sweep_drops_nothing_while_a_slot_is_held(
+        failures: list) -> None:
+    """A build in a slot may own any test database: nothing goes."""
+    import fcntl
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, bench = make_db_world(tmp, LEFTOVERS,
+                                                      live=[])
+        with open(bench / ".slot.0", "w") as slot:
+            fcntl.flock(slot, fcntl.LOCK_EX)
+            r = run_prune(project, fake, "--prune", "--databases",
+                          env_extra=env)
+        if remaining(pg) != set(LEFTOVERS):
+            fail(failures, "the db-only sweep dropped while a slot was held",
+                 r.stdout)
+        assert_in("the held slot is named", "a build holds a bench slot",
+                  r.stdout, failures)
+
+
+def test_db_only_sweep_takes_the_checkout_from_the_environment(
+        failures: list) -> None:
+    """The timer names the checkout in the environment: a unit file cannot
+    carry the operator's path."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, _ = make_db_world(tmp, LEFTOVERS, live=[])
+        env["REMOTE_PRUNE_REPO"] = str(project)
+        r = run_prune(project, fake, "--prune", "--databases", env_extra=env,
+                      with_path=False)
+        if r.returncode != 0:
+            fail(failures, "the environment checkout exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        if remaining(pg) != set():
+            fail(failures, "the sweep from the environment kept the "
+                           "leftovers", r.stdout)
+
+
+def test_db_only_sweep_without_a_checkout_refuses(failures: list) -> None:
+    """No checkout means no container to sweep: the tool says so and drops
+    nothing."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, _ = make_db_world(tmp, LEFTOVERS, live=[])
+        r = run_prune(project, fake, "--prune", "--databases", env_extra=env,
+                      with_path=False)
+        if r.returncode == 0:
+            fail(failures, "the sweep without a checkout went on", r.stdout)
+        assert_in("the missing checkout is named", "REMOTE_PRUNE_REPO",
+                  r.stderr, failures)
+        if remaining(pg) != set(LEFTOVERS):
+            fail(failures, "the sweep without a checkout dropped", r.stdout)
+
+
+def test_db_only_sweep_refuses_a_bad_checkout_in_the_environment(
+        failures: list) -> None:
+    """A REMOTE_PRUNE_REPO that names no checkout is refused.
+
+    The fallback would be the directory the run happens in, which is
+    nobody's checkout to sweep.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, _ = make_db_world(tmp, LEFTOVERS, live=[])
+        env["REMOTE_PRUNE_REPO"] = str(tmp / "no-checkout")
+        r = run_prune(project, fake, "--prune", "--databases", env_extra=env,
+                      with_path=False, cwd=project)
+        if r.returncode != 2:
+            fail(failures, "the bad checkout exit",
+                 f"want 2, got {r.returncode}, stderr={r.stderr!r}")
+        assert_in("the bad checkout is named", "REMOTE_PRUNE_REPO", r.stderr,
+                  failures)
+        if remaining(pg) != set(LEFTOVERS):
+            fail(failures, "the refused sweep dropped", r.stdout)
+
+
+def test_db_only_sweep_needs_no_fetch(failures: list) -> None:
+    """The database pass asks no branch about anything, so it needs no
+    forge: a timer cannot ask the forge for credentials every half hour.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, _ = make_db_world(tmp, LEFTOVERS, live=[])
+        # The forge is out of reach: a fetch would fail the run.
+        git(project, "remote", "set-url", "origin", str(tmp / "no-origin"))
+        r = run_prune(project, fake, "--prune", "--databases", env_extra=env)
+        if r.returncode != 0:
+            fail(failures, "the fetchless sweep exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        if remaining(pg) != set():
+            fail(failures, "the fetchless sweep kept the leftovers",
+                 r.stdout)
+
+
+def test_db_only_sweep_reports_a_failed_pass(failures: list) -> None:
+    """A database pass that failed exits 3, so the unit shows failed."""
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, _ = make_db_world(tmp, LEFTOVERS, live=[],
+                                                  ssh_rc=255)
+        r = run_prune(project, fake, "--prune", "--databases", env_extra=env)
+        if r.returncode != 3:
+            fail(failures, "the failed sweep exit",
+                 f"want 3, got {r.returncode}, stderr={r.stderr!r}")
+        assert_in("the failed sweep is named", "were not pruned", r.stderr,
+                  failures)
+        if remaining(pg) != set(LEFTOVERS):
+            fail(failures, "the failed sweep dropped", r.stdout)
+
+
+def test_db_only_sweep_with_unset_lanes_prunes_the_default_builder(
+        failures: list) -> None:
+    """`--all-lanes` with no BUILDER_LANES set falls back to the default
+    builder.
+
+    The variable is unset on a host whose environment file names no
+    lanes, and that host has one builder.
+    """
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        project, fake, env, pg, _ = make_db_world(tmp, LEFTOVERS, live=[])
+        env.pop("BUILDER_LANES", None)
+        r = run_prune(project, fake, "--prune", "--all-lanes", "--databases",
+                      env_extra=env)
+        if r.returncode != 0:
+            fail(failures, "the unset lanes exit",
+                 f"got {r.returncode}, stderr={r.stderr!r}")
+        assert_in("the default builder is named",
+                  "no BUILDER_LANES configured", r.stdout, failures)
+        if remaining(pg) != set():
+            fail(failures, "the unset lanes sweep kept the leftovers",
+                 r.stdout)
+
+
 def main() -> int:
     failures: list = []
     test_dry_run_partitions_bench(failures)
@@ -1460,6 +1667,15 @@ def main() -> int:
     test_db_sweep_leaves_a_database_in_use(failures)
     test_db_dry_run_drops_nothing(failures)
     test_db_tree_path_drops_the_finished_trees_bases(failures)
+    test_db_only_sweep_drops_the_leftovers_and_touches_no_bench(failures)
+    test_db_only_sweep_drops_nothing_without_the_keeper(failures)
+    test_db_only_sweep_drops_nothing_while_a_slot_is_held(failures)
+    test_db_only_sweep_takes_the_checkout_from_the_environment(failures)
+    test_db_only_sweep_without_a_checkout_refuses(failures)
+    test_db_only_sweep_refuses_a_bad_checkout_in_the_environment(failures)
+    test_db_only_sweep_needs_no_fetch(failures)
+    test_db_only_sweep_reports_a_failed_pass(failures)
+    test_db_only_sweep_with_unset_lanes_prunes_the_default_builder(failures)
 
     if failures:
         print("FAIL:")

@@ -3,5 +3,5 @@
 
 [[gates]]
 name = "lanes setup tests"
-when = '^(harness/.*|install/lanes/.*|install/lane-keeper/.*|install/lane-report/.*|install/lane-dispatch/.*|lanes\.toml\.example|lane-keeper\.toml\.example|lib/lane\.py|lib/lane_keeper\.py|tests/test_lanes_setup\.py)$'
+when = '^(harness/.*|install/lanes/.*|install/lane-keeper/.*|install/lane-report/.*|install/lane-dispatch/.*|install/db-sweep/.*|lanes\.toml\.example|lane-keeper\.toml\.example|lib/lane\.py|lib/lane_keeper\.py|tests/test_lanes_setup\.py)$'
 run = "python3 tests/test_lanes_setup.py"

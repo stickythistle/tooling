@@ -112,6 +112,19 @@ def leaks(world: World, result: subprocess.CompletedProcess) -> list[str]:
             for role, token in world.tokens().items() if token in out]
 
 
+def sweep_with_report(enabled: list[str], label: str) -> list[str]:
+    """The database sweep runs where the reporter runs, and nowhere else.
+
+    The sweep reads the live leases from the keeper and reaches the
+    builders, and the agent host holds the builders' config, their ssh and
+    the checkout whose gates name the container.
+    """
+    if ("db-sweep.timer" in enabled) != ("lane-report.timer" in enabled):
+        return [f"{label}: the database sweep is not where the reporter "
+                f"is: {enabled}"]
+    return []
+
+
 def test_check_then_twice(tmp: Path) -> list[str]:
     """`--check` changes nothing; the first run sets up; the second changes nothing."""
     failures = []
@@ -171,10 +184,12 @@ def test_check_then_twice(tmp: Path) -> list[str]:
     enabled = [c.split()[-1] for c in world.calls("systemctl")
                if " enable " in f" {c} "]
     if enabled != ["lane-keeper.service", "lane-dispatch.timer",
-                   "lane-report.timer"]:
+                   "lane-report.timer", "db-sweep.timer"]:
         failures.append(f"first run: units enabled in this order: {enabled}")
+    failures += sweep_with_report(enabled, "first run")
     for unit in ("lane-keeper.service", "lane-dispatch.service",
-                 "lane-report.service"):
+                 "lane-report.service", "db-sweep.service",
+                 "db-sweep.timer"):
         if not (world.home / ".config" / "systemd" / "user" / unit).is_file():
             failures.append(f"first run: {unit} not installed")
     if not (world.home / "bin" / "lane").resolve() == REPO_ROOT / "bin" / "lane":
@@ -222,6 +237,7 @@ def test_split_hosts(tmp: Path) -> list[str]:
                if " enable " in f" {c} "]
     if "lane-report.timer" in enabled:
         failures.append("agent-host: the reporter was started on the keeper host")
+    failures += sweep_with_report(enabled, "agent-host")
     for wanted in ("lane-reporter-token", "--keeper-url", "lane-report.timer"):
         if wanted not in result.stdout:
             failures.append(f"agent-host: the output does not say {wanted!r}")
@@ -239,8 +255,9 @@ def test_split_hosts(tmp: Path) -> list[str]:
         failures.append(f"keeper-url: [keeper] url is {raw['keeper']['url']!r}")
     enabled = [c.split()[-1] for c in agent.calls("systemctl")
                if " enable " in f" {c} "]
-    if enabled != ["lane-report.timer"]:
+    if enabled != ["lane-report.timer", "db-sweep.timer"]:
         failures.append(f"keeper-url: units enabled: {enabled}")
+    failures += sweep_with_report(enabled, "keeper-url")
     return failures
 
 
